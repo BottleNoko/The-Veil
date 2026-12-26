@@ -1,5 +1,7 @@
 ## 帷幕 · BottleNoko 开发版存档
 
+本版维护 · **BottleNoko**　 /　 AI 协作开发 · **OpenAI Codex**
+
 本仓库基于 [Nobook1121/The-Veil](https://github.com/Nobook1121/The-Veil/tree/b79abda1d36a2a49a82c09257a5c1133faa68bd5) 修改。保留上游作者署名、[Apache 2.0 许可证](LICENSE)和[第三方许可说明](THIRD-PARTY-LICENSES.md)。
 
 [2026 年 12 月 26 日源码快照](https://github.com/BottleNoko/The-Veil/tree/archive-2026-12-26) · [相对上游的文件与修改记录](https://github.com/BottleNoko/The-Veil/compare/b79abda1d36a2a49a82c09257a5c1133faa68bd5...dad1c0b0a59df396406e73f8aed392841e2e721d)

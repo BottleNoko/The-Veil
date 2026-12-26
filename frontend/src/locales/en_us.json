@@ -1215,6 +1215,8 @@
     "settings.about.runtime.platform": "Platform",
     "settings.about.tagline": "A self-hosted AI tabletop platform — rooms, scenarios and logs stay on your own computer.",
     "settings.about.meta.developer": "Developer",
+    "settings.about.meta.maintainer": "Edition maintainer",
+    "settings.about.meta.aiDevelopment": "AI development partner",
     "settings.about.meta.license": "License",
     "settings.about.star.cta": "Star on GitHub",
     "settings.about.repo.title": "Repository & community",
