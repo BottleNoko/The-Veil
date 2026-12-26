@@ -82,10 +82,25 @@ class RulesetKnowledgeStore:
         data = self._registry(); data[str(ruleset_id)] = meta; self._save_registry(data)
         return {"ruleset_id": ruleset_id, "knowledge_version": next_version, "chunk_count": len(index), "active_version": next_version}
 
+    def resolve_index(self, ruleset_id: str, version: str | None = None) -> tuple[Path | None, str]:
+        """只读解析房间指定版本或全局默认版本，保留未启用、暂存和缺失的区别。"""
+        meta = self._registry().get(str(ruleset_id)) or {}
+        if meta.get("enabled") is False:
+            return None, "disabled"
+        selected = str(version or meta.get("active_version") or "")
+        versions = {str(v) for v in meta.get("versions") or []}
+        if not selected:
+            return None, "unselected" if versions else "not_indexed"
+        if selected not in versions or Path(selected).name != selected:
+            return None, "version_missing"
+        path = self.root / str(ruleset_id) / "indexes" / f"{selected}.json"
+        return (path, "ready") if path.is_file() else (None, "version_missing")
+
     def search(self, ruleset_id: str, query: str, version: str | None = None, top_k: int = 3, topic: str | None = None) -> list[dict[str, Any]]:
-        meta = self._meta(ruleset_id); selected = str(version or meta.get("active_version") or "")
-        if not selected or meta.get("enabled") is False: return []
-        values = read_json(self._base(ruleset_id) / "indexes" / f"{selected}.json", default=[])
+        path, _ = self.resolve_index(ruleset_id, version)
+        if not path:
+            return []
+        values = read_json(path, default=[])
         result = []
         for item in values if isinstance(values, list) else []:
             if not isinstance(item, dict) or (topic and item.get("topic") != topic):

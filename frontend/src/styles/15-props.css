@@ -430,9 +430,33 @@
 
 #propViewerImage.is-broken { display: none; }
 
+.prop-reader {
+    margin: 1rem;
+    width: min(100%, 38rem);
+    padding: clamp(1rem, 4vw, 2.5rem);
+    background: #f6eedc;
+    color: #685437;
+    border-radius: var(--theme-radius-sm);
+    overflow-wrap: anywhere;
+    font-size: .85rem;
+}
+
+.prop-reader p {
+    margin: 1em 0 0;
+    white-space: pre-wrap;
+    color: #372c1d;
+    font: 1.08rem/1.9 "Songti SC", SimSun, serif;
+}
+
+.prop-viewer-stage.is-zoomed {
+    justify-content: flex-start;
+}
+
 .prop-viewer-stage.is-zoomed #propViewerImage {
     cursor: zoom-out;
-    transform: scale(1.85);
+    flex: 0 0 185%;
+    width: 185%;
+    max-width: none;
 }
 
 .prop-template-picker {

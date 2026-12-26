@@ -25,7 +25,9 @@ class ScenarioModel {
     }
 
     async init(): Promise<Scenario[]> {
-        await this.checkAuthStatus();
+        // 大厅在鉴权后才初始化。后续写操作仍由 checkAuthStatus 和服务端校验。
+        this.userId = window.currentUser?.user_id ?? null;
+        this.isAuthenticated = this.userId !== null;
         return this.loadScenarios();
     }
 

@@ -266,6 +266,29 @@ function restoreLatexHost(host: HTMLElement): void {
     host.dataset.latexDone = "1";
 }
 
+let latexAssets: Promise<void> | undefined;
+
+function loadLatexAssets(): Promise<void> {
+    if (latexAssets) return latexAssets;
+    const template = document.querySelector<HTMLTemplateElement>("#veil-katex");
+    const css = template?.content.querySelector("link");
+    const js = template?.content.querySelector("script");
+    if (!css || !js) return Promise.reject(new Error("Missing KaTeX assets"));
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = css.href;
+    const script = document.createElement("script");
+    script.src = js.src;
+    latexAssets = Promise.all([style, script].map((asset) => new Promise<void>((resolve, reject) => {
+        asset.onload = () => resolve();
+        asset.onerror = reject;
+        document.head.appendChild(asset);
+    }))).then(() => {
+        if (!window.katex) throw new Error("KaTeX unavailable");
+    });
+    return latexAssets;
+}
+
 /**
  * 在已净化并插入 DOM 的容器上渲染公式占位。
  *
@@ -278,9 +301,17 @@ function decorateLatex(container: HTMLElement): void {
     if (hosts.length === 0) return;
 
     const renderer = window.katex;
-    if (!renderer) {
-        hosts.forEach(restoreLatexHost);
-        latexWarnOnce("KaTeX 未加载，LaTeX 片段以原文显示");
+    if (!renderer || latexAssets) {
+        const pending = hosts.filter(host => !host.dataset.latexDone);
+        if (!pending.length) return;
+        for (const host of pending) host.textContent = decodeLatexSource(host.dataset.latex || "");
+        void loadLatexAssets().then(() => {
+            latexAssets = undefined;
+            if (pending.some(host => container.contains(host))) decorateLatex(container);
+        }).catch(() => {
+            pending.forEach(restoreLatexHost);
+            latexWarnOnce("KaTeX 未加载，LaTeX 片段以原文显示");
+        });
         return;
     }
 

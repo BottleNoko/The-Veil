@@ -108,6 +108,7 @@ namespace AuthModule {
             const updated = window.currentUser ? { ...window.currentUser, must_change_password: false } : null;
             setCurrentUser(updated);
             maybeShowForcePasswordModal(updated);
+            await restorePostLoginState();
             ["forceCurrentPassword", "forceNewPassword", "forceConfirmPassword"].forEach((id) => {
                 const input = document.getElementById(id) as HTMLInputElement | null;
                 if (input) input.value = "";
@@ -121,11 +122,16 @@ namespace AuthModule {
 
     async function restorePostLoginState(): Promise<void> {
         try {
-            await window.reloadRoleConfigs?.();
-            window.reconnectSocket?.();
-            window.clearCurrentRoom?.();
-            window.clearChatMessages?.();
-            await window.reloadCharacterManagement?.();
+            if (document.querySelector("#settings.active #model-settings-content.active")) {
+                void window.reloadRoleConfigs?.();
+            }
+            if (!initializePlayArea()) {
+                window.reconnectSocket?.();
+                window.clearCurrentRoom?.();
+                window.clearChatMessages?.();
+                void window.loadAIRoles?.();
+                await window.reloadCharacterManagement?.();
+            }
             await window.autoLoadLastRoom?.();
         } catch (error) {
             console.warn("登录后的页面状态恢复失败:", error);

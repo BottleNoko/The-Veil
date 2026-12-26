@@ -159,11 +159,13 @@ async function main() {
     await rm(path.join(root, "js"), { recursive: true, force: true });
     await rm(path.join(root, "data", "tools"), { recursive: true, force: true });
   }
-  await writeConcatenatedFile({
-    manifestPath: "frontend/src/index/index.parts.json",
-    sourceDir: "frontend/src/index",
-    outputPath: "dist/public/index.html",
-  });
+  if (!assetsOnly || !existsSync(path.join(root, "dist/public/js/boot"))) {
+    await writeConcatenatedFile({
+      manifestPath: "frontend/src/index/index.parts.json",
+      sourceDir: "frontend/src/index",
+      outputPath: "dist/public/index.html",
+    });
+  }
   await generateTemplates();
   await copyLocales();
   await copyBrandAssets();

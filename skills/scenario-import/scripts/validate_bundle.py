@@ -2,8 +2,8 @@
 """校验 / 修复《帷幕》剧本包（.veil-scenario.json），只依赖 Python 标准库。
 
 用法：
-    python validate_bundle.py bundle.json
-    python validate_bundle.py bundle.json --fix -o fixed.json
+    python3 validate_bundle.py bundle.json
+    python3 validate_bundle.py bundle.json --fix -o fixed.json
 
 除了模块/图谱校验，这里还负责：
 
@@ -37,7 +37,10 @@ EDGE_TYPES = {
     "inhabits", "uses", "contains", "triggers", "conflicts", "mentions", "alias",
     "relationship",
 }
-MODULE_TYPES = {"scene", "ending", "background", "npc", "item", "clue", "handout", "custom"}
+MODULE_TYPES = {
+    "opening", "background", "public_info", "preparation", "timeline", "scene", "ending",
+    "monster", "npc", "item", "clue", "handout", "custom",
+}
 SCENE_LIKE = {"scene", "ending"}
 TRIGGER_CONDITION_KINDS = ("enter", "item", "check", "manual")
 TRIGGER_CONTENT_MODES = ("text", "image", "file")
@@ -133,11 +136,14 @@ def normalize_modules(payload: dict[str, Any]) -> list[dict[str, Any]]:
         keywords = [text(word) for word in item.get("keywords") or [] if text(word)]
         if not keywords:
             issue("warn", f"modules[{index}] {module_id}", "没有 keywords，导入后无法按词触发")
+        # 模块可见性只认 public/kp。把 kp_only 原样交给站点会让场景回退到公开。
+        if text(item.get("visibility")).lower() in {"kp_only", "gm_only", "hidden"}:
+            item = {**item, "visibility": "kp"}
         modules.append(
             {
                 **item,
                 "id": module_id,
-                "scene_id": module_id,
+                **({"scene_id": module_id} if module_type in SCENE_LIKE else {}),
                 "title": text(item.get("title") or item.get("name")) or f"模块 {index}",
                 "module_type": module_type,
                 "content": content or summary,
@@ -300,12 +306,22 @@ def normalize_narrative(narrative: Any, modules: list[dict[str, Any]]) -> dict[s
         entries = [node["id"] for node in nodes if node["kind"] == "location" and not node.get("parent")]
         entries = entries or [node["id"] for node in nodes if node["kind"] in TREE_KINDS]
         start_id = entries[0] if entries else ""
-    start = {"location_id": start_id} if start_id else {}
+    # 固定开场及两个 false 开关都影响房内揭示顺序，不能只留下地点。
+    start = {**start_raw, "location_id": start_id} if start_id else dict(start_raw)
+    opening_id = text(start.get("opening_module_id"))
+    if opening_id:
+        opening_id = slug(opening_id, opening_id)
+        if not any(m["id"] == opening_id and m["module_type"] == "opening" for m in modules):
+            issue("error", "narrative.start", f"opening_module_id={opening_id} 未指向 opening 模块")
+        start["opening_module_id"] = opening_id
 
     topology = text(source.get("topology")).lower()
     if topology not in {"linear", "hub", "sandbox", "hybrid"}:
         topology = "hybrid"
     return {
+        **{key: source[key] for key in (
+            "topology_source", "topology_confidence", "triggers", "flags", "clocks", "assets"
+        ) if key in source},
         "scenario_id": text((source.get("scenario_id"))),
         "scenario_version": text(source.get("scenario_version")) or "1.0.0",
         "schema_version": 2,
@@ -726,11 +742,14 @@ def project_module_triggers(modules: list[dict[str, Any]], triggers: list[dict[s
             continue
         existing = module.get("triggers")
         bucket = existing if isinstance(existing, list) else []
-        known = {text(entry.get("id")) for entry in bucket if isinstance(entry, dict)}
         trigger = module_trigger(item)
-        if trigger["id"] in known:
-            continue
-        bucket.append(trigger)
+        # --fix 的输出同时含顶层声明和投影；重复打包时按 id 更新，避免重复和旧内容。
+        for pos, entry in enumerate(bucket):
+            if isinstance(entry, dict) and text(entry.get("id")) == trigger["id"]:
+                bucket[pos] = trigger
+                break
+        else:
+            bucket.append(trigger)
         module["triggers"] = bucket
         attached += 1
     return attached
@@ -739,15 +758,16 @@ def project_module_triggers(modules: list[dict[str, Any]], triggers: list[dict[s
 def project_narrative_triggers(narrative: dict[str, Any], triggers: list[dict[str, Any]]) -> int:
     """把纯文本触发器投影成 ``narrative.json`` 的 ``triggers[]``（自动揭示读这里）。"""
     existing = narrative.get("triggers") if isinstance(narrative.get("triggers"), list) else []
-    known = {text(entry.get("id")) for entry in existing if isinstance(entry, dict)}
+    declared = {text(item.get("id")) for item in triggers}
+    existing = [entry for entry in existing if not isinstance(entry, dict) or text(entry.get("id")) not in declared]
     projected: list[dict[str, Any]] = []
     for item in triggers:
         spec = narrative_trigger_spec(item)
-        if spec is None or text(spec.get("id")) in known:
+        if spec is None:
             continue
         projected.append(spec)
-    if projected:
-        narrative["triggers"] = list(existing) + projected
+    if projected or "triggers" in narrative:
+        narrative["triggers"] = existing + projected
     return len(projected)
 
 
@@ -936,12 +956,14 @@ def quality_checks(bundle: dict[str, Any]) -> None:
                     "缺 id 或 keyword，站内 normalize_trigger 会静默丢弃这条触发器",
                 )
 
-    # 触发器为空时主动提示：没有触发器，KP 只能靠对话硬答，主动揭示这条路是断的。
-    if (bundle.get("modules") or []) and not trigger_stats(bundle.get("modules") or [])["triggers"]:
-        issue("warn", "triggers", "剧本没有任何触发器，KP 无法按线索主动揭示 handout 与真相")
+    # 无实体资料的剧本允许没有触发器，避免诱导模型捏造证物。
+    if not trigger_stats(bundle.get("modules") or [])["triggers"]:
+        if any(m.get("asset") and m.get("visibility") == "public" for m in bundle.get("modules") or []):
+            issue("warn", "triggers", "有公开附件但未登记触发器，请核对玩家是否需要按进度获得")
 
 
 def main() -> int:
+    issues.clear()
     parser = argparse.ArgumentParser(description="校验 / 修复剧本包")
     parser.add_argument("bundle", help="剧本包 JSON 路径")
     parser.add_argument("--fix", action="store_true", help="写出归一化后的剧本包")
@@ -952,14 +974,14 @@ def main() -> int:
     path = Path(args.bundle)
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except OSError as exc:
-        print(f"读取失败：{exc}", file=sys.stderr)
-        return 2
-    except json.JSONDecodeError as exc:
-        print(f"JSON 解析失败：第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}", file=sys.stderr)
-        return 2
-    if not isinstance(payload, dict):
-        print("剧本包必须是一个 JSON 对象", file=sys.stderr)
+        if not isinstance(payload, dict):
+            raise ValueError("剧本包必须是一个 JSON 对象")
+    except (OSError, ValueError) as exc:
+        if args.json:
+            issue("error", str(path), f"读取失败：{exc}")
+            print(json.dumps({"errors": issues, "warnings": [], "stats": {}}, ensure_ascii=False))
+        else:
+            print(f"读取失败：{exc}", file=sys.stderr)
         return 2
     bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
     if text(bundle.get("format")) not in {"", FORMAT}:
@@ -1016,7 +1038,8 @@ def main() -> int:
     if args.fix:
         output = Path(args.output) if args.output else path.with_name(f"{path.stem}.fixed.json")
         output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"已写出：{output}")
+        if not args.json:
+            print(f"已写出：{output}")
     return 1 if errors else 0
 
 

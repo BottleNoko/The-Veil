@@ -1,16 +1,25 @@
 let toolManager: ToolManager | null = null;
 
+interface Window {
+    VeilBoot?: { stage(text: string): void; finish(): void; fail(): void };
+}
+
 document.addEventListener("DOMContentLoaded", () => {
-    void initializeApplication();
+    void initializeApplication().catch((error) => {
+        window.VeilBoot?.fail();
+        console.error("帷幕启动失败", error);
+    });
 });
 
 async function initializeApplication(): Promise<void> {
     const dom = window.TrpgDom;
     initModalOpeningSync();
-    await window.TrpgI18n?.ready;
+    window.VeilBoot?.stage("正在读取站点设置…");
+    const [needsSetup] = await Promise.all([SetupWizard.init(), window.TrpgI18n?.ready]);
     window.TrpgI18n?.apply();
 
-    if (await SetupWizard.init()) {
+    if (needsSetup) {
+        window.VeilBoot?.finish();
         // 向导处于激活状态：用户点击“跳过全部引导”后继续初始化主应用。
         await SetupWizard.whenSkipped();
     }
@@ -21,17 +30,15 @@ async function initializeApplication(): Promise<void> {
     initTabs();
     initSettingsTabs();
 
-    await loadAndApplyConfigs();
-    await initAIPlatforms();
-    await initAuth();
-    window.TrpgAppPluginHost?.init();
-    initScenarioManagement();
-    initCharacterManagement();
-    initChat();
-    await initNetworkConfig();
-    initRoomManagement();
+    window.VeilBoot?.stage("正在确认登录状态…");
+    const [signedIn] = await Promise.all([initAuth(), loadAndApplyConfigs()]);
+    if (signedIn) window.VeilBoot?.stage("正在准备跑团大厅…");
+    if (signedIn) initializePlayArea();
+    else document.getElementById("close-auth-modal")?.addEventListener("click", initializePlayArea, { once: true });
     initSidebarToggle();
-    await autoLoadLastRoom();
+    // 聊天与导航已可用。读档、加入邀请房间仍走房间自己的加载流程。
+    window.VeilBoot?.finish();
+    if (signedIn) await autoLoadLastRoom();
     // 鉴权完成后才能判断管理员面板是否可见，深链接恢复放到最后，避免打开空白面板。
     initSettingsDeepLinks();
 
@@ -40,6 +47,19 @@ async function initializeApplication(): Promise<void> {
             dom.removeModalBackdropsWhenIdle();
         }, 100);
     });
+}
+
+// 登录框打开期间不请求剧本、房间、角色卡或插件。访客关闭登录框也能照常浏览。
+let playAreaReady = false;
+function initializePlayArea(): boolean {
+    if (playAreaReady) return false;
+    playAreaReady = true;
+    window.TrpgAppPluginHost?.init();
+    initScenarioManagement();
+    initCharacterManagement();
+    initChat();
+    initRoomManagement();
+    return true;
 }
 
 /**

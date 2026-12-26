@@ -23,6 +23,7 @@ from trpg_server.ai_platform_resolver import (
 from trpg_server.agents.profiles import AgentProfile
 from trpg_server.agents.latex import clean_history_for_model, clean_message_for_model, load_latex_settings
 from trpg_server.agents.prompt_builder import wrap_user_input
+from trpg_server.agents.kp_identity import history_labels, label, format_user_content as _format_user_content
 from trpg_server.agents.responses_transport import ResponsesRequester
 from trpg_server.agents.memory import remember_room_fact
 from trpg_server.agents.room_state import append_room_event, project_room_state
@@ -57,7 +58,7 @@ COMPACT_PROMPT_JSON_SHAPE = (
 COMPACT_PROMPT_FACT_RULES = (
     "关键事实必须来自对话原文：发现的线索记为 clue_discovered；玩家对谁做过的承诺记为 promise_made（写明对象与内容）；"
     "NPC 生死/态度/藏身处记为 npc_status；伤势/疯狂/紧迫威胁记为 danger_or_injury；未解伏笔记为 unresolved_thread；"
-    "玩家关键选择记为 player_decision。没有发生的事实不要补写。"
+    "合并旧摘要时保留未解决的任务、线索来源、NPC 与玩家的关系和承诺；标明已解决、被推翻或仅为猜测的说法。玩家关键选择记为 player_decision。没有发生的事实不要补写。"
 )
 COMPACT_PROMPT = COMPACT_PROMPT_INTRO + COMPACT_PROMPT_JSON_SHAPE + COMPACT_PROMPT_FACT_RULES
 
@@ -456,6 +457,18 @@ def _emit_thinking_stage(room_id, ai_request_id, stage, label):
     """Best-effort stage updates for connected clients; never block chat."""
     if not room_id or not ai_request_id:
         return
+    if stage == "tool_call":
+        tool = label.rsplit("：", 1)[-1].lower()
+        label = "正在核对场景与人物"
+        if any(part in tool for part in ("scenario", "module", "scene", "search")):
+            label = "正在查阅剧本"
+        elif any(part in tool for part in ("roll", "dice", "check", "san.")):
+            label = "正在进行检定"
+        elif "combat" in tool:
+            label = "正在处理战斗"
+    else:
+        label = {"ai_request": "正在推演剧情", "vector_search": "正在查阅剧本",
+                 "vector_search_done": "正在核对线索", "finalizing": "正在整理旁白"}.get(stage, label)
     try:
         socketio = current_app.extensions.get("socketio")
         if socketio is None:
@@ -561,17 +574,6 @@ def _speaker_for_user(room_info, user_id):
     return {"user_id": user_id, "username": str(user_id)}
 
 
-def _format_user_content(content, speaker=None):
-    if not speaker:
-        return content
-
-    parts = [f"speaker={speaker.get('username') or speaker.get('user_id')}"]
-    character_name = speaker.get("character_name")
-    if character_name:
-        parts.append(f"character={character_name}")
-    return f"[{'; '.join(parts)}]\n{content}"
-
-
 def _is_compact_command(content):
     text = str(content or "").strip()
     if text.startswith("@KP"):
@@ -589,6 +591,11 @@ def _strip_compact_command(content):
             continue
         kept.append(line)
     return "\n".join(kept).strip(), requested
+
+
+def _rolling_due(history):
+    return sum(1 for item in history if isinstance(item, dict)
+               and not item.get("compact") and item.get("role") == "assistant") >= 8
 
 
 def _history_needs_compaction(history, threshold=HISTORY_COMPACT_CHAR_THRESHOLD, latex_settings=None):
@@ -642,6 +649,9 @@ def _maybe_remember_important_action(content, context):
     if not matched_kind:
         return
     try:
+        if not text.startswith("【联合行动】") and getattr(context, "user_id", None) is not None:
+            actor = label(_speaker_for_user(context.room_info(), context.user_id))
+            text = f"{actor}声明：{text}"
         remember_room_fact({"kind": matched_kind, "content": text, "importance": matched_importance}, context)
         append_room_event(context.room_dir, {"kind": matched_kind, "content": text})
     except Exception:
@@ -735,7 +745,15 @@ def _compact_history_with_ai(requester, model, history, latex_settings=None, kee
     else:
         dialogue = all_dialogue
     # 新增对话在进入压缩提示前先清洗 LaTeX，避免把公式源码写进滚动摘要。
-    dialogue = clean_history_for_model(dialogue, _resolve_latex_settings(latex_settings))
+    checkpoint = next((i["wear_state"] for i in reversed(dialogue) if "wear_state" in i),
+                      (previous or {}).get("wear_state"))
+    contacts = next((i["dialogue_state"] for i in reversed(dialogue) if "dialogue_state" in i),
+                    (previous or {}).get("dialogue_state"))
+    dialogue = clean_history_for_model(history_labels(dialogue), _resolve_latex_settings(latex_settings))
+    for entry in dialogue:
+        entry.pop("wear_state", None)
+        entry.pop("dialogue_state", None)
+        entry.pop("graph_progress", None)
 
     sections = []
     if previous is not None:
@@ -747,7 +765,7 @@ def _compact_history_with_ai(requester, model, history, latex_settings=None, kee
         "messages": [
             {
                 "role": "system",
-                "content": COMPACT_PROMPT,
+                "content": COMPACT_PROMPT + "\n按每轮 speaker 和 reply_to 区分人物，穿戴、持有、动作写明角色名，不把提问当成转交。",
             },
             {"role": "user", "content": "\n\n".join(sections)},
         ],
@@ -755,7 +773,14 @@ def _compact_history_with_ai(requester, model, history, latex_settings=None, kee
     summary, _token_count = _extract_ai_response(requester(payload))
     if not summary.strip():
         raise RuntimeError("AI 平台未返回历史压缩摘要")
-    compacted = _compact_history_entries(_parse_compact_payload(summary))
+    parsed = _parse_compact_payload(summary)
+    if keep_recent and parsed["narrative"] == summary.strip() and "{" in summary:
+        raise ValueError("Malformed rolling summary")
+    compacted = _compact_history_entries(parsed)
+    if checkpoint is not None and compacted:
+        compacted[-1]["wear_state"] = checkpoint
+    if contacts is not None and compacted:
+        compacted[-1]["dialogue_state"] = contacts
     return compacted + tail_keep
 
 
@@ -959,16 +984,22 @@ def _history_for_request(history, max_chars=8000, recent_items=12, latex_setting
     pinned = [item for item in history if isinstance(item, dict) and item.get("compact")]
     recent = [item for item in history if isinstance(item, dict) and not item.get("compact")][-recent_items:]
     # 先清洗再算字符预算，预算才反映真正发送给模型的体积。
-    selected = clean_history_for_model(pinned[-1:] + recent, _resolve_latex_settings(latex_settings))
-    total = 0
+    settings = _resolve_latex_settings(latex_settings)
+    selected = clean_history_for_model(recent, settings)
+    summary = clean_history_for_model(pinned[-1:], settings)
+    if summary:
+        summary = [{**summary[0], "content": str(summary[0].get("content") or "")[:max_chars // 2]}]
+    total = len(summary[0]["content"]) if summary else 0
     result = []
     for item in reversed(selected):
         size = len(str(item.get("content") or ""))
+        if not result and total + size > max_chars:
+            item = {**item, "content": str(item.get("content") or "")[:max(0, max_chars - total)]}
         if result and total + size > max_chars:
             break
         result.append(item)
         total += size
-    return list(reversed(result))
+    return summary + list(reversed(result))
 
 
 def _retrieval_query(history, content, turns: int = 3, part_chars: int = 500, max_chars: int = 1500, latex_settings=None) -> str:

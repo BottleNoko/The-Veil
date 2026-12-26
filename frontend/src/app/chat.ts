@@ -6,6 +6,9 @@ interface ChatRoleConfig {
 }
 
 interface PendingAIMessage {
+    roomId?: string;
+    sourceId?: string;
+    jointIds?: string[];
     sender: string;
     content: string;
     role: ChatRoleConfig;
@@ -25,6 +28,7 @@ interface KnowledgeUsage {
         calls: number;
         chunks: number;
         sources: number;
+        lookup_status?: string;
         ruleset_ids?: string[];
         knowledge_versions?: string[];
         topics?: string[];
@@ -34,6 +38,9 @@ interface KnowledgeUsage {
 }
 
 interface SendAIOptions {
+    resumeId?: string;
+    sourceIds?: string[];
+    startedAt?: number;
     scenarioStart?: boolean;
     worldOverride?: boolean;
     /** §6.6：把该道具作为本次请求的上下文（服务端按可见性再次校验）。 */
@@ -48,6 +55,7 @@ interface CommandDefinition {
 
 interface ChatApiResponse {
     content?: string;
+    posted_messages?: ChatMessage[];
     voice?: VoicePayload;
     error?: string;
     message?: string;
@@ -70,6 +78,7 @@ interface ChatApiResponse {
 }
 
 interface IncomingSocketMessage {
+    sourceIds?: string[];
     room_id?: string;
     message?: ChatMessage;
     type?: "ai_thinking_start" | "ai_thinking_end" | string;
@@ -99,7 +108,9 @@ let activeSuggestions: string[] | null = null;
 // 断线重连后带上 scenarioStart 重发，避免普通消息误触发开场。
 let restoredScenarioStart = false;
 const thinkingTimers = new Map<string, number>();
-const THINKING_STORAGE_KEY = "trpg_ai_thinking";
+function thinkingStorageKey(): string {
+    return "trpg_ai_thinking:" + getCurrentUserId() + ":" + getCurrentRoom()?.id;
+}
 // 其他玩家「正在输入」状态：key 为发送者标识，value 为显示名与超时定时器。
 const typingUsers = new Map<string, { name: string; timer: number }>();
 const TYPING_EMIT_INTERVAL_MS = 1800;
@@ -153,6 +164,152 @@ function bindChatAvatarCards(): void {
     });
 }
 
+// Use the browser's Chinese collation order for initials without loading a dictionary.
+const memberCollator = new Intl.Collator("zh-Hans-u-co-pinyin");
+function memberInitials(name: string): string {
+    const order = memberCollator;
+    const starts = Array.from("阿八擦搭蛾发噶哈击喀垃妈拿哦啪期然撒塌挖昔压匝");
+    return Array.from(name.toLowerCase(), ch => {
+        if (!/[\u4e00-\u9fff]/.test(ch)) return ch;
+        const i = starts.findIndex(start => order.compare(ch, start) < 0);
+        return "abcdefghjklmnopqrstwxyz"[i < 0 ? starts.length - 1 : Math.max(0, i - 1)];
+    }).join("");
+}
+
+function initMemberCompletion(input: HTMLInputElement): void {
+    const menu = document.createElement("div");
+    menu.id = "memberCompletion";
+    menu.className = "command-palette";
+    menu.style.display = "none";
+    document.body.append(menu);
+    let choices: {name: string; account: string; nickname: string}[] = [];
+    let start = 0, end = 0, active = 0;
+    function hide(): void {
+        choices = [];
+        menu.style.display = "none";
+    }
+    function choose(index: number): void {
+        const item = choices[index];
+        if (!item) return;
+        hide();
+        input.focus();
+        input.setRangeText(item.name, start, end, "end");
+        input.dispatchEvent(new Event("input", {bubbles: true}));
+    }
+    function select(index: number): void {
+        active = (index + choices.length) % choices.length;
+        Array.from(menu.children).forEach((el, i) => el.classList.toggle("is-active", i === active));
+        menu.children[active]?.scrollIntoView({block: "nearest"});
+    }
+    function suggest(tab: boolean): void {
+        hide();
+        end = input.selectionStart ?? input.value.length;
+        const prefix = input.value.slice(0, end);
+        if (!prefix.trim() || input.value.trimStart().startsWith("/") || input.selectionEnd !== end) return;
+        const at = /[@＠]([^\s@＠，。！？]*)$/.exec(prefix);
+        if (!tab && !at) return;
+        const members = (getCurrentRoom()?.members || []).filter(m =>
+            m.status !== "removed" && m.is_active !== false && m.username
+            && String(m.user_id) !== String(getCurrentUserId())
+        ).map(m => ({account: m.username!, nickname: m.nickname || "", name: m.character_card?.name?.trim() || m.nickname || m.username!}));
+        const pool = members.map(m => ({...m, keys: [m.name, m.account, m.nickname].flatMap(s =>
+            [s.toLowerCase(), memberInitials(s)])}));
+        start = at ? at.index : end;
+        const matches = (q: string) => pool.filter(m => m.keys.some(k => k.startsWith(q.toLowerCase())));
+        if (at) choices = matches(at[1] || "");
+        else {
+            // Longest matching suffix keeps the text on both sides of the caret intact.
+            for (let i = Math.max(0, end - 48); i <= end; i++) {
+                choices = matches(prefix.slice(i));
+                if (choices.length) { start = i; break; }
+            }
+        }
+        if (!choices.length) return;
+        if (tab && choices.length === 1 && start < end) { choose(0); return; }
+        menu.replaceChildren();
+        choices.forEach((item, i) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "command-palette-item";
+            button.textContent = [...new Set([item.name, item.nickname, item.account].filter(Boolean))].join("  ·  ");
+            button.onmousedown = e => e.preventDefault();
+            button.onclick = () => choose(i);
+            menu.append(button);
+        });
+        const r = input.getBoundingClientRect();
+        Object.assign(menu.style, {left: r.left + "px", bottom: (innerHeight - r.top + 8) + "px",
+            width: Math.min(Math.max(220, r.width), innerWidth - r.left - 8) + "px", display: "block"});
+        select(0);
+    }
+    input.addEventListener("input", () => suggest(false));
+    input.addEventListener("blur", () => window.setTimeout(hide, 160));
+    input.addEventListener("click", hide);
+    window.addEventListener("trpg:room-changed", hide);
+    input.addEventListener("keydown", e => {
+        if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+        if (!choices.length) {
+            if (e.key !== "Tab" || !input.value.trim() || input.value.trimStart().startsWith("/")) return;
+            suggest(true);
+        } else if (e.key === "Enter" || (e.key === "Tab" && choices.length === 1)) choose(active);
+        else if (e.key === "Tab" || e.key === "ArrowDown") select(active + 1);
+        else if (e.key === "ArrowUp") select(active - 1);
+        else if (e.key === "Escape") hide();
+        else { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) hide(); return; }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+    }, true);
+}
+
+interface JointAction {id: string; uid: string; sender: string; character: string; content: string}
+interface JointStatus {ms: number; actions?: JointAction[]}
+
+async function collectActions(roomId: string, message: ChatMessage): Promise<JointAction[]> {
+    const batch = message.joint_window!;
+    const userId = getCurrentUserId();
+    // Additional actions from the same browser share the latest countdown.
+    document.getElementById("jointActionCountdown")?.remove();
+    const panel = document.createElement("div");
+    panel.id = "jointActionCountdown";
+    panel.className = "command-palette";
+    const text = document.createElement("span");
+    const advance = document.createElement("button");
+    advance.type = "button";
+    advance.textContent = "立即推进";
+    advance.onclick = () => { advance.disabled = true; };
+    panel.append(text, advance);
+    const input = document.getElementById("chatInput")!;
+    const rect = input.getBoundingClientRect();
+    Object.assign(panel.style, {left: rect.left + "px", bottom: (innerHeight - rect.top + 8) + "px",
+        padding: "8px", zIndex: "1100"});
+    document.body.append(panel);
+    let ms = batch.ms;
+    let failures = 0;
+    const current = () => getCurrentRoom()?.id === roomId && getCurrentUserId() === userId;
+    try {
+        while (current()) {
+            text.textContent = "正在等待其他调查员行动 · " + Math.ceil(ms / 1000) + " 秒　";
+            if (ms) await new Promise(resolve => window.setTimeout(resolve, Math.min(ms, 500)));
+            if (!current()) return [];
+            try {
+                const result = await TrpgApi.post<ApiResponse<JointStatus>>(
+                    `/api/rooms/${roomId}/joint-turns/${batch.id}/${message.id}`, {advance: advance.disabled});
+                if (!current()) return [];
+                if (!result.success || !result.data) break;
+                if (result.data.actions) return result.data.actions;
+                ms = result.data.ms;
+                failures = 0;
+            } catch {
+                if (++failures >= 3) break;
+                ms = 500;
+            }
+        }
+        if (current()) showNotification("联合行动等待中断，请查看房间回复后再试", "error");
+        return [];
+    } finally {
+        panel.remove();
+    }
+}
+
 function initChat(): void {
     const chatInput = document.getElementById("chatInput") as HTMLInputElement | null;
     const sendButton = document.getElementById("sendButton") as HTMLButtonElement | null;
@@ -166,6 +323,7 @@ function initChat(): void {
     void loadAIRoles();
     initWebSocket();
     initCommandPalette(activeChatInput);
+    initMemberCompletion(activeChatInput);
     initTypingIndicator(activeChatInput);
     window.TrpgDiceTable?.init();
     restoreThinkingState();
@@ -335,7 +493,9 @@ function initChat(): void {
                     ? { target_role: matchedRole.name }
                     : {}),
             };
-        await sendVisibleMessage("player", message, messageMetadata);
+        const visible = await sendVisibleMessage("player", message, messageMetadata,
+            aiReachable && matchedRole?.id === "kp");
+        if (!currentRoomForSend || getCurrentRoom()?.id !== currentRoomForSend.id) return;
         if (!isAIMessage || !matchedRole) return;
 
         if (currentRoomForSend?.archived) {
@@ -347,9 +507,19 @@ function initChat(): void {
             return;
         }
 
+        const actions = visible?.joint_window && currentRoomForSend
+            ? await collectActions(currentRoomForSend.id, visible) : undefined;
+        if (actions && (!actions.length || getCurrentRoom()?.id !== currentRoomForSend?.id)) return;
+        const participants = [...new Set(actions?.map(a => a.uid) || [])];
+        const content = !actions ? message : participants.length < 2
+            ? actions.map(a => a.content).join("\n")
+            : ["【联合行动】以下调查员同时行动。请合并回复，同一地点只介绍一次，已到达则承接现状。逐人处理各自动作、检定、道具与证据，不替未参与者行动。",
+                ...actions.map(a => JSON.stringify({玩家: a.sender, 调查员: a.character, 行动: a.content}))].join("\n");
         pendingMessages.push({
-            sender: getCurrentUsername(),
-            content: message,
+            sender: [...new Set(actions?.map(a => a.sender) || [])].join("、") || visible?.sender_name || getCurrentUsername(),
+            content,
+            roomId: currentRoomForSend.id,
+            ...(actions ? { jointIds: actions.map(a => a.id) } : visible?.id ? { sourceId: visible.id } : {}),
             role: matchedRole,
             time: new Date().toLocaleTimeString(),
         });
@@ -366,6 +536,7 @@ function initChat(): void {
         void sendMessage();
     });
     activeChatInput.addEventListener("keydown", (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             void sendMessage();
@@ -750,7 +921,8 @@ async function askAboutProp(propId: string, question: string): Promise<void> {
         showNotification("请先登录后再发送消息", "error");
         return;
     }
-    if (!getCurrentRoom()) {
+    const propRoom = getCurrentRoom();
+    if (!propRoom) {
         showNotification("请先加入房间后再发送消息", "error");
         return;
     }
@@ -761,6 +933,7 @@ async function askAboutProp(propId: string, question: string): Promise<void> {
         role,
         time: new Date().toLocaleTimeString(),
         propId: id,
+        roomId: propRoom.id,
     });
     if (isAIThinking) {
         showNotification("消息已加入队列，请等待 AI 回复完成后发送", "info");
@@ -769,47 +942,96 @@ async function askAboutProp(propId: string, question: string): Promise<void> {
     await sendToAI(chatInput, sendButton, { propId: id });
 }
 
+async function requestOrResumeTurn(body: Record<string, unknown>, resume: boolean): Promise<TrpgResponse<ChatApiResponse>> {
+    const end = Date.now() + 15 * 60 * 1000;
+    const sameRoom = () => body.room_id === (getCurrentRoom()?.id || null) && body.user_id === getCurrentUserId();
+    // A lost HTTP response can leave fetch pending even after the server finished.
+    // Keep the original request alive. Subsequent checks only look up its session-bound result.
+    const lookup = {room_id: body.room_id, ai_request_id: body.ai_request_id, resume_only: true};
+    while (sameRoom() && Date.now() < end) {
+        let timer: number | undefined;
+        const probe = new AbortController();
+        try {
+            const request = TrpgApi.requestWithResponse<ChatApiResponse>("/api/chat", {
+                method: "POST", body: resume ? lookup : body, signal: resume ? probe.signal : null,
+            });
+            const result = body.room_id ? await Promise.race([
+                request,
+                new Promise<null>(resolve => {
+                    timer = window.setTimeout(() => resolve(null), resume ? 6000 : 15000);
+                }),
+            ]) : await request;
+            if (!sameRoom()) break;
+            if (result && ![202, 502, 503, 504].includes(result.response.status)) return result;
+        } catch (error) {
+            if (!(error instanceof TypeError) || !body.room_id) throw error;
+        } finally {
+            window.clearTimeout(timer);
+            probe.abort();
+        }
+        if (!body.room_id) break;
+        resume = true;
+        updateThinkingStage(String(body.ai_request_id), "正在找回本回合回复…", "retrying");
+        await new Promise(resolve => window.setTimeout(resolve, 2000));
+    }
+    throw new Error("请返回原房间查看这一回合");
+}
+
 async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonElement, options: SendAIOptions = {}): Promise<void> {
     if (pendingMessages.length === 0) return;
-    const requestMessages = pendingMessages.slice();
+    const roomId = getCurrentRoom()?.id;
+    const uid = getCurrentUserId();
+    const stillHere = () => getCurrentRoom()?.id === roomId && getCurrentUserId() === uid;
+    pendingMessages = pendingMessages.filter(m => !m.roomId || m.roomId === roomId);
+    // 仅合并同一角色的连续公开发言。私密提问、开场、联合行动各自独立。
+    const first = pendingMessages[0];
+    if (!first) return;
+    const boundary = pendingMessages.findIndex(m => !m.sourceId || m.role.id !== first.role.id);
+    const count = options.resumeId ? 1 : boundary < 0 ? pendingMessages.length : Math.max(1, boundary);
+    const requestMessages = pendingMessages.slice(0, count);
+    // 绑定本次请求，避免其他玩家在生成期间插话导致标错对象。
+    const replyTo = options.scenarioStart ? "" : requestMessages[0]?.sender?.trim() || "";
     const propId = options.propId || requestMessages.find((message) => message.propId)?.propId || "";
     // 带 prop_id 的答复只包含提问者可见（可能被脱敏）的道具内容，
     // 不能落库/广播给全房，否则等于把定向内容公开（B2）。
     const isPropQuestion = Boolean(propId);
+    const sourceIds = options.scenarioStart || isPropQuestion || first.role.id !== "kp" ? []
+        : options.sourceIds || first.jointIds || requestMessages.flatMap(m => m.sourceId ? [m.sourceId] : []);
 
     isAIThinking = true;
     // 用户刚发起与 KP 的交互，顺手解锁语音自动播放，确保首条 KP 回复直接出声。
     window.TrpgVoice?.unlock?.();
     updateInputState(chatInput, sendButton);
 
-    const aiRequestId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const aiRequestId = options.resumeId || `ai-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const thinkingMessageId = aiRequestId;
-    const startTime = Date.now();
+    const startTime = options.startedAt || Date.now();
     const role = pendingMessages[0]?.role || aiRoles[0] || { id: "kp", name: "KP" };
-    addThinkingMessage(thinkingMessageId, role.name || "KP", startTime);
+    addThinkingMessage(thinkingMessageId, role.name || "KP", startTime, sourceIds);
     updateThinkingStage(aiRequestId, "正在准备上下文", "preparing");
-    persistThinkingState({ id: thinkingMessageId, roomId: getCurrentRoom()?.id || null, roleName: role.name || "KP", roleId: role.id || "kp", content: pendingMessages.map((message) => message.content).join("\n"), startedAt: startTime, scenarioStart: options.scenarioStart === true });
-    broadcastAIThinkingStart(aiRequestId, role.name || "KP", startTime);
+    persistThinkingState({ propId, replyTo, sourceIds, id: thinkingMessageId, roomId: roomId || null, roleName: role.name || "KP", roleId: role.id || "kp", content: "恢复上一回合", startedAt: startTime, scenarioStart: options.scenarioStart === true });
+    if (!isPropQuestion) broadcastAIThinkingStart(aiRequestId, role.name || "KP", startTime, sourceIds);
 
     try {
         const shouldSendRoleId = (role.id && role.id !== "kp") || canManageCurrentRoom();
-        const { response, data } = await TrpgApi.requestWithResponse<ChatApiResponse>("/api/chat", {
-            method: "POST",
-            body: {
+        const { response, data } = await requestOrResumeTurn({
                 content: requestMessages.map((message) => message.content).join("\n"),
                 messages: requestMessages,
+                joint_ids: requestMessages[0]?.jointIds,
+                source_ids: first.jointIds || !sourceIds.length ? undefined : sourceIds,
                 ...(shouldSendRoleId ? { role_id: role.id || "kp" } : {}),
                 user_id: getCurrentUserId(),
                 room_id: getCurrentRoom()?.id || null,
                 ai_request_id: aiRequestId,
+                publish_reply: Boolean(sourceIds.length && !isPropQuestion && !options.scenarioStart && !getCurrentRoom()?.invisible_view),
+                live_preview: true,
                 scenario_start: options.scenarioStart === true,
                 // 世界意志：跳过剧本保护与战斗判定的直执行请求（后端会再次校验权限）。
                 world_override: options.worldOverride === true || requestMessages.some((message) => message.worldOverride === true),
                 // 个人沉浸偏好：后端在站点允许范围内再次 clamp，房间仍可收紧。
                 immersive_personal: window.TrpgImmersive?.getPersonalPreferences?.() || undefined,
                 prop_id: propId || undefined,
-            },
-        });
+        }, Boolean(options.resumeId));
         if (!response.ok) {
             throw new Error(data.message || chatT("chat.error.api", "API 请求失败: {status}", { status: response.status }));
         }
@@ -819,7 +1041,7 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
         const messageContent = data.content || data.error || chatT("chat.error.unknown", "AI 回复失败: 未知错误");
 
         pendingMessages = pendingMessages.slice(requestMessages.length);
-        const toolMessages = data.tool_messages || [];
+        const posted = data.posted_messages;
         const directMessages = data.direct_messages
             || (data.direct_message ? [data.direct_message] : []);
         // 系统发布的盒装开场读白必须在 KP 承接回复之前展示并落库，
@@ -830,30 +1052,39 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
         const postDirectMessages = directMessages.filter(
             (msg) => (msg?.metadata as Record<string, unknown> | undefined)?.message_kind !== "opening",
         );
-        for (const openingMsg of preDirectMessages) {
-            const persistedOpening = await persistDirectRoomMessage(openingMsg);
-            if (persistedOpening) {
-                renderRoomMessage(persistedOpening);
-                broadcastMessage(persistedOpening);
+        if (posted) {
+            // The socket event may arrive before or after HTTP. renderRoomMessage
+            // uses the server message id to avoid double playback and double bubbles.
+            clearThinkingMessage(aiRequestId);
+            for (const message of posted) renderRoomMessage(message, true);
+        } else {
+            const toolMessages = data.tool_messages || [];
+            for (const openingMsg of preDirectMessages) {
+                const persistedOpening = await persistDirectRoomMessage(openingMsg);
+                if (!stillHere()) return;
+                if (persistedOpening) {
+                    renderRoomMessage(persistedOpening);
+                    broadcastMessage(persistedOpening);
+                }
             }
-        }
-        // 战斗轮的检定与伤害明细只进战斗面板与战斗日志，不再作为聊天消息刷屏。
-        for (const toolMessage of toolMessages) {
-            if (isCombatPanelMessage(toolMessage)) continue;
-            const visibleMessage = await persistToolMessageWithTimeout(toolMessage);
-            if (visibleMessage) {
-                renderRoomMessage(visibleMessage);
-                broadcastMessage(visibleMessage);
+            // 战斗轮的检定与伤害明细只进战斗面板与战斗日志，不再作为聊天消息刷屏。
+            for (const toolMessage of toolMessages) {
+                if (isCombatPanelMessage(toolMessage)) continue;
+                const visibleMessage = await persistToolMessageWithTimeout(toolMessage);
+                if (!stillHere()) return;
+                if (visibleMessage) {
+                    renderRoomMessage(visibleMessage);
+                    broadcastMessage(visibleMessage);
+                }
             }
+            if (preDirectMessages.length > 0 || toolMessages.length > 0) {
+                moveThinkingMessageToEnd(thinkingMessageId);
+            }
+            replaceThinkingMessage(thinkingMessageId, messageContent, processingTime, tokenCount, data.cache_hit_rate ?? null, data.knowledge_usage, replyTo);
+            if (!isPropQuestion) broadcastAIThinkingEnd(aiRequestId);
         }
-        if (preDirectMessages.length > 0 || toolMessages.length > 0) {
-            moveThinkingMessageToEnd(thinkingMessageId);
-        }
-        replaceThinkingMessage(thinkingMessageId, messageContent, processingTime, tokenCount, data.cache_hit_rate ?? null, data.knowledge_usage);
-        broadcastAIThinkingEnd(aiRequestId);
-        clearPersistedThinkingState(aiRequestId);
 
-        const persisted = isPropQuestion
+        const persisted = isPropQuestion || posted
             ? null
             : await persistRoomMessage("kp", messageContent, {
                 processingTime,
@@ -870,6 +1101,8 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
                 // 配音片段随消息 metadata 持久化，历史回看也能单条重播。
                 ...(data.voice ? { voice: data.voice, voice_segments: data.voice.segments } : {}),
             });
+        if (!stillHere()) return;
+        clearPersistedThinkingState(aiRequestId);
         let voiceHandled = false;
         if (persisted) {
             persisted.sender_name = role.name || "KP";
@@ -891,9 +1124,16 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
             // 发起端不渲染自己的广播消息，评价按钮要按落库后的消息 id 补挂到这条气泡上。
             const feedbackElement = voiceElement
                 || document.querySelector<HTMLElement>(`#chatHistory .message[data-id="${String(persisted.id)}"]`);
+            if (feedbackElement) showKpReply(feedbackElement, persisted.metadata);
+            if (feedbackElement && persisted.id && chatWindow && sameChat(chatWindow) && !chatWindow.ids.has(persisted.id)) {
+                feedbackElement.dataset.id = persisted.id;
+                chatWindow.ids.add(persisted.id);
+                chatWindow.mounted.push(persisted);
+                trimChatTail(chatWindow);
+            }
             attachMessageFeedbackBar(feedbackElement, { ...persisted, type: "kp" });
         }
-        if (!voiceHandled && data.voice) {
+        if (!posted && !voiceHandled && data.voice) {
             // 道具问答等不落库消息或 DOM 兜底路径：仍自动朗读 KP 回复。
             const fallbackElement = document.querySelector<HTMLElement>(
                 `#chatHistory .message[data-ai-request-id="${String(aiRequestId)}"]`
@@ -940,6 +1180,7 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
 
         for (const directMessage of postDirectMessages) {
             const persistedDirectMessage = await persistDirectRoomMessage(directMessage);
+            if (!stillHere()) return;
             if (persistedDirectMessage) {
                 renderRoomMessage(persistedDirectMessage);
                 broadcastMessage(persistedDirectMessage);
@@ -951,11 +1192,12 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
         void triggerAiControlledTeammates();
 
     } catch (error) {
+        if (!stillHere()) return;
         const processingTime = Math.round((Date.now() - startTime) / 1000);
         replaceThinkingMessage(thinkingMessageId, chatT("chat.error.reply", "AI 回复失败: {detail}", { detail: chatErrorMessage(error) }), processingTime, null);
-        broadcastAIThinkingEnd(aiRequestId);
+        if (!isPropQuestion) broadcastAIThinkingEnd(aiRequestId);
         clearPersistedThinkingState(aiRequestId);
-        pendingMessages = [];
+        pendingMessages = pendingMessages.filter(m => !requestMessages.includes(m));
     } finally {
         isAIThinking = false;
         updateInputState(chatInput, sendButton);
@@ -1039,7 +1281,9 @@ async function sendWorldOverrideMessage(text: string): Promise<void> {
     }
     const role = aiRoles.find((item) => item.id === "kp") || aiRoles[0] || { id: "kp", name: "KP" };
     await sendVisibleMessage("player", message);
+    if (room.id !== getCurrentRoom()?.id) return;
     pendingMessages.push({
+        roomId: room.id,
         sender: getCurrentUsername(),
         content: message,
         role,
@@ -1077,6 +1321,7 @@ async function runInterludeOpening(prompt: string): Promise<void> {
     if (!chatInput || !sendButton) return;
     const kpRole = aiRoles.find((role) => role.id === "kp") || aiRoles[0] || { id: "kp", name: "KP" };
     pendingMessages.push({
+        roomId: room.id,
         sender: getCurrentUsername(),
         content: text,
         role: kpRole,
@@ -1119,6 +1364,7 @@ async function startScenario(): Promise<void> {
 
     const role = aiRoles.find((item) => item.id === "kp") || aiRoles[0] || { id: "kp", name: "KP" };
     pendingMessages.push({
+        roomId: room.id,
         sender: "系统",
         content: "@KP 开启当前房间剧本",
         role,
@@ -1399,11 +1645,13 @@ async function sendVisibleMessage(
     type: string,
     content: string,
     metadata: Record<string, unknown> = {},
+    collect = false,
 ): Promise<ChatMessage | null> {
     const room = getCurrentRoom();
     if (room) {
         if (room.invisible_view) return null;
-        const message = await persistRoomMessage(type, content, metadata);
+        const message = await persistRoomMessage(type, content, metadata, collect);
+        if (room.id !== getCurrentRoom()?.id) return null;
         if (message) {
             renderRoomMessage(message);
             broadcastMessage(message);
@@ -1473,11 +1721,12 @@ function persistToolMessageWithTimeout(message: ChatMessage): Promise<ChatMessag
     ]);
 }
 
-async function persistRoomMessage(type: string, content: string, metadata: Record<string, unknown> = {}): Promise<ChatMessage | null> {
+async function persistRoomMessage(type: string, content: string, metadata: Record<string, unknown> = {}, collect = false): Promise<ChatMessage | null> {
     const room = getCurrentRoom();
     if (!room || room.invisible_view) return null;
 
-    const payload: ChatMessage = {
+    const payload: ChatMessage & {collect_actions?: boolean} = {
+        ...(collect ? { collect_actions: true } : {}),
         type,
         content,
         metadata,
@@ -1813,24 +2062,40 @@ function openMediaFromContainer(container: HTMLElement, url: string, kind: "imag
     openChatMediaLightbox(url, kind, items, index >= 0 ? index : 0);
 }
 
+// 当历史 HTML 被重新挂载时，旧的 data 属性依然存在，点击监听器却已丢失。
+const boundChatMedia = new WeakSet<Element>();
+
 /** 后处理消息 HTML：图片显示为缩略图、视频链接替换为内嵌播放器，并统一绑定放大预览。 */
 function enhanceMessageMedia(container: HTMLElement): void {
     container.querySelectorAll<HTMLImageElement>("img").forEach((image) => {
         image.classList.add("chat-media-thumb");
         image.loading = "lazy";
         image.decoding = "async";
-        if (image.dataset.mediaBound === "1") return;
-        image.dataset.mediaBound = "1";
+        if (boundChatMedia.has(image)) return;
+        boundChatMedia.add(image);
         image.addEventListener("error", () => showMediaFallback(image, image.alt || "图片"), { once: true });
-        image.addEventListener("click", () => {
+        image.tabIndex = 0;
+        image.setAttribute("role", "button");
+        image.setAttribute("aria-label", "放大查看" + (image.alt || "图片"));
+        image.addEventListener("click", event => {
+            event.preventDefault();
+            const link = image.closest<HTMLAnchorElement>("a[href]");
             const url = image.currentSrc || image.src;
-            if (url) openMediaFromContainer(container, url, "image");
+            if (link && chatMediaKind(link.href) === "image" && link.href !== url) {
+                openChatMediaLightbox(link.href, "image");
+            } else if (url) openMediaFromContainer(container, url, "image");
+        });
+        image.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                image.click();
+            }
         });
     });
 
     container.querySelectorAll<HTMLVideoElement>("video").forEach((video) => {
-        if (video.dataset.mediaBound === "1") return;
-        video.dataset.mediaBound = "1";
+        if (boundChatMedia.has(video)) return;
+        boundChatMedia.add(video);
         video.addEventListener("error", () => showMediaFallback(video, "视频"), { once: true });
         video.addEventListener("dblclick", () => {
             const url = video.currentSrc || video.src;
@@ -1840,8 +2105,18 @@ function enhanceMessageMedia(container: HTMLElement): void {
 
     container.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((anchor) => {
         const href = anchor.getAttribute("href") || "";
-        if (chatMediaKind(href) !== "video" || anchor.dataset.mediaBound === "1") return;
-        anchor.dataset.mediaBound = "1";
+        if (boundChatMedia.has(anchor) || anchor.querySelector("img") || anchor.hasAttribute("download")) return;
+        if (chatMediaKind(href) === "image" && /^https?:$/.test(anchor.protocol)) {
+            boundChatMedia.add(anchor);
+            anchor.addEventListener("click", event => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                openChatMediaLightbox(anchor.href, "image");
+            });
+            return;
+        }
+        if (chatMediaKind(href) !== "video") return;
+        boundChatMedia.add(anchor);
         const wrapper = document.createElement("div");
         wrapper.className = "chat-media-video";
         const video = document.createElement("video");
@@ -1919,8 +2194,11 @@ function addMessage(
         decorateLatex(renderedContentElement);
         enhanceMessageMedia(renderedContentElement);
     }
+    if (type === "kp" && !isThinking && message?.metadata) showKpReply(messageDiv, message.metadata);
+    const followTail = chatBatchRendering === 0 && (type === "player" || isThinking
+        || chatHistory.scrollHeight - chatHistory.clientHeight - chatHistory.scrollTop < 64);
     chatHistory.appendChild(messageDiv);
-    if (chatBatchRendering === 0) chatHistory.scrollTop = chatHistory.scrollHeight;
+    if (chatBatchRendering === 0 && followTail) chatHistory.scrollTop = chatHistory.scrollHeight;
     return resolvedMessageId;
 }
 
@@ -1929,12 +2207,22 @@ function renderProcessingTime(type: string, processingTime: number | null, token
     return window.TrpgTemplates.render("chat-processing-time", { text: processingTimeText(processingTime, tokenCount, cacheHitRate) });
 }
 
-function addThinkingMessage(messageId: string | number, roleName = "KP", startedAt = Date.now()): void {
+function addThinkingMessage(messageId: string | number, roleName = "KP", startedAt = Date.now(), sourceIds?: string[]): void {
     addMessage("kp", roleName, "AI 正在思考中...", messageId, true, 0);
     const messageElement = document.querySelector<HTMLElement>(`.message[data-id="${String(messageId)}"]`);
     if (messageElement) {
         messageElement.setAttribute("data-ai-request-id", String(messageId));
         messageElement.setAttribute("data-started-at", String(startedAt));
+        if (Array.isArray(sourceIds) && sourceIds.length && chatWindow && sameChat(chatWindow)) {
+            // 预览只引用本机已收到的公开发言。最终答案以服务器核对后的引用为准。
+            const sources = new Set(sourceIds);
+            const quotes = chatWindow.mounted.filter(m => m.type === "player" && m.id && sources.has(m.id)
+                && m.metadata?.chat_target === "kp" && !m.metadata.target_role).map(m => ({
+                id: m.id, sender: m.sender_name, character: m.metadata?.speaker_character || "",
+                excerpt: m.content.replace(/\s+/g, " ").slice(0, 120),
+            }));
+            showKpReply(messageElement, {reply_quotes: quotes});
+        }
     }
     startThinkingElapsedTimer(String(messageId), startedAt);
 }
@@ -1942,8 +2230,19 @@ function addThinkingMessage(messageId: string | number, roleName = "KP", started
 function renderKnowledgeUsage(usage?: KnowledgeUsage): string {
     if (!usage) return "";
     const parts: string[] = [];
-    if (usage.ruleset.called) parts.push(`规则书 ${usage.ruleset.chunks} 段`);
-    else parts.push("规则书未调用");
+    if (!usage.ruleset.called) parts.push("规则书未调用");
+    else if (usage.ruleset.chunks > 0) parts.push(`规则书 ${usage.ruleset.chunks} 段`);
+    else {
+        const reasons: Record<string, string> = {
+            disabled: "规则书未启用",
+            not_indexed: "规则书未建索引",
+            unselected: "规则书未选择版本",
+            version_missing: "规则书版本不可用",
+            lookup_error: "规则书检索失败",
+            no_match: "规则书未匹配",
+        };
+        parts.push(reasons[usage.ruleset.lookup_status || ""] || "规则书未匹配");
+    }
     if (usage.scenario.chunks > 0) parts.push(`剧本 ${usage.scenario.chunks} 段`);
     if (!usage.used && !usage.ruleset.called) parts.splice(0, parts.length, "本次未调用知识库");
     if (usage.cached) parts.push("缓存结果");
@@ -2213,7 +2512,8 @@ function attachMessageFeedbackBar(messageElement: HTMLElement | null, message: C
     }
 
     render();
-    scheduleFeedbackFetch(async () => {
+    observeFeedback(messageElement, () => scheduleFeedbackFetch(async () => {
+        if (touched || !messageElement.isConnected || getCurrentRoom()?.id !== roomId) return;
         try {
             const response = await TrpgApi.get<ApiResponse<MessageFeedbackView>>(
                 `/api/rooms/${room.id}/messages/${messageId}/feedback`,
@@ -2228,7 +2528,7 @@ function attachMessageFeedbackBar(messageElement: HTMLElement | null, message: C
         } catch (error) {
             console.warn("读取回复评价失败", error);
         }
-    });
+    }));
 }
 
 function renderThinkingContent(label: string): string {
@@ -2314,20 +2614,83 @@ function revealKpContent(container: HTMLElement): void {
 }
 
 function updateThinkingStage(aiRequestId: string, label: string, stage = ""): void {
-    const messageElement = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${aiRequestId}"]`);
+    const messageElement = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${CSS.escape(aiRequestId)}"]`);
     if (!messageElement) return;
     const labelElement = messageElement.querySelector<HTMLElement>("[data-thinking-label]");
     if (labelElement && label) labelElement.textContent = label;
     if (stage) messageElement.setAttribute("data-thinking-stage", stage);
 }
 
-function replaceThinkingMessage(messageId: string | number, newContent: string, processingTime: number, tokenCount: number | null, cacheHitRate: number | null = null, knowledgeUsage?: KnowledgeUsage): void {
+function chatTargetBadge(name: string): string {
+    if (!name) return "";
+    const target = chatEscapeHtml(name);
+    return `<span class="message-target-badge is-kp" title="已发送给 ${target}">→ ${target}</span>`;
+}
+
+interface KpQuote {
+    id: string;
+    sender: string;
+    character: string;
+    excerpt: string;
+}
+
+function showKpReply(element: HTMLElement, metadata?: Record<string, unknown>): void {
+    const header = element.querySelector<HTMLElement>(".message-header");
+    if (!header) return;
+    header.querySelector(".message-target-badge")?.remove();
+    element.querySelector(".kp-quotes")?.remove();
+    const quotes: KpQuote[] = Array.isArray(metadata?.reply_quotes)
+        ? metadata.reply_quotes.filter(q => q && typeof q.id === "string" && q.id
+            && typeof q.sender === "string" && typeof q.character === "string" && typeof q.excerpt === "string") : [];
+    const recipients = [...new Set(quotes.map(q => q.character || q.sender))];
+    const name = recipients.join("、") || (typeof metadata?.reply_to_name === "string" ? metadata.reply_to_name.trim() : "");
+    if (name) header.querySelector(".message-sender")?.insertAdjacentHTML("afterend", chatTargetBadge(name));
+    if (!quotes.length) return;
+    const list = document.createElement("div");
+    list.className = "kp-quotes";
+    list.setAttribute("aria-label", "KP 回复的发言");
+    for (const q of quotes) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "kp-quote";
+        const author = document.createElement("b");
+        author.textContent = q.character && q.character !== q.sender ? q.character + " · " + q.sender : q.sender;
+        const text = document.createElement("span");
+        text.textContent = q.excerpt;
+        row.title = "定位原话 · " + author.textContent + "  " + q.excerpt;
+        row.setAttribute("aria-label", row.title);
+        row.append(author, text);
+        row.onclick = async () => {
+            const view = chatWindow;
+            if (!view || !sameChat(view) || row.disabled) return;
+            row.disabled = true;
+            try {
+                const original = await window.revealChatMessage?.(q.id);
+                if (!sameChat(view)) return;
+                if (!original?.isConnected || !original.matches(".player-message,.other-message")) {
+                    showNotification("未找到这条原消息", "info");
+                    return;
+                }
+                const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+                original.scrollIntoView({block: "center", behavior: reduced ? "instant" : "smooth"});
+                original.classList.add("kp-quote-focus");
+                window.setTimeout(() => original.classList.remove("kp-quote-focus"), 2200);
+            } finally {
+                row.disabled = false;
+            }
+        };
+        list.append(row);
+    }
+    header.after(list);
+}
+
+function replaceThinkingMessage(messageId: string | number, newContent: string, processingTime: number, tokenCount: number | null, cacheHitRate: number | null = null, knowledgeUsage?: KnowledgeUsage, replyTo = ""): void {
     stopThinkingElapsedTimer(String(messageId));
     const targetMessage = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${String(messageId)}"]`)
         || document.querySelector<HTMLElement>(`.message[data-id="${messageId}"]`);
 
     if (!targetMessage) {
-        addMessage("kp", "KP", newContent, null, false, processingTime, tokenCount, cacheHitRate, { content: newContent, metadata: { knowledgeUsage } });
+        addMessage("kp", "KP", newContent, null, false, processingTime, tokenCount, cacheHitRate, { content: newContent, metadata: { knowledgeUsage } }, chatTargetBadge(replyTo));
         return;
     }
 
@@ -2337,8 +2700,11 @@ function replaceThinkingMessage(messageId: string | number, newContent: string, 
         contentDiv.className = "message-content markdown-body";
         decorateLatex(contentDiv);
         enhanceMessageMedia(contentDiv);
-        revealKpContent(contentDiv);
+        if (!contentDiv.dataset.preview) revealKpContent(contentDiv);
         window.TrpgThemeFx?.emit("kp_arrival", { sourceElement: contentDiv });
+    }
+    if (replyTo && !targetMessage.querySelector(".message-target-badge")) {
+        targetMessage.querySelector(".message-sender")?.insertAdjacentHTML("afterend", chatTargetBadge(replyTo));
     }
     targetMessage.classList.remove("thinking");
 
@@ -2386,7 +2752,7 @@ function stopThinkingElapsedTimer(aiRequestId: string): void {
 }
 
 function updateThinkingElapsed(aiRequestId: string, startedAt: number): void {
-    const messageElement = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${aiRequestId}"]`);
+    const messageElement = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${CSS.escape(aiRequestId)}"]`);
     if (!messageElement) {
         stopThinkingElapsedTimer(aiRequestId);
         return;
@@ -2405,57 +2771,69 @@ function updateThinkingElapsed(aiRequestId: string, startedAt: number): void {
 
 function clearThinkingMessage(aiRequestId: string): void {
     stopThinkingElapsedTimer(aiRequestId);
-    document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${aiRequestId}"]`)?.remove();
+    document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${CSS.escape(aiRequestId)}"]`)?.remove();
     clearPersistedThinkingState(aiRequestId);
 }
 
-function persistThinkingState(state: { id: string; roomId: string | null; roleName: string; roleId?: string; content?: string; startedAt: number; scenarioStart?: boolean }): void {
-    try { localStorage.setItem(THINKING_STORAGE_KEY, JSON.stringify(state)); } catch { /* storage may be unavailable */ }
+function persistThinkingState(state: { propId?: string; replyTo?: string; sourceIds?: string[]; id: string; roomId: string | null; roleName: string; roleId?: string; content?: string; startedAt: number; scenarioStart?: boolean }): void {
+    try {
+        sessionStorage.setItem(thinkingStorageKey(), JSON.stringify(state));
+        if (state.roomId) sessionStorage.setItem("trpg_resume_room:" + getCurrentUserId(), state.roomId);
+    } catch { /* storage may be unavailable */ }
 }
 
 function clearPersistedThinkingState(id?: string): void {
     try {
-        const raw = localStorage.getItem(THINKING_STORAGE_KEY);
-        if (!id || !raw || JSON.parse(raw)?.id === id) localStorage.removeItem(THINKING_STORAGE_KEY);
-    } catch { localStorage.removeItem(THINKING_STORAGE_KEY); }
+        const raw = sessionStorage.getItem(thinkingStorageKey());
+        if (!id || !raw || JSON.parse(raw)?.id === id) {
+            sessionStorage.removeItem(thinkingStorageKey());
+            const key = "trpg_resume_room:" + getCurrentUserId();
+            if (sessionStorage.getItem(key) === getCurrentRoom()?.id) sessionStorage.removeItem(key);
+        }
+    } catch { /* storage unavailable */ }
 }
 
 function restoreThinkingState(): void {
     try {
-        const state = JSON.parse(localStorage.getItem(THINKING_STORAGE_KEY) || "null");
+        const state = JSON.parse(sessionStorage.getItem(thinkingStorageKey()) || "null");
         const roomId = getCurrentRoom()?.id || null;
         if (!state?.id || state.roomId !== roomId) return;
-        // 一并恢复 scenarioStart 标志，供断线重连时决定是否按「开启剧本」重发。
+        if (!/^ai-[0-9]+-[a-z0-9]+$/.test(state.id) || Date.now() - Number(state.startedAt) > 900000) {
+            clearPersistedThinkingState();
+            return;
+        }
         restoredScenarioStart = state.scenarioStart === true;
         if (state.content && pendingMessages.length === 0) {
             const role = aiRoles.find((item) => item.id === state.roleId) || aiRoles[0] || { id: state.roleId || "kp", name: state.roleName || "KP" };
-            pendingMessages.push({ sender: getCurrentUsername(), content: String(state.content), role, time: new Date().toLocaleTimeString() });
+            pendingMessages.push({ roomId: state.roomId, sender: state.replyTo || getCurrentUsername(), content: String(state.content), role, time: new Date().toLocaleTimeString() });
         }
-        addThinkingMessage(state.id, state.roleName || "KP", Number(state.startedAt) || Date.now());
+        addThinkingMessage(state.id, state.roleName || "KP", Number(state.startedAt) || Date.now(), state.sourceIds);
     } catch { /* ignore malformed persisted state */ }
 }
 
 function resumePendingAIRequest(): void {
     if (isAIThinking || pendingMessages.length === 0) return;
-    // 仅当被持久化的确实是剧本开始请求时，才允许带 scenarioStart 重发；
-    // 普通消息恢复后保持原样，避免误触发开场。
+    // 恢复仅查询服务器已有结果，不重复执行开场或普通回合。
     const scenarioStart = restoredScenarioStart;
     if (scenarioStart && !canManageCurrentRoom()) {
-        // 同一浏览器共享 localStorage：非房主/管理员（如新加入的玩家）不能凭
-        // 残留状态开启剧本，直接清除并提示。
+        // 角色降级后禁止恢复开场请求。
         clearPersistedThinkingState();
         restoredScenarioStart = false;
         pendingMessages = [];
         showNotification("只有房主或管理员可以开启剧本", "error");
         return;
     }
-    try {
-        const state = JSON.parse(localStorage.getItem(THINKING_STORAGE_KEY) || "null");
-        if (state?.id) clearThinkingMessage(String(state.id));
-    } catch { /* ignore */ }
     const chatInput = document.getElementById("chatInput") as HTMLInputElement | null;
     const sendButton = document.getElementById("sendButton") as HTMLButtonElement | null;
-    if (chatInput && sendButton && getCurrentRoom()) void sendToAI(chatInput, sendButton, scenarioStart ? { scenarioStart: true } : {});
+    if (!chatInput || !sendButton || !getCurrentRoom()) return;
+    const state = JSON.parse(sessionStorage.getItem(thinkingStorageKey()) || "null");
+    if (!state?.id || state.roomId !== getCurrentRoom()?.id) return;
+    stopThinkingElapsedTimer(state.id);
+    document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${state.id}"]`)?.remove();
+    void sendToAI(chatInput, sendButton, {
+        ...(scenarioStart ? { scenarioStart: true } : {}),
+        resumeId: state.id, startedAt: state.startedAt, propId: state.propId, sourceIds: state.sourceIds,
+    });
 }
 
 function moveThinkingMessageToEnd(messageId: string | number): void {
@@ -2490,49 +2868,213 @@ function getCurrentChatMessages(): ChatMessage[] {
     });
 }
 
-function renderChatMessages(messages: ChatMessage[]): void {
-    const chatHistory = document.getElementById("chatHistory");
-    if (!chatHistory) return;
+const CHAT_PAGE_SIZE = 50;
+interface ChatWindowState {
+    roomId: string;
+    userId: string;
+    host: HTMLElement;
+    more: HTMLButtonElement;
+    cursor: string | null;
+    backlog: ChatMessage[];
+    mounted: ChatMessage[];
+    ids: Set<string>;
+    loading?: Promise<boolean>;
+    onScroll: () => void;
+}
+let chatWindow: ChatWindowState | null = null;
+let feedbackObserver: IntersectionObserver | null = null;
+const deferredFeedback = new WeakMap<Element, () => void>();
 
-    chatHistory.innerHTML = "";
+function observeFeedback(element: HTMLElement, start: () => void): void {
+    if (typeof IntersectionObserver === "undefined") return start();
+    feedbackObserver ??= new IntersectionObserver(entries => {
+        for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            feedbackObserver?.unobserve(entry.target);
+            deferredFeedback.get(entry.target)?.();
+            deferredFeedback.delete(entry.target);
+        }
+    }, { root: document.getElementById("chatHistory"), rootMargin: "100px 0px" });
+    deferredFeedback.set(element, start);
+    feedbackObserver.observe(element);
+}
+
+function disposeChatWindow(): void {
+    if (chatWindow) chatWindow.host.removeEventListener("scroll", chatWindow.onScroll);
+    chatWindow = null;
+    feedbackObserver?.disconnect();
+    feedbackObserver = null;
+    feedbackFetchPending.length = 0;
+}
+
+function sameChat(s: ChatWindowState): boolean {
+    return s === chatWindow && s.roomId === String(getCurrentRoom()?.id || "")
+        && s.userId === String(getCurrentUserId());
+}
+
+function updateHistoryButton(s: ChatWindowState): void {
+    s.more.hidden = !s.cursor && !s.backlog.length;
+    s.more.disabled = false;
+    s.more.textContent = "↑ 查看更早的消息";
+}
+
+function renderBatch(messages: ChatMessage[]): void {
+    chatBatchRendering++;
+    try {
+        for (const message of messages) renderRoomMessage(message);
+    } finally {
+        chatBatchRendering--;
+    }
+}
+
+async function prependMessages(s: ChatWindowState): Promise<boolean> {
+    const { host, more } = s;
+    if (!sameChat(s) || more.hidden) return false;
+    more.disabled = true;
+    more.textContent = "正在加载…";
+    try {
+        let page: ChatMessage[];
+        const remote = !s.backlog.length;
+        if (!remote) {
+            page = s.backlog.splice(-CHAT_PAGE_SIZE);
+        } else {
+            const query = new URLSearchParams({message_limit: String(CHAT_PAGE_SIZE), before_message: s.cursor!});
+            const response = await TrpgApi.get<ApiResponse<Pick<Room, "messages" | "messages_before">>>(
+                `/api/rooms/${encodeURIComponent(s.roomId)}/messages?${query}`);
+            if (!sameChat(s)) return false;
+            if (!response.success || !Array.isArray(response.data?.messages)) throw new Error("history");
+            page = response.data.messages;
+            s.cursor = response.data.messages_before || null;
+        }
+        if (remote) page = page.filter(m => {
+            if (!m.id) return true;
+            if (s.ids.has(String(m.id))) return false;
+            s.ids.add(String(m.id));
+            return true;
+        });
+        const anchor = more.nextElementSibling;
+        const top = anchor?.getBoundingClientRect().top ?? 0;
+        const last = host.lastChild!;
+        renderBatch(page);
+        const older = document.createDocumentFragment();
+        while (last.nextSibling) older.append(last.nextSibling);
+        more.after(older);
+        s.mounted.unshift(...page);
+        updateHistoryButton(s);
+        if (anchor) host.scrollTop += anchor.getBoundingClientRect().top - top;
+        return page.length > 0;
+    } catch {
+        more.textContent = "未能加载，点击重试";
+        more.disabled = false;
+        return false;
+    }
+}
+
+function loadEarlier(s: ChatWindowState): Promise<boolean> {
+    return s.loading ??= prependMessages(s).finally(() => { delete s.loading; });
+}
+
+window.revealChatMessage = async id => {
+    const s = chatWindow;
+    if (!s) return null;
+    while (sameChat(s)) {
+        const element = s.host.querySelector<HTMLElement>(`.message[data-id="${CSS.escape(String(id))}"]`);
+        if (element) return element;
+        if (!await loadEarlier(s)) break;
+    }
+    return null;
+};
+
+function renderChatMessages(messages: ChatMessage[], before: string | null = null, reconcile = false): void {
+    const host = document.getElementById("chatHistory");
+    if (!host) return;
+    const ids = new Set<string>();
+    const unique = messages.filter(m => {
+        if (!m?.id) return !!m;
+        if (ids.has(String(m.id))) return false;
+        ids.add(String(m.id));
+        return true;
+    });
+    const tail = unique.slice(-CHAT_PAGE_SIZE);
+    // Clear completed pending requests on entry/reconnect, never on scrollback.
+    for (const m of tail) {
+        const requestId = m.metadata?.aiRequestId;
+        if (typeof requestId === "string" && requestId) clearThinkingMessage(requestId);
+    }
+    const old = chatWindow;
+    // Only reuse a verified, unchanged suffix. Rewind, edits and deletions replace the view.
+    if (reconcile && old && sameChat(old) && old.host === host && tail[0]?.id) {
+        const start = old.mounted.findIndex(m => m.id === tail[0]?.id);
+        const overlap = old.mounted.length - start;
+        if (start >= 0 && overlap <= tail.length && (before || !start && old.more.hidden)
+            && old.mounted.slice(start).every((m,i) => m.id && JSON.stringify(m) === JSON.stringify(tail[i]))) {
+            const follow = host.scrollHeight - host.scrollTop - host.clientHeight < 60;
+            for (const m of tail.slice(overlap)) renderRoomMessage(m);
+            if (follow) host.scrollTop = host.scrollHeight;
+            return;
+        }
+    }
+    disposeChatWindow();
+    host.replaceChildren();
     hideWelcomeText();
     clearActionSuggestions(false);
-    // 批量铺入时用 Set 去重（O(n)），替代逐条扫描 DOM 的 O(n²)；
-    // 收尾滚动放在 finally，异常中断时也能回到最新消息且不泄漏批量标记。
-    const renderedIds = new Set<string>();
-    chatBatchRendering += 1;
-    try {
-        messages.forEach((message) => {
-            if (message?.id) {
-                const key = String(message.id);
-                if (renderedIds.has(key)) return;
-                renderedIds.add(key);
-            }
-            renderRoomMessage(message);
-        });
-    } finally {
-        chatBatchRendering -= 1;
-        chatHistory.scrollTop = chatHistory.scrollHeight;
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "btn btn-sm btn-link align-self-center flex-shrink-0";
+    host.append(more);
+    const s: ChatWindowState = {
+        roomId: String(getCurrentRoom()?.id || ""), userId: String(getCurrentUserId()), host, more,
+        cursor: before, backlog: unique.slice(0, -CHAT_PAGE_SIZE), mounted: tail, ids,
+        onScroll: () => { if (host.scrollTop <= 12 && !more.hidden && !more.disabled) void loadEarlier(s); },
+    };
+    chatWindow = s;
+    more.onclick = () => void loadEarlier(s);
+    updateHistoryButton(s);
+    host.addEventListener("scroll", s.onScroll, {passive: true});
+    renderBatch(tail);
+    host.scrollTop = host.scrollHeight;
+}
+
+// Keep the live DOM small while following the tail. Never move a reader looking back.
+function trimChatTail(s: ChatWindowState): void {
+    if (s.loading || s.mounted.length < CHAT_PAGE_SIZE * 2 ||
+        s.host.scrollHeight - s.host.scrollTop - s.host.clientHeight > 60) return;
+    const nodes = Array.from(s.host.querySelectorAll<HTMLElement>(":scope > .message[data-id]"));
+    const oldest = s.mounted.slice(0, CHAT_PAGE_SIZE);
+    if (!oldest.every((m,i) => m.id && nodes[i]?.dataset.id === String(m.id))) return;
+    for (const node of nodes.slice(0, CHAT_PAGE_SIZE)) {
+        if (node.nextElementSibling?.classList.contains("combat-chain-card")) node.nextElementSibling.remove();
+        feedbackObserver?.unobserve(node);
+        node.remove();
     }
+    s.backlog.push(...s.mounted.splice(0, CHAT_PAGE_SIZE));
+    updateHistoryButton(s);
 }
 
 function renderRoomMessage(message: ChatMessage | null, animate = false): void {
     if (!message) return;
-    if (message.id && chatBatchRendering === 0) {
-        const duplicate = Array.from(document.querySelectorAll<HTMLElement>("#chatHistory .message[data-id]"))
-            .some((element) => element.dataset.id === String(message.id));
-        if (duplicate) return;
+    const live = chatBatchRendering === 0;
+    const view = chatWindow;
+    if (live && message.id) {
+        if (view?.ids.has(String(message.id)) || document.querySelector(
+            `#chatHistory .message[data-id="${CSS.escape(String(message.id))}"]`)) return;
+        if (view && sameChat(view)) {
+            trimChatTail(view);
+            view.ids.add(String(message.id));
+            view.mounted.push(message);
+        }
     }
     const aiRequestId = typeof message.metadata?.aiRequestId === "string" ? message.metadata.aiRequestId : null;
-    if (aiRequestId) clearThinkingMessage(aiRequestId);
+    if (live && aiRequestId) clearThinkingMessage(aiRequestId);
     // 道具消息交给专用卡片渲染；非收件人由 prop-card 直接返回 null（不泄露存在性）。
     if (message.type === "prop" && window.TrpgPropCard) {
         const card = window.TrpgPropCard.render(message);
         if (card) {
             const chatHistory = document.getElementById("chatHistory");
             if (chatHistory) {
+                const follow = live && chatHistory.scrollHeight - chatHistory.scrollTop - chatHistory.clientHeight < 64;
                 chatHistory.appendChild(card);
-                if (chatBatchRendering === 0) chatHistory.scrollTop = chatHistory.scrollHeight;
+                if (follow) chatHistory.scrollTop = chatHistory.scrollHeight;
             }
         }
         return;
@@ -2540,7 +3082,7 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
     const isOwnPlayerMessage = message.type === "player" && message.sender_id === getCurrentUserId();
     const type = message.type === "player" && !isOwnPlayerMessage ? "other" : message.type || "other";
     const metadata = message.metadata || {};
-    if (metadata.check_type === "sanity" && metadata.player_name && window.currentRoom?.members) {
+    if (live && metadata.check_type === "sanity" && metadata.player_name && window.currentRoom?.members) {
         const member = window.currentRoom.members.find((item) => String(item.username || "").toLocaleLowerCase() === String(metadata.player_name).toLocaleLowerCase());
         if (member) applyResourceStateToMember(member, metadata);
     }
@@ -2566,9 +3108,7 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
             const targetRole = typeof metadata.target_role === "string" && metadata.target_role.trim()
                 ? metadata.target_role.trim()
                 : aiName;
-            badgeParts.push(
-                `<span class="message-target-badge is-kp" title="已发送给 ${chatEscapeHtml(targetRole)}">→ ${chatEscapeHtml(targetRole)}</span>`,
-            );
+            badgeParts.push(chatTargetBadge(targetRole));
         } else if (chatTarget === "players" && getCurrentRoom()?.ai_kp_enabled !== false) {
             badgeParts.push(
                 `<span class="message-target-badge is-players" title="仅玩家群聊，未触发 AI">玩家群聊</span>`,
@@ -2587,7 +3127,7 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
         displayMessage,
         badgeParts.join(""),
     );
-    const messageElement = document.querySelector<HTMLElement>(`#chatHistory .message[data-id="${String(renderedId)}"]`);
+    const messageElement = document.getElementById("chatHistory")?.lastElementChild as HTMLElement | null;
     // 骰子结果按房间生效档位渲染虚拟投掷桌；历史消息静态展示，避免回看时重播动画。
     if (messageElement) {
         window.TrpgDiceTable?.renderForMessage(messageElement, displayMessage, animate);
@@ -2684,6 +3224,7 @@ function applyResourceStateToMember(member: RoomMember, metadata: Record<string,
 }
 
 function clearChatMessages(): void {
+    disposeChatWindow();
     // 离开 / 房间被删除时，输入中提示与思考计时器属于房内临时态，先清掉它们。
     thinkingTimers.forEach((timerId) => window.clearInterval(timerId));
     thinkingTimers.clear();
@@ -2706,11 +3247,16 @@ function initWebSocket(): void {
         socket = io();
         // 通用事件通道：插件（如地图）需要监听房间广播，核心只暴露连接本身。
         window.TrpgSocket = socket;
+        let connectedOnce = false;
         socket.on("connect", () => {
             const room = getCurrentRoom();
-            if (room && !room.invisible_view) socket?.emit("join_room", { room_id: room.id });
+            if (room && !room.invisible_view) {
+                socket?.emit("join_room", { room_id: room.id });
+                if (connectedOnce) void window.reloadRoomMessages?.(true);
+            }
             // 不在房间内时（房间列表）重连后补拉一次，修复掉线期间错过的人数变化。
             else void window.loadRoomsList?.();
+            connectedOnce = true;
         });
         socket.on("session_expired", () => {
             showNotification("当前账号已在其他会话登录，请重新登录。", "error");
@@ -2719,6 +3265,25 @@ function initWebSocket(): void {
             window.clearChatMessages?.();
             window.currentUser = null;
             showAuthModal();
+        });
+        socket.on("kp_preview", (data: unknown) => {
+            const part = data as {room_id: string; aiRequestId: string; text: string; voice?: VoicePayload};
+            if (!part || part.room_id !== String(getCurrentRoom()?.id) || !/^ai-[a-z0-9-]+$/i.test(part.aiRequestId)
+                || typeof part.text !== "string") return;
+            const bubble = document.querySelector<HTMLElement>(
+                `.message.thinking.kp-message[data-ai-request-id="${part.aiRequestId}"] .message-content`);
+            if (!bubble) return;
+            if (!part.text) {
+                if (window.TrpgVoice?.getState().messageId === part.aiRequestId) window.TrpgVoice.stop();
+                delete bubble.dataset.preview;
+                bubble.textContent = "正在重新整理回复…";
+                return;
+            }
+            bubble.dataset.preview = "1";
+            bubble.textContent = part.text;
+            if (part.voice?.room_id === part.room_id && part.voice.message_id === part.aiRequestId) {
+                window.TrpgVoice?.playPayload(part.voice, { preview: true });
+            }
         });
         socket.on("new_message", (data) => {
             handleIncomingMessage(data);
@@ -2852,11 +3417,12 @@ function broadcastMessage(message: ChatMessage | null): void {
     });
 }
 
-function broadcastAIThinkingStart(aiRequestId: string, roleName: string, startedAt: number): void {
+function broadcastAIThinkingStart(aiRequestId: string, roleName: string, startedAt: number, sourceIds: string[]): void {
     if (!socket?.connected) return;
     socket.emit("send_message", {
         room_id: getCurrentRoom()?.id || null,
         type: "ai_thinking_start",
+        sourceIds,
         aiRequestId,
         roleName,
         startedAt,
@@ -2962,6 +3528,10 @@ function handleIncomingMessage(data: unknown): void {
     if (incoming.message) {
         const aiRequestId = typeof incoming.message.metadata?.aiRequestId === "string" ? incoming.message.metadata.aiRequestId : null;
         if (aiRequestId) clearThinkingMessage(aiRequestId);
+        const waiting = incoming.message.joint_window;
+        if (waiting && waiting.ms > 0 && !document.getElementById("jointActionCountdown")) {
+            showNotification(`${incoming.message.sender_name || "队友"} 正在行动，${Math.ceil(waiting.ms / 1000)} 秒内可发送同行行动`, "info");
+        }
         renderRoomMessage(incoming.message, true);
         return;
     }
@@ -2979,14 +3549,14 @@ function handleAIThinkingEvent(incoming: IncomingSocketMessage): void {
         updateThinkingStage(aiRequestId, incoming.label || "AI 正在思考中...", incoming.stage || "");
         return;
     }
-    const selector = `.message.thinking.kp-message[data-ai-request-id="${aiRequestId}"]`;
+    const selector = `.message.thinking.kp-message[data-ai-request-id="${CSS.escape(aiRequestId)}"]`;
     if (document.querySelector(selector)) {
         updateThinkingStage(aiRequestId, incoming.label || "AI 正在思考中...", incoming.stage || "");
         return;
     }
     // Use the receiving browser's clock. Sender clocks can differ and produce
     // negative or wildly inflated elapsed times for other players.
-    addThinkingMessage(aiRequestId, incoming.roleName || "KP", Date.now());
+    addThinkingMessage(aiRequestId, incoming.roleName || "KP", Date.now(), incoming.sourceIds);
 }
 
 function normalizeIncomingMessage(data: unknown): IncomingSocketMessage | null {

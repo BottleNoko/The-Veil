@@ -257,8 +257,12 @@ def _room_has_online_member(info):
     return False
 
 def _live_member_role(member):
+    return _member_identity(member)["role"]
+
+
+def _member_identity(member):
     """实时读取账号角色：用户被降级/升级后，房间成员快照里的旧角色不再生效。"""
-    fallback = member.get("role")
+    fallback = {"role": member.get("role")}
     user_id = member.get("user_id")
     if user_id is None:
         return fallback
@@ -267,4 +271,8 @@ def _live_member_role(member):
         user = manager.get_user_by_id(user_id) if hasattr(manager, "get_user_by_id") else None
     except Exception:  # noqa: BLE001 - 用户查询失败时回退到房间快照，不影响房间读取
         user = None
-    return (user or {}).get("role") or fallback
+    if user and user.get("role"):
+        fallback["role"] = user["role"]
+    if user and user.get("nickname") and user["nickname"] != member.get("username"):
+        fallback["nickname"] = user["nickname"]
+    return fallback

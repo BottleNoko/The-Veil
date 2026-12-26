@@ -170,7 +170,7 @@
     }
 
     function stageStorageKey(id = roomId): string {
-        return `trpg:workspace:stage:${id}`;
+        return `trpg:workspace:stage:${currentUserId()}:${id}`;
     }
 
     function activeRoom(): Room | null {
@@ -246,7 +246,8 @@
     }
 
     function canvasCapable(candidate: RulesetWorkspaceSpec | null, rulesetId: string): boolean {
-        return Boolean(candidate && candidate.primary === "canvas" && supportsRuleset(candidate, rulesetId));
+        const canvas = candidate?.detail?.optional_canvas || candidate;
+        return Boolean(canvas && canvas.primary === "canvas" && supportsRuleset(canvas, rulesetId));
     }
 
     function compatibleLayout(value: string, candidate: RulesetWorkspaceSpec | null, rulesetId: string): Layout | null {
@@ -282,7 +283,7 @@
             if (allowed) return allowed;
         }
 
-        if (canvasCapable(candidate, rulesetId)) return "canvas";
+        if (candidate?.primary === "canvas" && canvasCapable(candidate, rulesetId)) return "canvas";
 
         if (room.scenario?.ui_layout) {
             const allowed = compatibleLayout(room.scenario.ui_layout, candidate, rulesetId);
@@ -368,11 +369,126 @@
         });
     }
 
+    // A floating map uses the same stage and plugin as the full workspace.
+    // Keep the chat layout active so the composer, history and members remain usable.
+    type MiniPrefs = { hidden?: boolean; width?: number; x?: number | undefined; y?: number | undefined };
+    let mini: MiniPrefs = {};
+    let miniKey = "";
+    let floating = false;
+    let large = false;
+    let miniObserver: ResizeObserver | undefined;
+    const miniPhone = () => window.innerWidth <= 800;
+    function loadMini(room: Room | null): void {
+        const enabled = room?.id && roomRulesetId(room) === "coc7" && specFor("coc7")?.detail?.optional_canvas;
+        const key = enabled ? roomLayoutKey() + ":mini:" + (miniPhone() ? "phone" : "desktop") : "";
+        if (key === miniKey) return;
+        miniKey = key;
+        large = false;
+        mini = { hidden: miniPhone() || !room?.scenario_id };
+        if (!key) return;
+        try {
+            const saved = JSON.parse(readStore(key) || "{}");
+            if (typeof saved?.hidden === "boolean") mini.hidden = saved.hidden;
+            for (const field of ["width", "x", "y"] as const) {
+                if (Number.isFinite(saved?.[field])) mini[field] = saved[field];
+            }
+        } catch { /* Invalid saved geometry uses the defaults. */ }
+    }
+
+    function placeMini(): void {
+        const body = bodyElement();
+        const box = byId<HTMLElement>("wsMapBox");
+        if (!body || !box || !floating || !body.clientWidth || !body.clientHeight) return;
+        const w = body.clientWidth, h = body.clientHeight;
+        const composer = byId<HTMLElement>("chatComposer");
+        const limit = Math.max(185, h - (composer?.offsetHeight || 0) - 16);
+        const maxWidth = Math.max(1, Math.min(w - 16, Math.max(220, w * .49), (limit - 38) * 1.5));
+        const width = large ? w - 16 : clamp(mini.width ?? clamp(innerWidth * .25, 260, 390), Math.min(220, maxWidth), maxWidth);
+        const height = large ? h - 16 : Math.round(width * 2 / 3) + 38;
+        const left = large ? 8 : clamp(mini.x ?? w, 8, w - width - 8);
+        const top = large ? 8 : clamp(mini.y ?? 8, 8, Math.max(8, h - height - (composer?.offsetHeight || 0) - 8));
+        box.style.cssText = `width:${width}px;height:${height}px;left:${left}px;top:${top}px`;
+        box.classList.toggle("is-large", large);
+        const expand = byId<HTMLButtonElement>("wsMiniExpand");
+        if (expand) {
+            expand.title = large ? "返回小地图 (Esc)" : "放大地图";
+            expand.setAttribute("aria-label", expand.title);
+            expand.setAttribute("aria-pressed", String(large));
+        }
+        // Reserve space above the member list only when parked at the right edge.
+        const dock = !large && w >= 880 && left + width >= w - 12 && top <= 16;
+        body.style.setProperty("--mini-space", dock ? (top + height + 8) + "px" : "0px");
+        body.style.setProperty("--mini-width", dock ? (width + 16) + "px" : "260px");
+    }
+
+    function toggleLargeMap(): void {
+        large = !large;
+        placeMini();
+        resizeStage();
+        fitStage();
+    }
+
+    function setMiniHidden(hidden: boolean): void {
+        mini.hidden = hidden;
+        large = false;
+        writeStore(miniKey, JSON.stringify(mini));
+        applyLayout("conversation");
+    }
+
+    function bindMini(): void {
+        const box = byId<HTMLElement>("wsMapBox");
+        const body = bodyElement();
+        if (!box || !body) return;
+        byId("wsMiniClose")?.addEventListener("click", () => setMiniHidden(true));
+        byId("wsMiniExpand")?.addEventListener("click", toggleLargeMap);
+        byId("wsMiniFit")?.addEventListener("click", fitStage);
+        byId("wsMiniTools")?.addEventListener("click", () => setLayout({layout:"canvas",scope:"session"}));
+        for (const id of ["wsMiniBar", "wsMiniGrip"]) {
+            const handle = byId<HTMLElement>(id);
+            if (!handle) continue;
+            handle.onpointerdown = (e) => {
+                if (large || !e.isPrimary || e.button !== 0 || (e.target as Element).closest("button")) return;
+                e.preventDefault();
+                handle.setPointerCapture(e.pointerId);
+                const x = box.offsetLeft, y = box.offsetTop, width = box.offsetWidth;
+                handle.onpointermove = (move) => {
+                    if (move.pointerId !== e.pointerId) return;
+                    const dx = move.clientX - e.clientX, dy = move.clientY - e.clientY;
+                    if (id === "wsMiniGrip") {
+                        mini.width = width + (Math.abs(dx) > Math.abs(dy) ? -dx : dy * 1.5);
+                        mini.x = x + width - mini.width;
+                        placeMini();
+                        mini.width = box.offsetWidth;
+                        mini.x = x + width - mini.width;
+                    } else {
+                        mini.x = x + dx;
+                        mini.y = y + dy;
+                    }
+                    placeMini();
+                };
+                handle.onlostpointercapture = () => {
+                    handle.onpointermove = null;
+                    mini.x = box.offsetLeft + box.offsetWidth > body.clientWidth - 24 ? undefined : box.offsetLeft;
+                    mini.y = box.offsetTop < 24 ? undefined : box.offsetTop;
+                    writeStore(miniKey, JSON.stringify(mini));
+                    placeMini();
+                    if (id === "wsMiniGrip") fitStage();
+                };
+            };
+        }
+        if (typeof ResizeObserver !== "undefined") {
+            miniObserver = new ResizeObserver(placeMini);
+            miniObserver.observe(body);
+            const input = byId<HTMLElement>("chatComposer");
+            if (input) miniObserver.observe(input);
+        }
+    }
+
     function updateLayoutFloat(): void {
         const floatButton = byId<HTMLButtonElement>("wsLayoutFloat");
         if (!floatButton) return;
         const capable = canvasCapable(spec, roomRulesetId(activeRoom()));
-        floatButton.hidden = !(capable && layout === "conversation");
+        floatButton.hidden = floating || !(capable && layout === "conversation");
     }
 
     function updateLayoutControls(): void {
@@ -422,11 +538,25 @@
         const body = bodyElement();
         if (!body) return;
         captureChatScroll();
+        const wasFloating = floating;
         layout = next;
         body.dataset.roomLayout = next;
 
+        floating = Boolean(next === "conversation" && miniKey && !mini.hidden);
+        body.toggleAttribute("data-mini-map", floating);
+        body.toggleAttribute("data-mini-available", Boolean(miniKey));
+        if (!floating) {
+            large = false;
+            body.style.removeProperty("--mini-space");
+            body.style.removeProperty("--mini-width");
+        }
         if (next === "conversation") {
-            destroyStage();
+            if (floating) {
+                placeMini();
+                destroyRailPlugin();
+                ensureStage();
+                if (backgroundImage) fitStage();
+            } else destroyStage();
             overlayOpen = false;
             drawer = "collapsed";
             panel = "chat";
@@ -443,6 +573,7 @@
         applyWorkspaceVariables();
         syncResponsiveState();
         ensureStage();
+        if (wasFloating && backgroundImage) fitStage();
         refreshTopbar(activeRoom());
         updateLayoutFloat();
         updateLayoutControls();
@@ -706,7 +837,7 @@
     }
 
     function stageView(): StageView {
-        const key = roomId || "default";
+        const key = stageStorageKey();
         const cached = stageViews.get(key);
         if (cached) return cached;
         const room = activeRoom();
@@ -732,7 +863,7 @@
     }
 
     function invalidateStageView(): void {
-        if (roomId) stageViews.delete(roomId);
+        if (roomId) stageViews.delete(stageStorageKey());
     }
 
     /** 房间被删除或被移出：丢弃该房间的布局、镜头、舞台与滚动缓存，防止旧地图复用。 */
@@ -740,8 +871,8 @@
         const roomKey = String(id || "").trim();
         if (!roomKey) return;
         sessionLayouts.delete(roomKey);
-        cameras.delete(roomKey);
-        stageViews.delete(roomKey);
+        cameras.delete(stageStorageKey(roomKey));
+        stageViews.delete(stageStorageKey(roomKey));
         chatScroll.delete(roomKey);
         try {
             localStorage.removeItem(stageStorageKey(roomKey));
@@ -751,7 +882,7 @@
     }
 
     function camera(): Camera {
-        const key = roomId || "default";
+        const key = stageStorageKey();
         const existing = cameras.get(key);
         if (existing) return existing;
         const next: Camera = { x: 0, y: 0, zoom: 1 };
@@ -785,7 +916,8 @@
             if (generation !== backgroundGeneration) return; // 过期图：丢弃
             backgroundImage = image;
             backgroundPending = null;
-            drawStage();
+            if (url.includes("/exploration/")) fitStage();
+            else drawStage();
         };
         image.onerror = () => {
             if (generation !== backgroundGeneration) return;
@@ -909,6 +1041,7 @@
         if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
             canvas.width = Math.round(width * dpr);
             canvas.height = Math.round(height * dpr);
+            if (floating && backgroundImage && width > 1 && height > 1) fitStage();
         }
         drawStage();
         emitPluginEvent("resize", {
@@ -921,7 +1054,7 @@
     }
 
     function ensureStage(): void {
-        if (layout !== "canvas") return;
+        if (layout !== "canvas" && !floating) return;
         const host = byId<HTMLElement>("wsStageHost");
         if (!host) return;
         if (!canvas) {
@@ -938,7 +1071,7 @@
         }
         resizeStage();
         void ensureStagePlugin();
-        void ensureRailPlugin();
+        if (!floating) void ensureRailPlugin();
     }
 
     function destroyStage(): void {
@@ -1046,7 +1179,10 @@
             script.async = false;
             script.dataset.pluginAsset = url;
             script.onload = () => resolve();
-            script.onerror = () => reject(new Error(`plugin asset failed: ${url}`));
+            script.onerror = () => {
+                script.remove();
+                reject(new Error(`plugin asset failed: ${url}`));
+            };
             document.head.appendChild(script);
         });
     }
@@ -1054,14 +1190,11 @@
     function loadPluginAssets(pluginId: string, assets: RoomUiAsset[]): Promise<void> {
         const cached = pluginAssets.get(pluginId);
         if (cached) return cached;
-        const task = (async () => {
-            for (const asset of assets) {
-                if (asset.type === "style") await loadStyleAsset(asset.url);
-            }
-            for (const asset of assets) {
-                if (asset.type === "script") await loadScriptAsset(asset.url);
-            }
-        })();
+        // 地图等插件在进房后并行下载。动态脚本 async=false 仍按声明顺序执行。
+        const task = Promise.all([
+            ...assets.filter(asset => asset.type === "style").map(asset => loadStyleAsset(asset.url)),
+            ...assets.filter(asset => asset.type === "script").map(asset => loadScriptAsset(asset.url)),
+        ]).then(() => undefined);
         pluginAssets.set(pluginId, task);
         task.catch(() => pluginAssets.delete(pluginId));
         return task;
@@ -1070,7 +1203,7 @@
     function setBaseStage(view: {
         background?: string | RoomStageBackgroundSpec;
         gridSize?: number;
-        gridOffset?: { x?: number; y?: number };
+        gridOffset?: { x?: number | undefined; y?: number | undefined };
     }): void {
         const current = stageView();
         let changed = false;
@@ -1158,7 +1291,7 @@
                 const cam = camera();
                 if (Number.isFinite(next.x)) cam.x = next.x;
                 if (Number.isFinite(next.y)) cam.y = next.y;
-                if (Number.isFinite(next.zoom)) cam.zoom = clamp(next.zoom, 0.25, 3);
+                if (Number.isFinite(next.zoom)) cam.zoom = clamp(next.zoom, floating ? 0.06 : 0.25, 3);
                 drawStage();
                 notifyCamera();
             },
@@ -1213,7 +1346,7 @@
     }
 
     async function ensureStagePlugin(): Promise<void> {
-        if (layout !== "canvas" || !roomId) {
+        if ((layout !== "canvas" && !floating) || !roomId) {
             destroyStagePlugin();
             return;
         }
@@ -1239,7 +1372,7 @@
             }
             destroyStagePlugin(false);
             await loadPluginAssets(slot.plugin_id, Array.isArray(slot.assets) ? slot.assets : []);
-            if (seq !== pluginRequestSeq || layout !== "canvas") return;
+            if (seq !== pluginRequestSeq || (layout !== "canvas" && !floating)) return;
             const host = byId<HTMLElement>("wsStageHost");
             if (!host) return;
             const el = document.createElement("div");
@@ -1340,7 +1473,7 @@
     function zoomStage(next: number, clientX?: number, clientY?: number): void {
         const cam = camera();
         const host = byId<HTMLElement>("wsStageHost");
-        const clamped = clamp(next, 0.25, 3);
+        const clamped = clamp(next, floating ? 0.06 : 0.25, 3);
         if (host && Number.isFinite(clientX) && Number.isFinite(clientY)) {
             const rect = host.getBoundingClientRect();
             const width = rect.width;
@@ -1360,6 +1493,14 @@
         const host = byId<HTMLElement>("wsStageHost");
         const view = stageView();
         const cam = camera();
+        if (host && backgroundImage && (floating || view.background.includes("/exploration/") || view.markers.length === 0) && host.clientWidth && host.clientHeight) {
+            cam.x = cam.y = 0;
+            cam.zoom = clamp(Math.min(host.clientWidth / backgroundImage.naturalWidth,
+                host.clientHeight / backgroundImage.naturalHeight), floating ? 0.06 : 0.25, 1.6);
+            drawStage();
+            notifyCamera();
+            return;
+        }
         if (!host || view.markers.length === 0) {
             cam.x = 0;
             cam.y = 0;
@@ -1549,6 +1690,7 @@
 
         if (!room) {
             spec = null;
+            loadMini(null);
             applyLayout("conversation");
             refreshTopbar(null);
             syncDmOnlyTools();
@@ -1557,7 +1699,9 @@
 
         await loadWorkspaces();
         userSidebarWidth = Number(readStore(sidebarWidthKey())) || 0;
-        spec = specFor(roomRulesetId(room));
+        const primary = specFor(roomRulesetId(room));
+        spec = primary?.detail?.optional_canvas || primary;
+        loadMini(room);
         applyLayout(resolveLayout(room));
         refreshTopbar(room);
         syncDmOnlyTools();
@@ -1568,6 +1712,7 @@
     }
 
     function bindStaticEvents(): void {
+        bindMini();
         window.addEventListener("trpg:room-changed", (event) => {
             destroyStagePlugin();
             destroyRailPlugin();
@@ -1580,14 +1725,14 @@
         window.addEventListener("trpg:room-meta", (event) => {
             const detail = (event as CustomEvent<{ room?: Room | null }>).detail;
             syncDmOnlyTools();
-            if (layout === "canvas") {
+            if (layout === "canvas" || floating) {
                 refreshTopbar(detail?.room || activeRoom());
                 emitPluginEvent("members", detail?.room || activeRoom());
             }
         });
         window.addEventListener("trpg:room-members-rendered", () => {
             invalidateStageView();
-            if (layout === "canvas") {
+            if (layout === "canvas" || floating) {
                 refreshTopbar(activeRoom());
                 drawStage();
                 emitPluginEvent("members", activeRoom());
@@ -1595,7 +1740,7 @@
         });
         window.addEventListener("trpg:room-presence", (event) => {
             const detail = (event as CustomEvent<RoomPresencePayload>).detail;
-            if (layout === "canvas") {
+            if (layout === "canvas" || floating) {
                 renderOnline(activeRoom(), detail);
                 emitPluginEvent("members", activeRoom());
             }
@@ -1603,12 +1748,19 @@
         window.addEventListener("trpg:combat-changed", (event) => {
             const detail = (event as CustomEvent<{ state?: CombatStatePayload }>).detail;
             combatState = detail?.state || null;
-            if (layout === "canvas") {
+            if (layout === "canvas" || floating) {
                 renderTurnCapsule();
                 emitPluginEvent("combat", combatState);
             }
         });
         window.addEventListener("resize", () => {
+            if (miniKey && layout === "conversation") {
+                const oldKey = miniKey;
+                loadMini(activeRoom());
+                if (oldKey !== miniKey) applyLayout("conversation");
+                else placeMini();
+                return;
+            }
             if (layout !== "canvas") return;
             window.clearTimeout(resizeTimer);
             resizeTimer = window.setTimeout(() => {
@@ -1625,6 +1777,7 @@
                 return;
             }
             if (event.key === "Escape") {
+                if (floating && large && !document.fullscreenElement) toggleLargeMap();
                 closeLayoutPopover();
                 if (layout !== "canvas") return;
                 if (overlayOpen) {
@@ -1639,7 +1792,12 @@
             openLayoutPopover(event.currentTarget as HTMLElement);
         });
         byId<HTMLElement>("wsLayoutFloat")?.addEventListener("click", (event) => {
-            openLayoutPopover(event.currentTarget as HTMLElement);
+            if (miniKey) setMiniHidden(false);
+            else if (specFor(roomRulesetId(activeRoom()))?.detail?.optional_canvas) {
+                setLayout({ layout: "canvas", scope: "session" });
+            } else {
+                openLayoutPopover(event.currentTarget as HTMLElement);
+            }
         });
         byId<HTMLElement>("wsSettingsButton")?.addEventListener("click", () => setPanel("settings"));
         byId<HTMLElement>("wsFullscreenButton")?.addEventListener("click", () => {
@@ -1700,6 +1858,10 @@
                     return;
                 }
                 if (tool !== "select" && tool !== "measure") {
+                    if (stagePlugin && (tool === "fog" || tool === "light")) {
+                        emitPluginEvent("tool", { tool: "scene" });
+                        return;
+                    }
                     if (stagePlugin && (tool === "token" || tool === "scene")) {
                         emitPluginEvent("tool", { tool });
                         return;
@@ -1795,10 +1957,8 @@
         if (initialized) return;
         initialized = true;
         bindStaticEvents();
-        void (async () => {
-            await loadWorkspaces();
-            await onRoomChanged(activeRoom());
-        })();
+        // onRoomChanged 在确有房间时才读取受保护的规则集，访客无需预取。
+        void onRoomChanged(activeRoom());
     }
 
     window.TrpgWorkspace = {

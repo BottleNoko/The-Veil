@@ -11,6 +11,7 @@ import secrets
 import time
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Mapping
 
 import requests
@@ -22,18 +23,24 @@ from trpg_server.ai_platform_resolver import (
     mark_platform_failure,
     mark_platform_success,
 )
+from trpg_server.agents import fish
 from trpg_server.agents.ai_request import merge_request_template
 from trpg_server.agents.ai_request_log import record_ai_request
 from trpg_server.agents.config import load_ai_runtime_config
 from trpg_server.agents.context import build_agent_context
 from trpg_server.agents.profiles import resolve_agent_profile, with_graph_tools
-from trpg_server.agents.runtime import contains_tool_call_blob, run_agent_completion
+from trpg_server.agents.runtime import AgentCompletionResult, contains_tool_call_blob, run_agent_completion, strip_tool_markup
 from trpg_server.agents.hint_guard import strip_action_hints
 from trpg_server.agents.structured_output import apply_state_updates, parse_kp_response, validate_state_updates, validate_structured_response
 from trpg_server.agents.telemetry import build_provider_cache_key, calculate_cache_hit_rate, record_ai_usage
-from trpg_server.agents.prompt_builder import build_prompt_layers
+from trpg_server.agents.prompt_builder import build_prompt_layers, ruleset_message
 from trpg_server.agents.token_accounting import attribute_prompt_segments
 from trpg_server.agents.cache import ExactResponseCache, ProviderPrefixCache, SemanticCache, build_exact_response_key, stable_state_for_cache
+from trpg_server.agents import coc7_lookup, kp_agency, kp_continuity, kp_dialogue, kp_presence, live_turn, map_sightings, travel_narration
+from trpg_server.agents.kp_identity import TurnIdentity, history_labels
+from trpg_server.agents import kp_interactions, kp_consequence, kp_world
+from trpg_server.agents.tools import private_intel
+from trpg_server.agents.case_record import CaseRecord
 from trpg_server.agents.http_retry import post_with_retry
 from trpg_server.agents.knowledge_base import KnowledgeBaseService
 from trpg_server.agents.kp_narration import build_kp_directive_block, resolve_kp_narration_settings
@@ -114,6 +121,7 @@ from trpg_server.routes.chat_helpers import (
     _get_role_config_file,
     _history_for_request,
     _history_needs_compaction,
+    _rolling_due,
     _is_compact_command,
     _json_for_log,
     _load_debug_kp_prompt,
@@ -337,9 +345,13 @@ def _post_ai_request(
             on_retry=on_retry if retry_notifier is None else retry_notifier,
             label="kp_chat",
             platform=platform,
+            **live_turn.sender_options(platform),
         )
 
     def requester(payload):
+        # Gemini 的 OpenAI 兼容接口拒绝顶层 metadata，保留本地及其他平台的原始数据。
+        if "metadata" in payload and urlsplit(base_url).hostname == "generativelanguage.googleapis.com":
+            payload = {key: value for key, value in payload.items() if key != "metadata"}
         if debug:
             logger.info("AI API request payload: %s", _json_for_log(payload))
         started_at = time.perf_counter()
@@ -607,6 +619,7 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         selected_platform, platform_config = _load_enabled_platform(
             agent_profile.provider, purpose=CAPABILITY_CHAT
         )
+        is_fish_platform = fish.is_fish(selected_platform, platform_config)
         if not platform_config:
             return error_response(
                 "No enabled AI platform",
@@ -711,6 +724,16 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 指令=str(content)[:200],
                 事实编号=world_override_fact.get("id"),
             )
+        agency = None
+        if room_id and agent_profile.id == "kp" and not scenario_start and not world_override:
+            content, clarification = kp_agency.verified_turn(agent_context, content, message_data.get("joint_ids"))
+            from trpg_server.room_ops.reply_quotes import bind_turn_sources
+            bind_turn_sources(message_data, agent_context)
+            if clarification:
+                return success_response(message=None, content=clarification, token_count=0,
+                                        prompt_tokens=0, completion_tokens=0)
+            agent_context = replace(agent_context, request_content=content)
+            agency = kp_agency.PlayerAgency(agent_context)
         # 骰子动画档位与玩家投掷：房间规则优先，管理员默认兜底（工具自身也会兜底）。
         from trpg_server.agents.dice_settings import resolve_dice_settings
 
@@ -739,7 +762,7 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 ],
             }
         )
-        ruleset_metrics = {"latency_ms": 0.0}
+        ruleset_metrics = {"latency_ms": 0.0, "attempts": 0, "failed": False}
         if room_id:
             ruleset_store = RulesetKnowledgeStore(
                 current_app.config.get("KNOWLEDGE_BASES_DIR", KNOWLEDGE_BASES_DIR),
@@ -748,6 +771,7 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
 
             def ruleset_search(query, top_k, **options):
                 started = time.perf_counter()
+                ruleset_metrics["attempts"] += 1
                 _emit_thinking_stage(room_id, ai_request_id, "ruleset_search", "正在查询规则书")
                 try:
                     return search_ruleset(
@@ -759,6 +783,9 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                         # 回合管线是 KP 视角；显式传下来时以调用方为准。
                         observer_is_dm=bool(options.get("observer_is_dm", True)),
                     )
+                except Exception:
+                    ruleset_metrics["failed"] = True
+                    raise
                 finally:
                     ruleset_metrics["latency_ms"] += round((time.perf_counter() - started) * 1000, 2)
 
@@ -852,7 +879,29 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             ),
             graph_enabled=graph_enabled,
         )
+        kp_narration_settings = resolve_kp_narration_settings(house_rules)
+        kp_agent = agent_profile.id == "kp"
+        public_narration = bool(room_id and kp_agent and not world_override
+                                and not interlude_active and not message_data.get("prop_id")
+                                and kp_narration_settings["context_injection"] != "off"
+                                and not runtime_config.debug_mode)
+        continuity = public_narration and not scenario_start
+        history_file, history = _load_history(
+            user_id,
+            room_id=room_id,
+            agent_id=agent_profile.id,
+        )
+        prepared_runtime = None
+        if continuity and graph_enabled:
+            from trpg_server.agents.scene_travel import prepare_trip
+            try:
+                prepared_runtime = prepare_trip(agent_context, content, message_data.get("joint_ids"), history=history)
+            except (NarrativeRuntimeError, NarrativeStoreError, ValueError, OSError):
+                logger.warning("Scene preparation failed for room %s", room_id, exc_info=True)
+                agent_context.tool_state["travel_block"] = "暂时无法核对位置，请稍后再试。"
         if room_id:
+            if not freeform_room and agent_profile.id == "kp":
+                agent_context.tool_state["_scenario_reads"] = {}
             room_snapshot = get_room_snapshot({}, agent_context)
             _memory_layer_enabled = bool(getattr(runtime_config, "memory_enabled", True)) and bool(agent_context.room_dir)
             room_snapshot_message = _room_snapshot_system_message(
@@ -891,6 +940,12 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             "role": agent_profile.id,
         }
 
+        local_opening = scenario_start and selected_platform == "lmstudio" and not freeform_room
+        fish_kp = (room_id and agent_profile.id == "kp" and model == fish.MODEL
+                   and is_fish_platform)
+        if local_opening or fish_kp:
+            runtime_config = replace(runtime_config, ai_request_timeout=min(45 if local_opening else 60, runtime_config.ai_request_timeout),
+                                     ai_request_max_retries=0)
         requester = _post_ai_request(
             base_url,
             headers,
@@ -913,11 +968,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             max_retries=runtime_config.ai_request_max_retries,
             platform=selected_platform,
         )
-        history_file, history = _load_history(
-            user_id,
-            room_id=room_id,
-            agent_id=agent_profile.id,
-        )
+        # Keep the five-turn progress check independent of rolling prompt compression.
+        progress_history = history
         latex_settings = load_latex_settings()
         # 长期记忆巩固：只读房间既有记录（事件日志 / AI 记忆 / 关键节点），
         # 并把即将被裁剪的对话原文归档到独立的 memory_ledger.jsonl，避免早期剧情只留在摘要里。
@@ -943,7 +995,10 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 response_text = "暂无可压缩的历史记录。"
             return success_response(message=None, content=response_text, token_count=None)
 
-        if _history_needs_compaction(history, latex_settings=latex_settings):
+        rolling = (memory_enabled and agent_profile.id == "kp" and not scenario_start
+                   and not world_override and _rolling_due(history))
+        if rolling or _history_needs_compaction(history, latex_settings=latex_settings):
+            _emit_thinking_stage(room_id, ai_request_id, "memory", "正在整理剧情记忆")
             try:
                 if memory_enabled and agent_context.room_dir:
                     archive_history_for_memory(agent_context.room_dir, history, exclude_recent=0)
@@ -968,7 +1023,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         speaker = None if scenario_start else (_speaker_for_user(agent_context.room_info(), user_id) if room_id else None)
         # 当前轮玩家输入与历史共用同一套清洗：发给模型的是扁平化文本，
         # 持久化与聊天框展示仍保留原始 LaTeX。
-        user_content = clean_message_for_model(_format_user_content(content, speaker), latex_settings)
+        joint = content.startswith("【联合行动】")
+        user_content = clean_message_for_model(_format_user_content(content, None if joint else speaker), latex_settings)
         if runtime_config.debug_mode:
             system_prompt = _load_debug_kp_prompt()
         else:
@@ -1056,7 +1112,7 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 f"{system_prompt}\n"
                 "直接输出自然语言叙事正文（可用【旁白】/【NPC:名字】区分声线），不包代码块；工具一律走原生 tool_calls，严禁把调用 JSON 写进正文或只口头声明不调用。"
                 "当前场景原文已在「场景静态卡」、章节索引已在「剧本静态核心」、成员与状态已在末尾「当前房间快照」提供，不要重复调用 room.get_room_snapshot。"
-                "需要其它场景或背景原文时用 room.get_scenario_context 定位并用 room.get_scenario_module 读取（图谱模式转场用 narrative.move_to_location，非图谱用 room.activate_scenario_scene）；查不到就照实说明，不编造设定。"
+                "先用场景静态卡和检索片段回答。缺少原文且已知模块编号直接用 room.get_scenario_module，编号未知才用 room.get_scenario_context 搜索。已命中时不要换词或换编号重查同一场景（图谱模式转场用 narrative.move_to_location，非图谱用 room.activate_scenario_scene）；查不到就照实说明，不编造设定。"
                 "检定只用当前规则集角色卡已有属性/技能名，互不依赖的工具可同轮并行调用，勿以相同参数重复调用；问候或泛化输入不触发无关检定。"
             )
             scenario_summary = (room_snapshot or {}).get("scenario") if isinstance(room_snapshot, dict) else None
@@ -1082,6 +1138,20 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             if rollback_facts:
                 system_prompt += "\n\n" + rollback_facts
         excluded_tool_names: set[str] = set()
+        inventory_request = None
+        if str(content).startswith("【背包】"):
+            from trpg_server.agents.tools.inventory import prepare
+            if scenario_start or interlude_active or world_override or agent_profile.id != "kp":
+                return error_response("请在普通 KP 回合申请背包操作。", 400)
+            try:
+                inventory_request = prepare(agent_context, ai_request_id)
+            except (TypeError, ValueError) as exc:
+                return error_response(str(exc), 409)
+            if not inventory_request:
+                return error_response("背包申请格式已变更，请从手册重新提交。", 400)
+            request_profile = replace(request_profile, tool_names=list(dict.fromkeys(
+                [*request_profile.tool_names, "character.resolve_inventory"])))
+            excluded_tool_names.add("character.add_item")
         from trpg_server.props import props_enabled as _props_enabled
         from trpg_server.props import props_settings as _props_settings
 
@@ -1183,7 +1253,20 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 if not coc7_options.sanity_traits:
                     excluded_tool_names.add("san.traits")
 
-        prompt_history = _history_for_request(history, latex_settings=latex_settings)
+        identity = TurnIdentity(agent_context.room_info(), speaker, content, history, room_state=agent_context.room_state()) if (
+            speaker and kp_agent and not world_override and not runtime_config.debug_mode
+        ) else None
+        actor_context = identity.directive() if identity else None
+        if identity and identity.needs_context:
+            system_directive = (system_directive + "\n" + actor_context).strip()
+        if agency and agency.people:
+            system_directive = (system_directive + "\n" + agency.prompt()).strip()
+        prompt_history = _history_for_request(
+            history_labels(history) if kp_agent else history, recent_items=16 if memory_enabled and agent_profile.id == "kp" else 12,
+            latex_settings=latex_settings)
+        # Checkpoints include other investigators' observations. Only an explicit
+        # projection for this speaker may enter the model request.
+        prompt_history = [{k: v for k, v in item.items() if k != "dialogue_state"} for item in prompt_history]
         scene_static = None
         if isinstance(room_snapshot, dict):
             scenario_data = room_snapshot.get("scenario")
@@ -1198,7 +1281,7 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                         (
                             item
                             for item in manifest
-                            if isinstance(item, dict) and str(item.get("id")) == str(scene_ref)
+                            if isinstance(item, dict) and str(scene_ref) in (str(item.get("id")), str(item.get("module_id")))
                         ),
                         None,
                     )
@@ -1222,8 +1305,15 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         # 三档房规（room_ops/constants.py）：full=原文进静态层；lean=维持摘要；off=连指令都不加。
         # 原文必须留在静态层（build_prompt_layers(scene=...)），不要塞进每轮的动态房间状态，
         # 否则静态前缀每轮都变，provider 的前缀缓存会全部失效。
-        kp_narration_settings = resolve_kp_narration_settings(house_rules)
-        kp_agent = agent_profile.id == "kp"
+        verbosity = kp_narration_settings["verbosity"]
+        if continuity:
+            system_prompt += "\n" + kp_continuity.RULES
+            intent = kp_continuity.route(content)
+            if any(agent_context.tool_state.get(k) for k in ("kp_moved", "travel_block", "kp_already_here", "joint_stationary")):
+                intent = "stay"
+            agent_context.tool_state["kp_route"] = intent
+            if scene_static:
+                agent_context.tool_state["active_scene_id"] = scene_static.get("id")
         scene_has_full_text = False
         if (
             kp_agent
@@ -1237,11 +1327,19 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 scenario_id=room_info_for_scene.get("scenario_id"),
                 scenario_version=room_info_for_scene.get("scenario_version"),
                 scene_id=scene_static.get("id"),
+                request_context=agent_context,
             )
             # 剧本文件缺失、场景 id 对不上或正文为空时静默退回摘要（键合并，不再抛异常）。
             if scene_payload and str(scene_payload.get("content") or "").strip():
                 scene_static = {**scene_static, **scene_payload}
                 scene_has_full_text = True
+        if local_opening and opening_prompt and scene_has_full_text:
+            # The opening pack already supplies location, party and public intro.
+            # Keep story lookups and handouts, defer combat and player actions.
+            excluded_tool_names.update(name for name in request_profile.tool_names
+                                       if not name.startswith(("props.", "trigger.", "music."))
+                                       and name not in {"room.get_scenario_context", "room.get_scenario_module",
+                                                        "room.get_character_cards", "character.add_item"})
         if kp_agent:
             narration_block = build_kp_directive_block(
                 house_rules,
@@ -1257,9 +1355,11 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         # 先做确定性预判，再用候选集约束检索；预判失败只降级、不阻断请求。
         narrative = None
         narrative_summary = ""
+        world_note = ""
         map_area_brief = ""
         narrative_bundle = None
         narrative_runtime = None
+        dialogue = None
         turn_contract = None
         retrieval_candidate_ids: set[str] = set()
         retrieval_candidate_titles: set[str] = set()
@@ -1267,7 +1367,10 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             narrative = narrative_from_room_state(agent_context.room_state())
             if graph_enabled:
                 try:
-                    narrative_runtime = NarrativeRuntime.load(agent_context)
+                    # Reuse this request's graph/index. Refresh mutable state after memory processing.
+                    narrative_runtime = prepared_runtime or NarrativeRuntime.load(agent_context)
+                    if prepared_runtime is not None:
+                        narrative_runtime.narrative = narrative
                 except (NarrativeRuntimeError, OSError, ValueError, NarrativeStoreError):
                     logger.warning("Narrative runtime load failed for room %s", room_id, exc_info=True)
                 if narrative_runtime is not None:
@@ -1287,13 +1390,48 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                                 narrative_bundle = load_bundle(descriptor.parent)
                         except (OSError, ValueError, NarrativeStoreError):
                             logger.warning("Narrative bundle load failed for room %s", room_id, exc_info=True)
+            if continuity and narrative_runtime and room_ruleset_id == "coc7":
+                agent_context.tool_state["world_history"] = progress_history
+                world_note = kp_world.prepare(narrative_runtime, agent_context)
+                narrative = narrative_runtime.narrative
             if graph_enabled and narrative_runtime is not None and not scenario_start:
                 if narrative_settings.profile == "graph":
                     turn_contract = prepare_turn(narrative_runtime, content)
-                    if turn_contract is not None:
-                        retrieval_candidate_ids, retrieval_candidate_titles = retrieval_candidates(
-                            narrative_runtime, turn_contract, content
-                        )
+            if public_narration and narrative_runtime is not None:
+                dialogue = kp_dialogue.Dialogue(narrative_runtime, user_id, [] if scenario_start else progress_history)
+                dialogue.bind_scene(agent_context.tool_state)
+            if continuity and graph_enabled:
+                agent_context.tool_state["kp_origin"] = narrative.get("location")
+                turn_contract = kp_continuity.restrict_route(
+                    content, narrative_bundle, turn_contract, agent_context.tool_state)
+                if agent_context.tool_state.get("kp_route") == "stay" and narrative_runtime is not None:
+                    clarification = agent_context.tool_state.get("travel_block")
+                    if not clarification and not agent_context.tool_state.get("kp_moved"):
+                        addressed = kp_interactions.address(content) if room_ruleset_id == "coc7" else content
+                        clarification = kp_continuity.inquiry_guard(addressed, narrative_runtime, user_id, dialogue)
+                    if clarification:
+                        # Do not let a fabricated conversation run tools, award clues, or enter memory.
+                        voice = None
+                        try:
+                            voice = prepare_voice(
+                                clarification, room_id=str(room_id), room_dir=agent_context.room_dir,
+                                house_rules=house_rules, scenario=(room_snapshot or {}).get("scenario"),
+                                scene=scene_static, message_id=str(ai_request_id or ""),
+                                turn=int((narrative.get("clock") or {}).get("turn") or 0),
+                                config_dir=current_app.config.get("CONFIG_DIR")).get("voice")
+                        except Exception:
+                            logger.exception("NPC clarification voice failed room=%s", room_id)
+                        return success_response(message=None, content=clarification, voice=voice,
+                                                token_count=0, prompt_tokens=0, completion_tokens=0)
+            if turn_contract is not None:
+                retrieval_candidate_ids, retrieval_candidate_titles = retrieval_candidates(
+                    narrative_runtime, turn_contract, content)
+            if agent_context.tool_state.get("kp_route") == "stay":
+                if agent_context.tool_state.get("kp_arrival"):
+                    retrieval_candidate_ids = {narrative["location"]}
+                    retrieval_candidate_titles = {agent_context.tool_state["kp_arrival"]}
+                excluded_tool_names.update({"narrative.move_to_location", "narrative.travel_to",
+                                            "room.activate_scenario_scene"})
             if graph_enabled:
                 map_area = None
                 map_poi = None
@@ -1339,6 +1477,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                     area=map_area,
                     poi=map_poi,
                     nearby=map_nearby,
+                    show_exits=agent_context.tool_state.get("kp_route") != "stay",
+                    show_attendance=dialogue is None,
                 )
                 if turn_contract is not None:
                     contract_text = render_contract(turn_contract)
@@ -1406,6 +1546,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                         vector_store=current_app.extensions.get("vector_store"),
                         embedding_provider=current_app.extensions.get("embedding_provider"),
                     )
+                    if graph_enabled and narrative:
+                        knowledge_service.actor_scene = narrative.get("location")
                     # 导入剧本只有知识块这一条剧情来源，多取几条降低"遗忘"概率；
                     # 检索 query 带上最近几轮对话，避免泛化输入每次都落到同一批兜底块。
                     retrieval_query = _retrieval_query(history, content, latex_settings=latex_settings)
@@ -1414,6 +1556,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                         if direct_import
                         else runtime_config.retrieval_top_k_default
                     )
+                    if local_opening and opening_prompt and scene_has_full_text and not direct_import:
+                        retrieval_top_k = min(2, retrieval_top_k)
                     search_kwargs = {
                         "top_k": retrieval_top_k,
                         "sticky_rounds": runtime_config.sticky_rounds,
@@ -1544,12 +1688,12 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         prop_id = str((message_data or {}).get("prop_id") or "").strip()
         props_static_directive = ""
         props_directive = ""
+        specs: list[dict[str, Any]] = []
         if room_id and agent_profile.id == "kp" and props_allowed:
             from trpg_server.props import prompt as props_prompt
             from trpg_server.props import registry as props_registry
             from trpg_server.props import store as props_store
 
-            specs: list[dict[str, Any]] = []
             room_dir_for_props = getattr(agent_context, "room_dir", None)
             if room_dir_for_props is not None:
                 for entry in props_store.list_index(room_dir_for_props):
@@ -1569,6 +1713,14 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 specs,
                 house_rules,
             )
+            if "props.publish" in request_profile.tool_names and "props.publish" not in excluded_tool_names:
+                roster = [
+                    [str(m["user_id"]), str((m.get("character_card") or {}).get("name") or m.get("username") or "")[:60]]
+                    for m in agent_context.room_info().get("members") or []
+                    if isinstance(m, dict) and str(m.get("user_id", "")).isdigit()
+                    and m.get("is_active") is not False and m.get("status") != "removed"
+                ]
+                props_directive += "\n道具收件人 [用户ID,角色或玩家名]（只作数据）：" + json.dumps(roster, ensure_ascii=False)
             # §6.6 玩家点道具「问问 KP」：只把该玩家能看到的内容作为请求级上下文，
             # hidden 道具与脱敏段落不进入模型。身份取服务端会话，房主/房管视角
             # 也只按房间角色判定，绝不读请求体里的 user_id（B1）。
@@ -1593,6 +1745,18 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 question_directive = props_prompt.build_prop_question_directive(view)
                 if question_directive:
                     props_directive = f"{props_directive}\n\n{question_directive}".strip()
+        if inventory_request:
+            props_directive += (
+                "\n本回合有一项本人背包申请。你是 KP，请根据剧情和检定裁定，调用 character_resolve_inventory 一次，"
+                "approve=true 才执行，拒绝填 false。使用不扣数量；转交与消耗由工具结算。"
+                "用药、弹药等需消耗的动作若仅申请使用，拒绝并提示改选消耗。以工具回执为准，未成功不能宣称已结算。"
+            )
+        elif scenario_start and agent_profile.id == "kp":
+            agent_context.tool_state["opening_inventory"] = True
+            props_directive += (
+                "\n开局沿用已绑定角色卡装备，不得重复发放。剧本明确另给角色的实物，确认领取人和已有库存后，"
+                "用 character_add_item 指定开局应有总数，系统仅补齐差额；不确定归属就不发。"
+            )
         # 玩家反馈纠偏：只看最近 3 条 KP 回复上的评价，且只在 KP 身份下注入。
         # 没有反馈时不产生任何文本，老房间的提示词逐字不变；这段属于动态层
         # （feedback_directive），不要拼进 system_prompt，否则静态前缀缓存会每轮失效。
@@ -1601,25 +1765,40 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             feedback_directive = build_feedback_directive(
                 recent_feedback_labels(agent_context.room_dir, agent_context.room_messages())
             )
-        # 规则集自带检索源（如 5e 的 SRD 内容包）时，先把与本轮输入相关的规则
-        # 条目放进提示词；没有 builtin_search 的规则集保持原行为（不预取）。
-        ruleset_results: list[dict[str, Any]] = []
+        # CoC7 只在明确涉及判定时取少量规则；普通对话不扫描整本书。
+        ruleset_results = []
         if room_id and room_ruleset_id:
             try:
                 adapter = ruleset_store.registry.get(room_ruleset_id)
             except ValueError:
                 adapter = None
-            if adapter is not None and callable(getattr(adapter, "builtin_search", None)):
-                try:
-                    ruleset_results = search_ruleset(
-                        room_id,
-                        str(user_content or "")[:500],
-                        store=ruleset_store,
-                        ruleset_id=room_ruleset_id,
-                        top_k=3,
-                    )
-                except Exception:  # noqa: BLE001 - 规则检索失败不阻断回合
-                    logger.warning("Ruleset retrieval failed for room %s", room_id, exc_info=True)
+            try:
+                if (room_ruleset_id == "coc7" and agency and not prop_id and not interlude_active
+                        and "knowledge.search_ruleset" in request_profile.tool_names
+                        and "knowledge.search_ruleset" not in excluded_tool_names):
+                    from trpg_server.agents.tools.knowledge import search_ruleset_knowledge
+
+                    topic = coc7_lookup.topic_for(content)
+                    if topic:
+                        found = search_ruleset_knowledge({"query": topic, "top_k": 2}, agent_context)
+                        ruleset_results = found.get("references", [])
+                    else:
+                        def rules_after_tools(completed):
+                            if ruleset_metrics["attempts"]:
+                                return None
+                            inferred = coc7_lookup.topic_for_tools(completed)
+                            if not inferred:
+                                return None
+                            found = search_ruleset_knowledge({"query": inferred, "top_k": 1}, agent_context)
+                            ruleset_results.extend(found.get("references") or [])
+                            return ruleset_message(ruleset_results)
+
+                        agent_context.tool_state["rules_after_tools"] = rules_after_tools
+                elif callable(getattr(adapter, "builtin_search", None)):
+                    ruleset_results = ruleset_search(str(user_content or "")[:500], 3)
+            except Exception:
+                ruleset_metrics["failed"] = True
+                logger.warning("Ruleset retrieval failed for room %s", room_id, exc_info=True)
         # 地图剧本的历史只保留文本：触发器发出的底图/附件图片不进入模型上下文。
         # 无地图层的旧剧本（含 CoC7）保持原样。
         if narrative_runtime is not None and narrative_runtime.map_layer_available():
@@ -1629,11 +1808,171 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 else item
                 for item in prompt_history
             ]
+        progress_hint = kp_agency.progress_prompt(progress_history, narrative) if continuity and graph_enabled else ""
+        case = CaseRecord(narrative_runtime, user_id, specs) if dialogue and continuity else None
+        track_contacts = bool(dialogue and room_ruleset_id == "coc7")
+        pursuit = map_sightings.guidance(dialogue, content) if track_contacts and continuity else ""
+        attendance = kp_presence.resolve(dialogue, identity, opening=scenario_start) if dialogue else None
+        interactions = kp_interactions.Interactions(dialogue, content, attendance) if (
+            continuity and dialogue and attendance and room_ruleset_id == "coc7") else None
+        if interactions and attendance.place and not inventory_request:
+            new_tools = [kp_world.WORLD_TOOL.name]
+            from trpg_server.plugins import plugin_registry
+            registry = plugin_registry()
+            book = registry.get("investigator-book") if registry else None
+            if book and book.loaded and attendance.speaker in attendance.present:
+                new_tools.append(private_intel.PRIVATE_INTEL_TOOL.name)
+                agent_context.tool_state.update(
+                    private_scene=attendance, private_turn_id=ai_request_id or secrets.token_hex(16),
+                    private_cards=private_intel.bindings(narrative_runtime.room_info),
+                    private_epoch=narrative_runtime.room_info.get("dialogue_epoch"),
+                    private_branch=private_intel.branch(narrative_runtime.room_info),
+                )
+            request_profile = replace(request_profile, tool_names=list(dict.fromkeys(
+                [*request_profile.tool_names, *new_tools])))
+        else:
+            excluded_tool_names.update({kp_world.WORLD_TOOL.name, private_intel.PRIVATE_INTEL_TOOL.name})
+        if attendance:
+            tools = agent_context.tool_state
+            tools["attendance_supplied"] = True
+            # This is a dynamic instruction, after memory and the full membership snapshot.
+            # Never put a speaker's scene into the shared prefix, history or player output.
+            system_directive = (system_directive + "\n" + attendance.directive()).strip()
+            bound_location = narrative_runtime.location_id
+
+            def refresh_attendance(state):
+                nonlocal attendance, bound_location
+                narrative_runtime.narrative = state
+                if bound_location != narrative_runtime.location_id:
+                    bound_location = narrative_runtime.location_id
+                    dialogue.bind_scene(tools)
+                attendance = kp_presence.resolve(dialogue, identity, opening=scenario_start)
+                if "private_scene" in tools:
+                    tools["private_scene"] = attendance
+
+            def after_scene_tools(completed):
+                affects_people = any(name.startswith(("combat.", "character.", "chase.", "sanity.", "check."))
+                                     for name in completed)
+                if not affects_people and not completed.intersection(
+                        {"narrative.move_to_location", "narrative.travel_to", "narrative.update_npc_state"}):
+                    return None
+                previous = attendance
+                latest = agent_context.room_state()
+                if affects_people and identity:
+                    identity.refresh_conditions(agent_context.room_info(), latest)
+                refresh_attendance(narrative_from_room_state(latest))
+                if attendance != previous:
+                    return {"role": "system", "content": attendance.directive()}
+                return None
+
+            tools["after_scene_tools"] = after_scene_tools
+        elif continuity and graph_enabled:
+            system_directive += "\n" + kp_presence.Scene().directive()
+        if continuity:
+            turn_guidance = kp_continuity.guidance(
+                content, narrative_bundle, narrative, verbosity, agent_context.tool_state["kp_route"])
+            if interactions:
+                turn_guidance += "\n" + interactions.directive()
+                if world_note:
+                    turn_guidance += "\n" + world_note
+                if "private_scene" in agent_context.tool_state:
+                    turn_guidance += ("\n当发现只属某位调查员时，用 investigator_private_intel 单独投递；"
+                                      "暗检传 skill，成败与个人观察绝不在旁白或其他工具复述，不再公开掷骰。")
+                consequence = kp_consequence.prepare(agent_context, narrative_runtime, dialogue, content)
+                if consequence:
+                    turn_guidance += "\n" + consequence
+            elif not inventory_request:
+                turn_guidance += "\n" + kp_interactions.pacing(content)
+            if progress_hint:
+                turn_guidance += " " + progress_hint
+            if case:
+                turn_guidance += "\n" + case.guidance()
+            if pursuit:
+                turn_guidance += "\n" + pursuit
+            if graph_enabled:
+                turn_guidance += " 人物确实到场、离开、失踪或随行时用 narrative.update_npc_state 记录位置、可见性或跟随。不能因玩家提及就让人出现。禁止用幻境、迷雾或时间循环解释移动失败。"
+            if agent_context.tool_state.get("kp_arrival"):
+                turn_guidance += f" 已确认抵达{agent_context.tool_state['kp_arrival']}。从这里处理后续行动，不再移动，不重播途中章节，寻找的人未必在场。"
+            if agent_context.tool_state.get("kp_already_here"):
+                turn_guidance += " 已经身处目标地点，不重复抵达、开场描述或入场事件。"
+            via = agent_context.tool_state.get("travel_via")
+            if via:
+                turn_guidance += " 途中经过" + "、".join(via) + "，仅路过，未在那里调查。"
+            party_guidance = travel_narration.travel_guidance(narrative_runtime, agent_context.tool_state)
+            if party_guidance:
+                turn_guidance += " " + party_guidance
+            if dialogue and dialogue.selected:
+                turn_guidance += (f" 本轮交谈对象「{dialogue.selected['name']}」就在发问者面前。"
+                                  "承接现场对话，不重复登场，不因旧地点记录转场，不替其他人答话。")
+            narrative_summary = (narrative_summary + "\n" + turn_guidance).strip()
+
+        def check_prose(text, state):
+            text = strip_tool_markup(text) if text else text
+            if text and agent_context.tool_state.get("private_used"):
+                public = private_intel.public_reply(agent_context, text)
+                if public != text:
+                    return public, {"private_intel"}
+            if text and interactions:
+                correction = kp_consequence.conflict(agent_context, text, state)
+                if correction:
+                    return correction, {"scene_conflict"}
+            if continuity and narrative_runtime and state:
+                refresh_attendance(state)
+                if not kp_continuity._RECAP.search(content) and not kp_continuity._REMOTE.search(content):
+                    correction = travel_narration.travel_conflict(text, narrative_runtime, agent_context.tool_state)
+                    if correction:
+                        return correction, {"scene_conflict"}
+                if attendance.conflicts(content, text):
+                    return "还不能确认现场人员与这次行动一致。请明确要找谁，或由各自确认行动。", {"scene_conflict"}
+            if agency and text:
+                conflict = agency.conflict(text)
+                if conflict:
+                    return conflict, {"player_agency"}
+            if identity and text and not inventory_request and identity.conflict(text):
+                return identity.clarification, {"actor_conflict"}
+            if not continuity or not text:
+                return text, set()
+            tool_state = agent_context.tool_state
+            if graph_enabled and not tool_state.get("kp_moved") and tool_state.get("kp_move_failed") and tool_state.get("kp_route") != "stay":
+                from trpg_server.agents.scene_travel import route_hint
+                hint = tool_state.get("travel_block")
+                if not hint and narrative_runtime:
+                    hint = route_hint(narrative_runtime, "这一步与已确认的目的地或路线不符")
+                return hint or "尚未确认可通行的路线，仍在原处。可以先向在场的人问路。", {"move_failed"}
+            if narrative_runtime and state:
+                if tool_state.get("kp_moved") or tool_state.get("kp_already_here"):
+                    from trpg_server.agents.scene_travel import arrival_conflict
+                    if arrival_conflict(text, narrative_runtime):
+                        return "请从当前位置继续行动。", {"scene_conflict"}
+            stationary = not tool_state.get("kp_moved") and (
+                graph_enabled or tool_state.get("kp_route") == "stay" or tool_state.get("kp_move_failed"))
+            safe = kp_agency.guard_recollection(text, narrative_bundle, state) if narrative_settings.guard == "enforce" else text
+            # Recent room lines alone don't establish who heard a witness.
+            prior = [] if interactions and interactions.scoped else history
+            reviewed, issues = kp_continuity.review(
+                safe, content, prior, narrative_bundle, state, verbosity,
+                stationary=bool(stationary), runtime=narrative_runtime, user_id=user_id, dialogue=dialogue)
+            if safe != text:
+                issues.add("unvisited_detail")
+            if interactions and not issues - {"length", "long", "repeat"}:
+                shorter = interactions.trim(reviewed)
+                if shorter != reviewed:
+                    reviewed = shorter
+                    issues.add("repeat")
+            if case and not issues - {"length", "long", "repeat"}:
+                selected = dialogue.selected or {}
+                reviewed = case.review(reviewed, selected.get("introduced") or selected.get("name"))
+            return reviewed, issues
+
+        prompt_state = projected_state
+        summary = projected_state.get("rolling_summary")
+        if summary and any(item.get("compact") and item["content"].startswith(summary) for item in prompt_history):
+            prompt_state = {key: value for key, value in projected_state.items() if key != "rolling_summary"}
         prompt_layers = build_prompt_layers(
             global_rules=system_prompt,
             scenario=(room_snapshot or {}).get("scenario") if isinstance(room_snapshot, dict) else None,
             scene=scene_static,
-            room_state=projected_state,
+            room_state=prompt_state,
             history=prompt_history,
             user_input=user_content,
             rules_version=rules_version,
@@ -1683,6 +2022,9 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         )
         semantic_state = {
             "room_id": str(room_id or "home"),
+            "speaker": speaker,
+            "actor_context": actor_context,
+            "actor_cards": identity.cards if identity else None,
             "scenario_id": scenario_info_for_cache.get("id"),
             "scenario_version": scenario_info_for_cache.get("scenario_version") or scenario_info_for_cache.get("version") or "1",
             "active_scene_id": scenario_info_for_cache.get("active_scene_id"),
@@ -1690,12 +2032,21 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             "state": stable_state_for_cache(state_for_cache),
             "latex": latex_settings.cache_variant,
         }
+        if case:
+            semantic_state["case_record"] = case.cache_key()
+        if attendance:
+            semantic_state["attendance"] = attendance.directive()
         # 只有「无副作用」的输入才允许走本地缓存：检定/手动触发/转场会推进剧情，
         # 复用旧回复会让 KP 忽略本次裁定与状态变化。这类输入一律直连上游。
         side_effect_requested = (
-            _request_allows_check(content)
+            bool(pursuit) or bool(dialogue and dialogue.in_scene())
+            or bool(inventory_request) or bool(identity and (identity.action or identity.joint)) or _request_allows_check(content)
             or _request_allows_manual_trigger(content)
             or _request_allows_scene_transition(content)
+            or bool(graph_enabled and (agent_context.tool_state.get("kp_route") in ("move", "named")
+                                      or agent_context.tool_state.get("kp_moved")
+                                      or agent_context.tool_state.get("kp_already_here")
+                                      or (narrative or {}).get("party_split")))
         )
         # 直执行必须真正送达模型：命中旧缓存会让「世界意志」指令静默失效。
         # 带 prop_id 的提问把「当前提问者的可见视图」注入了上下文，缓存键里没有
@@ -1710,6 +2061,12 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             feedback_directive=feedback_directive,
             auto_reveal_messages=auto_reveal_messages,
         )
+        rules_requested = room_ruleset_id == "coc7" and (ruleset_metrics["attempts"] or ruleset_metrics["failed"])
+        if progress_hint or ruleset_results or rules_requested or (agency and kp_agency.asks_for_progress(content)):
+            cache_blockers.append("current_context")
+        if interactions and (interactions.topic or interactions.contact or world_note
+                             or agent_context.tool_state.get("local_action")):
+            cache_blockers.append("personal_context")
         cache_lookup_allowed = not cache_blockers
         if cache_blockers:
             logger.debug("local cache disabled room=%s reasons=%s", room_id, ",".join(cache_blockers))
@@ -1719,6 +2076,14 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 cached_result = exact_cache.get(exact_cache_key)
             elif runtime_config.semantic_cache_enabled:
                 cached_result = semantic_cache.get(content, semantic_state)
+        if room_id and isinstance(cached_result, dict) and cached_result.get("content"):
+            cached_text = str(cached_result["content"])
+            checked, _ = check_prose(cached_text, narrative)
+            blocked = narrative_bundle and narrative_settings.guard == "enforce" and apply_output_guard_report(
+                cached_text, narrative_bundle, narrative, narrative_settings.guard_policy(), room_id=str(room_id)).changed
+            if (blocked or checked != cached_text or (dialogue and kp_dialogue.has_participants(cached_text))
+                    or (not effective_suggestions and strip_action_hints(cached_text).changed)):
+                cached_result = None
         if isinstance(cached_result, dict) and cached_result.get("content"):
             _emit_thinking_stage(room_id, ai_request_id, "finalizing", "正在整理回复")
             cached_knowledge_usage = cached_result.get("knowledge_usage") or {
@@ -1759,6 +2124,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 },
             )
             cached_content = str(cached_result["content"])
+            if case:
+                case.commit(content, cached_content, ai_request_id)
             cached_voice: dict[str, object] | None = None
             try:
                 cached_scenario = room_snapshot.get("scenario") if isinstance(room_snapshot, dict) else None
@@ -1839,6 +2206,42 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             if _candidate_id != selected_platform:
                 attempt_platforms.append((_candidate_id, _candidate_config))
 
+        live_voice = {}
+        preview = None
+        socketio = current_app.extensions.get("socketio")
+        if (fish_kp and ai_request_id and socketio and not prop_id and not world_override
+                and not opening_messages and not runtime_config.debug_mode and not side_effect_requested
+                and message_data.get("live_preview") is True):
+            def allowed_preview(text):
+                if agent_context.tool_state.get("private_used") or (interactions and interactions.previous):
+                    return False
+                if agent_context.tool_state.get("rolled_checks"):
+                    return False
+                state = narrative_from_room_state(agent_context.room_state())
+                checked, _ = check_prose(text, state)
+                if checked != text or (not effective_suggestions and strip_action_hints(text).changed):
+                    return False
+                if narrative_bundle is None:
+                    return True
+                report = apply_output_guard_report(
+                    text, narrative_bundle, state,
+                    narrative_settings.guard_policy(), room_id=str(room_id))
+                return not report.changed and not report.violations
+
+            def preview_voice(prefix):
+                snapshot = room_snapshot if isinstance(room_snapshot, dict) else {}
+                return prepare_voice(
+                    prefix, room_id=str(room_id), room_dir=agent_context.room_dir,
+                    house_rules=house_rules, scenario=snapshot.get("scenario"), scene=snapshot.get("scene"),
+                    message_id=str(ai_request_id), config_dir=current_app.config.get("CONFIG_DIR"),
+                    live=live_voice, preview=True).get("voice")
+
+            def emit_preview(text, voice):
+                socketio.emit("kp_preview", {"room_id": str(room_id), "aiRequestId": ai_request_id,
+                                             "text": text, "voice": voice}, room=str(room_id), namespace="/")
+
+            preview = live_turn.Preview(emit_preview, allowed_preview, preview_voice)
+
         result = None
         last_error = None
         elapsed_ms = 0.0
@@ -1877,20 +2280,39 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 runtime_config=runtime_config,
                 config_dir=_get_config_dir(),
             )
+            fish_request = None
+            if fish_kp and attempt_index == 0:
+                backup = fish.backup_target(_load_enabled_platforms(purpose=CAPABILITY_CHAT))
+                if backup:
+                    backup_id, backup_config = backup
+                    backup_state = _build_platform_request_state(
+                        backup_id, backup_config, runtime_config, log_dir=request_log_dir,
+                        log_context=request_log_context)
+                    if backup_state:
+                        def switched():
+                            _emit_thinking_stage(room_id, ai_request_id, "retrying", "小鱼暂时不可用，正在由 DeepSeek 接续")
+                            _notify_platform_switch(attempt_platform, backup_id, "小鱼暂时不可用")
+                        fish_request = fish.FishRequester(attempt_state["agent_requester"], backup_state, switched)
+                        attempt_state["agent_requester"] = fish_request
             started_at = time.perf_counter()
-            attempt_result = run_agent_completion(
-                requester=attempt_state["agent_requester"],
-                base_payload=attempt_payload,
-                profile=request_profile,
-                registry=default_tool_registry(),
-                context=agent_context,
-                max_tool_rounds=runtime_config.max_tool_rounds,
-                max_tool_result_chars=runtime_config.max_tool_result_chars,
-                dedupe_tool_calls=runtime_config.dedupe_tool_calls,
-                excluded_tools=excluded_tool_names or None,
-            )
+            with live_turn.streaming(preview if attempt_index == 0 else None):
+                attempt_result = run_agent_completion(
+                    requester=attempt_state["agent_requester"],
+                    base_payload=attempt_payload,
+                    profile=request_profile,
+                    registry=default_tool_registry(),
+                    context=agent_context,
+                    max_tool_rounds=runtime_config.max_tool_rounds,
+                    max_tool_result_chars=runtime_config.max_tool_result_chars,
+                    dedupe_tool_calls=runtime_config.dedupe_tool_calls,
+                    excluded_tools=excluded_tool_names or None,
+                )
             elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
+            if fish_request and fish_request.using_backup:
+                attempt_platform = backup_id
+                attempt_state = backup_state
+                request_data["model"] = backup_state["model"]
             if attempt_result.error:
                 last_error = attempt_result.error
                 logger.warning(
@@ -1900,7 +2322,9 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                     session.get("user_id"),
                     attempt_result.error,
                 )
-                mark_platform_failure(attempt_platform, CAPABILITY_CHAT)
+                # Keep the pinned local provider selectable while its circuit is open.
+                if not fish_kp or attempt_platform != "lmstudio":
+                    mark_platform_failure(attempt_platform, CAPABILITY_CHAT)
                 if next_platform:
                     _notify_platform_switch(attempt_platform, next_platform, attempt_result.error)
                     continue
@@ -1912,7 +2336,11 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             mark_platform_success(attempt_platform, CAPABILITY_CHAT)
             break
 
+        if result is None and agent_context.tool_state.get("kp_arrival"):
+            result = AgentCompletionResult(content="位置已更新，旁白暂时中断。请继续刚才的行动。")
         if result is None:
+            if local_opening and opening_plan is not None:
+                return _opening_fallback_payload(opening_plan, scenario_started_at, room_id)
             _emit_thinking_stage(room_id, ai_request_id, "error", "AI 请求失败")
             return error_response(last_error or "AI agent request failed", 500, "AI agent request failed")
 
@@ -1934,7 +2362,20 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 runtime_config.max_tool_rounds,
             )
 
-        knowledge_usage = _build_knowledge_usage(result, scenario_results)
+        knowledge_usage = coc7_lookup.include_prefetch(
+            _build_knowledge_usage(result, scenario_results), ruleset_results)
+        if room_id and room_ruleset_id == "coc7" and (ruleset_metrics["attempts"] or ruleset_metrics["failed"]):
+            rules = knowledge_usage["ruleset"]
+            rules["called"] = True
+            rules["calls"] = max(rules["calls"], ruleset_metrics["attempts"], 1)
+            if not rules["chunks"]:
+                rules["lookup_status"] = "lookup_error"
+                if not ruleset_metrics["failed"]:
+                    try:
+                        _, status = ruleset_store.resolve_index("coc7", room_rulesets.get("coc7"))
+                        rules["lookup_status"] = "no_match" if status == "ready" else status
+                    except Exception:
+                        logger.warning("Ruleset status unavailable for room %s", room_id, exc_info=True)
 
         _emit_thinking_stage(room_id, ai_request_id, "finalizing", "正在整理回复")
 
@@ -1974,21 +2415,25 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 "knowledge_versions": knowledge_usage["ruleset"]["knowledge_versions"],
                 "retrieval_topics": knowledge_usage["ruleset"]["topics"],
                 "retrieval_chunk_count": knowledge_usage["ruleset"]["chunks"],
+                "retrieval_calls": knowledge_usage["ruleset"]["calls"],
+                "retrieval_status": knowledge_usage["ruleset"].get("lookup_status"),
                 "retrieval_latency_ms": ruleset_metrics["latency_ms"],
                 "retrieval_citations": knowledge_usage["ruleset"]["citations"],
                 "scenario_retrieval_chunk_count": knowledge_usage["scenario"]["chunks"],
                 "agent_request_rounds": int(agent_context.tool_state.get("agent_request_rounds") or 0),
                 "agent_tool_calls": list(agent_context.tool_state.get("tool_call_trace") or []),
+                "agent_tool_reuses": int(agent_context.tool_state.get("tool_reuse_count") or 0),
                 "prompt_segments": prompt_segments,
             },
         )
 
+        sealed_turn = bool(agent_context.tool_state.get("private_used"))
         direct_message = None
-        if isinstance(result.response_data, dict):
+        if not sealed_turn and isinstance(result.response_data, dict):
             direct_message = result.response_data.get("direct_message")
         # 自动揭示发生在模型调用之前，消息顺序必须与发生顺序一致：
         # 自动揭示 → 开场包 → 模型与工具产出的消息。
-        direct_messages = [*auto_reveal_messages, *opening_messages, *(result.direct_messages or [])]
+        direct_messages = [*agent_context.tool_state.get("travel_messages", []), *auto_reveal_messages, *opening_messages, *(result.direct_messages or [])]
         if direct_message and direct_message not in direct_messages:
             direct_messages.append(direct_message)
 
@@ -1999,16 +2444,36 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         staged_suggestions = agent_context.tool_state.get("suggested_actions")
         if isinstance(staged_suggestions, list):
             suggestions = [str(item) for item in staged_suggestions if str(item).strip()]
-        if not effective_suggestions:
+        if sealed_turn or not effective_suggestions:
             # 房规未开启行动建议时，任何来源的选项都不该下发（工具层已拦一次，这里再兜一次）。
             suggestions = []
 
         structured = parse_kp_response(result.content)
+        if sealed_turn and structured:
+            # A private observation cannot authorize public files, state
+            # changes, scene movement, or a second copy in options/NPC text.
+            structured = replace(structured, state_updates={}, next_scene=None,
+                                 triggered_files=[], options=[], npc_actions=[])
         if structured:
             structured = validate_structured_response(structured, (room_snapshot or {}).get("scenario") if isinstance(room_snapshot, dict) else {})
+            if structured and continuity and not freeform_room:
+                structured = kp_continuity.validate_transition(
+                    structured, agent_context, narrative_bundle, narrative_from_room_state(agent_context.room_state()),
+                    (room_snapshot or {}).get("scenario"))
             if structured and not effective_suggestions and structured.options:
                 # 模型可能绕过工具，直接把选项写进 JSON 的 options 字段。
                 structured = replace(structured, options=[])
+        # An invented actor or location must not commit rewards or state changes
+        # before the final narration/voice check. Review never executes tools.
+        invalid_action = bool(structured and agency and agency.conflict(structured.narration or ""))
+        if structured and continuity and attendance and not invalid_action:
+            _, errors = check_prose(structured.narration, narrative_from_room_state(agent_context.room_state()))
+            invalid_action = bool(errors & {"scene_conflict", "unconfirmed_move", "npc_conflict", "actor_conflict",
+                                            "player_agency", "move_failed", "scene_internal"})
+        if structured and invalid_action:
+            structured = replace(structured, state_updates={}, next_scene=None, triggered_files=[], options=[],
+                                 npc_actions=[])
+            suggestions = []
         validated_updates = {}
         delivered_structured_triggers = []
         ending_reached = False
@@ -2073,6 +2538,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
         # A few providers terminate after a successful tool call without a
         # second assistant message. Keep the tool/direct message visible and
         # return a normal chat response instead of surfacing a false failure.
+        if not ai_response and sealed_turn:
+            ai_response = "现场暂时没有其他人能确认的新情况。"
         if not ai_response and (result.direct_messages or result.tool_messages):
             ai_response = "已完成检定/场景处理，详情见上方记录。"
         if not ai_response and suggestions:
@@ -2117,29 +2584,12 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                 mode=opening_plan.opening_mode,
                 reason="empty_response",
             )
-        # 语音配音：先剥离台词标记，再决定是否下发播放片段。标记永远不进入正文与历史，
-        # 即使语音开关关闭也执行；任何异常只降级日志，不影响叙事返回。
-        voice_turn: dict[str, object] = {"content": ai_response, "voice": None}
-        try:
-            scenario_data = room_snapshot.get("scenario") if isinstance(room_snapshot, dict) else None
-            scene_data = room_snapshot.get("scene") if isinstance(room_snapshot, dict) else None
-            projected = projected_state if isinstance(projected_state, dict) else {}
-            clock = projected.get("clock") if isinstance(projected.get("clock"), dict) else {}
-            voice_turn = prepare_voice(
-                ai_response,
-                room_id=str(room_id or ""),
-                room_dir=agent_context.room_dir,
-                house_rules=house_rules,
-                scenario=scenario_data if isinstance(scenario_data, dict) else None,
-                scene=scene_data if isinstance(scene_data, dict) else None,
-                message_id=str(ai_request_id or ""),
-                turn=int(clock.get("turn") or 0),
-                config_dir=current_app.config.get("CONFIG_DIR"),
-            )
-            if voice_turn.get("content"):
-                ai_response = str(voice_turn["content"])
-        except Exception:  # noqa: BLE001 - 配音解析绝不能阻塞主流程
-            logger.exception("voice prepare failed room=%s", room_id)
+        findings = set()
+        if ai_response:
+            ai_response, findings = check_prose(ai_response, narrative_from_room_state(agent_context.room_state()))
+            if findings:
+                logger.info("KP review room=%s flags=%s", room_id, sorted(findings))
+        ai_response = travel_narration.with_arrival(ai_response, narrative_runtime, agent_context.tool_state)
         if ai_response and not effective_suggestions:
             # 提示词只能降低概率：模型仍可能在正文里写「你们要做什么？」+ 选项列表，
             # 这里做确定性兜底，房规关闭提示时把这段删掉。
@@ -2156,6 +2606,46 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                     hint_prompts=hint_report.prompts,
                     hint_options=hint_report.options,
                 )
+        # 语音配音：先剥离台词标记，再决定是否下发播放片段。标记永远不进入正文与历史，
+        # 即使语音开关关闭也执行；任何异常只降级日志，不影响叙事返回。
+        dialogue_prose = ai_response
+        if case and not findings - {"length", "long", "repeat"}:
+            dialogue.observe(content, dialogue_prose)
+            if interactions and not agent_context.tool_state.get("private_used"):
+                interactions.record(dialogue_prose)
+            case.commit(content, dialogue_prose, ai_request_id, witness=dialogue.witness,
+                        speaker=dialogue.witness or (dialogue.selected or {}).get("name"))
+            if interactions:
+                kp_world.advance(narrative_runtime)
+        voice_turn: dict[str, object] = {"content": ai_response, "voice": None}
+        try:
+            scenario_data = room_snapshot.get("scenario") if isinstance(room_snapshot, dict) else None
+            scene_data = room_snapshot.get("scene") if isinstance(room_snapshot, dict) else None
+            projected = projected_state if isinstance(projected_state, dict) else {}
+            clock = projected.get("clock") if isinstance(projected.get("clock"), dict) else {}
+            if case:
+                clock = narrative_runtime.narrative["clock"]
+            voice_turn = prepare_voice(
+                ai_response, live=live_voice,
+                dialogue_people=[p for p in dialogue.people if dialogue._nearby(p)] if dialogue else None,
+                room_id=str(room_id or ""),
+                room_dir=agent_context.room_dir,
+                house_rules=house_rules,
+                scenario=scenario_data if isinstance(scenario_data, dict) else None,
+                scene=scene_data if isinstance(scene_data, dict) else None,
+                message_id=str(ai_request_id or ""),
+                turn=int(clock.get("turn") or 0),
+                config_dir=current_app.config.get("CONFIG_DIR"),
+            )
+            if voice_turn.get("content"):
+                ai_response = str(voice_turn["content"])
+        except Exception:  # noqa: BLE001 - 配音解析绝不能阻塞主流程
+            logger.exception("voice prepare failed room=%s", room_id)
+        if inventory_request:
+            receipt = agent_context.tool_state.get("inventory_result")
+            if not receipt:
+                receipt = agent_context.tool_state.get("inventory_error") or "KP 未执行背包操作，数量未变"
+            ai_response = (ai_response or "") + "\n\n【背包回执】" + receipt
         if not ai_response:
             return error_response(
                 "AI platform did not return a response",
@@ -2252,6 +2742,8 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
             ]
             if opening_text_parts:
                 opening_joined = "\n\n".join(opening_text_parts)
+                if dialogue:
+                    dialogue.observe("", opening_joined)
                 history.append({"role": "assistant", "content": opening_joined})
                 if memory_enabled and agent_context.room_dir:
                     try:
@@ -2265,9 +2757,34 @@ def run_turn(message_data, *, prefix_cache, exact_cache, semantic_cache):
                         )
                     except Exception:
                         logger.debug("Failed to record opening text into room memory", exc_info=True)
-        history.extend([user_history_item, {"role": "assistant", "content": ai_response}])
+        answer_item = {"role": "assistant", "content": ai_response}
+        if dialogue:
+            if scenario_start and not findings - {"repeat", "length", "long"}:
+                dialogue.observe(content, dialogue_prose)
+            if track_contacts and not findings - {"repeat", "length", "long"}:
+                map_sightings.observe_turn(dialogue, content, dialogue_prose)
+            answer_item["dialogue_state"] = dialogue.checkpoint()
+        if continuity and graph_enabled:
+            progress = kp_agency.progress_key(narrative_from_room_state(agent_context.room_state()))
+            if progress:
+                answer_item["graph_progress"] = progress
+        if identity and not findings.intersection({"player_agency", "actor_conflict", "scene_conflict", "move_failed"}):
+            wear = identity.checkpoint(ai_response)
+            if wear or identity.action or any("wear_state" in item for item in history if isinstance(item, dict)):
+                answer_item["wear_state"] = wear
+        history.extend([user_history_item, answer_item])
+        # KP 主动发起的检定即便取消或仍在等待，也不能缓存成下次行动的答复。
+        rolled_or_queried = room_ruleset_id == "coc7" and (
+            ruleset_metrics["attempts"] or coc7_lookup.topic_for_tools(set(agent_context.tool_state.get("tool_call_trace") or ()))
+        )
         if (
-            not result.tool_messages
+            cache_lookup_allowed
+            and not (dialogue and dialogue.in_scene())
+            and not rolled_or_queried
+            and not findings
+            and not (guard_report and guard_report.changed)
+            and not result.tool_messages
+            and not agent_context.tool_state.get("private_used")
             and not direct_messages
             and not validated_updates
             and structured is None

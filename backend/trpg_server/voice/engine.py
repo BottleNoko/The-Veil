@@ -3,13 +3,13 @@
 - ``system``：服务端不合成音频，只把片段与音色参数下发给浏览器，由 Web Speech 发声；
 - ``local``：调用本机 ``127.0.0.1`` 子服务（``voice.local_service``）合成真实 WAV，
   浏览器按段拉取音频播放，失败时按 ``local → system → 仅文字`` 降级；
-- ``cloud``：本阶段仍只保留适配位，明确返回 ``engine_unavailable``，不发起外部请求。
+- ``cloud``：百炼云端旁白和千问 Flash 角色配音，其他模型的角色交给本地引擎。
 """
 from __future__ import annotations
 
 from typing import Any
 
-from trpg_server.voice import local_service, local_models
+from trpg_server.voice import bailian, local_service, local_models
 
 ENGINE_SYSTEM = "system"
 ENGINE_LOCAL = "local"
@@ -59,7 +59,14 @@ def synthesize(
             "speed": float(profile.get("rate") or 1.0),
         }
     if selected == ENGINE_CLOUD:
-        # 云端引擎本阶段未实现：明确失败，由上层按降级记录，不假装可用。
+        cfg = bailian.credentials()
+        profile_id = str(profile.get("id") or "")
+        if cfg and bailian.supports_profile(cfg.get("model", bailian.MODEL), profile_id):
+            return {"engine": selected, "mode": "server", "engine_ready": True,
+                    "text": segment.get("text"), "profile_id": profile_id,
+                    "model": cfg.get("model", bailian.MODEL), "sample_rate": 24000, "format": bailian.audio_format()}
+        if profile_id != "narrator" and "local" in allowed:
+            return synthesize(segment, profile, engine="local", engine_allowed=allowed, settings=settings)
         raise VoiceSynthesisError(REASON_ENGINE_UNAVAILABLE)
     return {
         "engine": ENGINE_SYSTEM,
@@ -74,13 +81,15 @@ def synthesize(
 
 
 def engine_health(settings: dict[str, Any]) -> dict[str, Any]:
-    """引擎健康度：system 始终可用；local 探测子服务；cloud 明确未实现。"""
+    """引擎健康度：system 始终可用；local 探测子服务；cloud 只检查本机配置。"""
     engine = str(settings.get("engine") or ENGINE_SYSTEM)
     allowed = list(settings.get("engine_allowed") or [])
     if engine == ENGINE_SYSTEM:
         return {"engine": engine, "ok": True, "reason": "", "mode": "client"}
     if engine not in allowed:
         return {"engine": engine, "ok": False, "reason": REASON_ENGINE_NOT_ALLOWED, "mode": "server"}
+    if engine == ENGINE_CLOUD and bailian.credentials():
+        return {"engine": engine, "ok": True, "reason": "", "mode": "server"}
     if engine == ENGINE_LOCAL:
         return local_service.health(settings)
     return {"engine": engine, "ok": False, "reason": REASON_ENGINE_UNAVAILABLE, "mode": "server"}

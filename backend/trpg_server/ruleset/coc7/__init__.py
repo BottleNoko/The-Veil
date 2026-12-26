@@ -124,7 +124,7 @@ class Coc7Plugin:
             advance="manual",
         )
         # 通用 UI 壳：coc7 继续聊天主列 + 260px 成员栏，不启用 dnd5e 的布局数值。
-        self.workspace = WorkspaceSpec(
+        self._chat_workspace = WorkspaceSpec(
             layout_id="coc7-conversation",
             rulesets=("coc7",),
             primary="conversation",
@@ -141,6 +141,26 @@ class Coc7Plugin:
             left_rail=LeftRailSpec(width=0, visible=False),
             panels={"chat": "primary", "character": "sidebar", "combat": "inline"},
         )
+
+    @property
+    def workspace(self) -> WorkspaceSpec:
+        """默认聊天，仅在地图插件加载成功时提供可选的探索画布。"""
+        from dataclasses import replace
+        from trpg_server.plugins import plugin_registry
+
+        chat = self._chat_workspace
+        registry = plugin_registry()
+        if registry is None or "veil-map" not in registry.loaded_ids():
+            return chat
+        canvas = WorkspaceSpec(
+            layout_id="coc7-exploration", rulesets=("coc7",), primary="canvas",
+            primary_min_width=640,
+            sidebar=SidebarSpec(width=400, min_width=340, max_width=560, collapsible=True),
+            topbar=TopbarSpec(height=48, slots=("scene", "players", "status", "layout")),
+            left_rail=LeftRailSpec(width=48, visible=True),
+            panels={"chat": "sidebar", "character": "drawer", "combat": "inline"},
+        )
+        return replace(chat, detail={"optional_canvas": canvas.to_dict()})
 
 
 # 插件登记入口：装配点按模块路径导入本包后取这个实例。

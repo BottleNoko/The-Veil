@@ -24,6 +24,14 @@ def execute_add_character_item(arguments: dict[str, Any], context: Any) -> dict[
         item_name = str(arguments.get("name") or "").strip()
         item_kind = str(arguments.get("kind") or "item").strip().lower()
         amount = max(1, min(999, room_rules._as_int(arguments.get("quantity"), 1)))
+        if getattr(context, "tool_state", {}).get("opening_inventory"):
+            key = "weapons" if item_kind == "weapon" else "equipment"
+            rows = room_rules.member_card(member).get(key) or []
+            owned = sum(max(1, room_rules._as_int(r.get("quantity"), 1)) for r in rows
+                        if isinstance(r, dict) and str(r.get("name") or "").strip().casefold() == item_name.casefold())
+            amount = (1 if item_kind == "weapon" else amount) - owned
+            if amount <= 0:
+                return {"ok": True, "skipped": True, "summary": f"开局已有「{item_name}」×{owned}，无需补发。"}
         conflict = room_ai_changes.rollback_conflict(
             info,
             member,
@@ -52,7 +60,7 @@ def execute_add_character_item(arguments: dict[str, Any], context: Any) -> dict[
             member,
             name=str(arguments.get("name") or ""),
             kind=str(arguments.get("kind") or "item"),
-            quantity=arguments.get("quantity", 1),
+            quantity=amount,
             note=str(arguments.get("note") or ""),
             damage=str(arguments.get("damage") or ""),
             skill=str(arguments.get("skill") or ""),

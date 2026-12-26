@@ -243,8 +243,6 @@ class ConfigManager {
         configSetInputValue("voiceDuckingLevel", this.get("general", "immersive", "voice_ducking_level", 35));
         configSetInputValue("voiceRoomHourlyCap", this.get("general", "immersive", "voice_room_hourly_cap", 120));
         configSetCheckboxValue("voiceAllowPersonal", this.get("general", "immersive", "voice_allow_personal", true));
-        configSetInputValue("voiceCloudBaseUrl", this.get("general", "immersive", "voice_cloud_base_url", ""));
-        configSetInputValue("voiceCloudModel", this.get("general", "immersive", "voice_cloud_model", ""));
         // 本地多音色语音：权重路径、并发、超时与房间缓存额度。
         configSetCheckboxValue("voiceLocalEnabled", this.get("general", "immersive", "voice_local_enabled", false));
         configSetInputValue("voiceLocalBaseUrl", this.get("general", "immersive", "voice_local_base_url", ""));

@@ -868,12 +868,35 @@ def _load_room_scenario(info: dict[str, Any]) -> tuple[dict[str, Any] | None, Pa
         return None, None
     if not isinstance(scenario, dict):
         return None, None
-    return scenario, (Path(path).parent if path else None)
+    # A pinned descriptor lives under versions/. The graph and the art are
+    # shared with the main descriptor in the scenario's root directory.
+    from trpg_server.agents.narrative.store import scenario_dir_for_descriptor
+    return scenario, (scenario_dir_for_descriptor(path) if path else None)
 
 
 def _room_scenario(info: dict[str, Any]) -> dict[str, Any] | None:
     scenario, _directory = _load_room_scenario(info)
-    return scenario
+    return _with_art_pack(info, scenario)
+
+
+def _with_art_pack(info, scenario):
+    if not scenario or info.get("ruleset_id") != "coc7":
+        return scenario
+    # Separate art packs leave the imported story and its pinned versions unchanged.
+    sid = str(info.get("scenario_id", ""))
+    if not sid.isdecimal():
+        return scenario
+    pack = read_json(_PLUGIN_DIR / "maps" / sid / "maps.json", default={})
+    if not pack or pack.get("version") != str(scenario.get("scenario_version")):
+        return scenario
+    config = dict(scenario.get("map_config") or {})
+    for location, item in pack["locations"].items():
+        config.setdefault(location, {
+            "background_url": f"/api/plugins/veil-map/rooms/{info['id']}/exploration/{location}.png",
+            "width": pack["width"], "height": pack["height"], "cell_px": pack["cell_px"],
+            "title": item["title"], "exploration": item,
+        })
+    return {**scenario, "map_config": config, "start": {"location_id": pack["start"]}}
 
 
 def _narrative_bundle(info: dict[str, Any]):
@@ -898,6 +921,8 @@ def _resolve_scene_area(info: dict[str, Any], scenario: dict[str, Any] | None, l
     """
     if not location:
         return ""
+    if _scenario_map_config(scenario, location).get("exploration"):
+        return location
     _scenario, directory = _load_room_scenario(info)
     if directory is None:
         return location
@@ -1428,9 +1453,13 @@ def _activate_area_scene(
                         declared_bounds, MIN_BOUNDS, MAX_BOUNDS
                     )
             _apply_scene_binding(state, binding or {})
-            placements = _place_party_tokens(
-                state, info, _entry_anchor_cell(bundle, entry_poi, state), bundle
-            )
+            anchor = _entry_anchor_cell(bundle, entry_poi, state)
+            exploration = _scenario_map_config(scenario, key).get("exploration")
+            if exploration:
+                anchor = tuple(exploration["entry"])
+                state["fog"]["vision_cells"] = exploration["vision"]
+                state["walls"] = _normalize_walls([{"points": exploration["outline"]}])
+            placements = _place_party_tokens(state, info, anchor, bundle)
             state = _save_map(room_dir, state)
             created = True
             previous = ""
@@ -1648,13 +1677,12 @@ def _ruleset_enabled(info: dict[str, Any]) -> bool:
 def _map_room_or_error(room_id: str):
     """地图接口统一入口：房间访问 + 规则集门闸。
 
-    Coc7 等未声明 canvas workspace 的规则集不会挂载地图插件；服务端再挡一层，
-    避免旧链接或脚本在 coc7 房间创建空舞台与地图数据。
+    COC7 仅开放玩家地图接口。跨插件世界导入、区域自动切换与 AI 工具仍限定 5e。
     """
     room_dir, info, denied = _room_or_error(room_id)
     if denied:
         return room_dir, info, denied
-    if not _ruleset_enabled(info):
+    if not _ruleset_enabled(info) and _agent_ruleset_id(info) != "coc7":
         return room_dir, info, error_response(
             "当前房间的规则集未启用地图。", 400, "map.ruleset_disabled"
         )
@@ -3565,13 +3593,139 @@ def _apply_combat_cost(
     return True, "", ""
 
 
+def _journey(room_dir, info, user_id, scenario, directory):
+    """Build an investigator's map from a committed turn. No map or story writes."""
+    if not directory or not scenario or _agent_ruleset_id(info) != "coc7" or info.get("archived"):
+        return None
+    if not any(str(m.get("user_id")) == user_id and m.get("character_card")
+               and m.get("status", "active") == "active" for m in _active_members(info)):
+        return None
+    from trpg_server.agents import map_locations, map_sightings, scene_travel
+    from trpg_server.agents.narrative.runtime import NarrativeRuntime
+    from trpg_server.agents.narrative.state_store import narrative_from_room_state
+    from trpg_server.agents.narrative.store import build_index, load_bundle
+    from trpg_server.routes.chat_helpers import _load_history
+
+    bundle = load_bundle(directory)
+    if not bundle:
+        return None
+    with room_lock(room_dir):
+        state = load_room_state(Path(room_dir))
+        if (state.get("combat") or {}).get("active") or not state.get("narrative"):
+            return None
+        narrative = narrative_from_room_state(state)
+        _, history = _load_history(user_id, room_id=info["id"], agent_id="kp")
+    actor = scene_travel.party_keys(info, narrative).get(user_id)
+    if not actor or (narrative.get("party_split") and actor not in narrative["party_locations"]):
+        return None
+    scene_travel.focus(narrative, actor)
+    # Explicit crawl maps use the plugin's wall, doorway, lighting and manual
+    # movement rules. Do not replace those maps with a generated street view.
+    if _scenario_map_config(scenario, narrative.get("location")).get("exploration"):
+        return None
+    runtime = NarrativeRuntime(bundle=bundle, index=build_index(bundle), narrative=narrative,
+                               scenario=scenario, room_id=info["id"], room_dir=Path(room_dir), room_info=info)
+    history = history if isinstance(history, list) else []
+    point = scene_travel._scene_hint(history, runtime)
+    # After a restore the previous branch must not supply locations or witnesses.
+    result = map_locations.project(runtime, user_id, point, scenario_dir=directory,
+                                   history=history if point else [])
+    if not result:
+        return None
+    known = {p["id"] for p in result["places"]}
+    me = next((p for p in result["members"] if p["id"] == user_id), {})
+    result["npcs"] = []
+    for record in map_sightings.visible(runtime, user_id, point):
+        location = record["location_id"]
+        if location not in known:
+            continue
+        npc = {k: record[k] for k in ("id", "name", "state", "age", "direction", "detail")}
+        npc["location"] = location
+        if (me.get("anchor") in known and me.get("location") == location and npc["detail"]
+                and me.get("detail", "").endswith(npc["detail"])):
+            npc.update(anchor=me["anchor"], detail=me["detail"])
+        result["npcs"].append(npc)
+    result["read_only"] = bool(narrative.get("party_split"))
+    return result
+
+
+def _journey_board(state, journey, scenario, room_dir, info):
+    """A split party may use different floors. Never change the room's active scene here."""
+    location = journey["location"]
+    area = journey.get("area_id") or location
+    journey["area_id"] = area
+    binding = _declared_scene_map(scenario, location, area)
+    same_scene = state["scene_id"] == area
+    # Respect the original manual board if the scenario has no separate artwork.
+    if not journey["read_only"] and not binding and not state.get("scene_binding"):
+        return state
+    if same_scene and (not binding or state["background"] == binding["url"]):
+        return state
+    # Other players' backgrounds, tokens and fog never become the viewer's fallback.
+    own = scene_store.load_scene(room_dir, area) if not same_scene else state
+    board = _normalize_map(own)
+    board["scene_id"] = area
+    if not own:
+        board["title"] = next((p["title"] for p in journey["places"] if p["id"] == area), "调查地图")
+    if binding and not board["background"]:
+        _apply_scene_binding(board, binding)
+    _reconcile_tokens(board, info)
+    journey["read_only"] = True
+    return board
+
+
+def _mask_journey(journey, state, view, visible):
+    """The investigator overlay must not bypass a tabletop's line of sight."""
+    if not (state.get("fog") or {}).get("enabled"):
+        return
+    # A generic city guide has an implicit grid but no tactical line of sight.
+    # The story determines which buildings are public and which people were
+    # actually witnessed. A placed NPC token or a wall adds a stricter limit.
+    entities = {t.get("name") for t in state["tokens"] if t.get("kind") != "pc"}
+    shown = {t.get("name") for t in view["tokens"] if t.get("kind") != "pc"}
+    journey["npcs"] = [p for p in journey["npcs"] if p["name"] not in entities or p["name"] in shown]
+    if not state.get("walls") and not entities and not state.get("lights"):
+        return
+    grid, ox, oy = _grid_of(view)
+    def lit(place):
+        if place.get("area_id", journey["area_id"]) != journey["area_id"]:
+            return False
+        return ("x" in place and "y" in place and
+                (math.floor((place["x"] - ox) / grid), math.floor((place["y"] - oy) / grid)) in visible)
+    journey["places"] = [p for p in journey["places"] if p["id"] == journey["location"] or lit(p)]
+    known = {p["id"] for p in journey["places"]}
+    journey.pop("overview_id", None)
+    owners = {str(t.get("owner_user_id")) for t in view["tokens"] if t.get("kind") == "pc"}
+    journey["members"] = [p for p in journey["members"] if p["id"] == journey["self"] or
+                          (p["id"] in owners and p["location"] in known and p.get("anchor", p["location"]) in known)]
+    for item in [*journey["places"], *journey["members"]]:
+        item.pop("overview", None)
+        if item.get("anchor") and item["anchor"] not in known:
+            item["detail"] = ""
+        for key in ("anchor", "parent"):
+            if item.get(key) not in known:
+                item.pop(key, None)
+    journey["npcs"] = [p for p in journey["npcs"] if p["location"] in known and p.get("anchor", p["location"]) in known
+                       and (not state.get("walls") or p["name"] in shown)]
+
+
 def _map_payload(room_id: str, room_dir, info: dict[str, Any]) -> dict[str, Any]:
+    user_id = str(session.get("user_id") or "")
+    scenario, directory = _load_room_scenario(info)
+    scenario = _with_art_pack(info, scenario)
+    try:
+        journey = _journey(room_dir, info, user_id, scenario, directory)
+    except Exception:
+        logger.warning("Could not project investigator positions for room %s", room_id, exc_info=True)
+        journey = None
     with room_lock(room_dir):
         state = _load_map(room_dir)
         # GET 必须只读：补齐 PC 棋子只发生在内存视图里，不写盘也不推进 revision，
         # 否则一个成员打开地图会让其他客户端手里的乐观锁版本立即过期。
         _reconcile_tokens(state, info)
         state = _normalize_map(state)
+        if journey:
+            state = _journey_board(state, journey, scenario, room_dir, info)
         scenes = scene_store.list_scenes(room_dir)
         if not scenes:
             # 还没有任何场景分片时，视图仍然要能展示当前（未落盘的）默认场景。
@@ -3587,18 +3741,27 @@ def _map_payload(room_id: str, room_dir, info: dict[str, Any]) -> dict[str, Any]
                 }
             ]
     _role, manager = _room_context(info)
-    user_id = str(session.get("user_id") or "")
-    view, fog_payload, _visible = _observer_scope(state, room_dir, user_id, manager)
-    scenario = _room_scenario(info)
-    location = _resolve_room_scene(scenario, room_dir, info)
-    area_id = _resolve_scene_area(info, scenario, location)
+    # Running the room as an investigator does not grant an omniscient overlay.
+    view, fog_payload, _visible = _observer_scope(state, room_dir, user_id, manager and not journey)
+    if journey:
+        location, area_id = journey["location"], journey["area_id"]
+        _mask_journey(journey, state, view, _visible)
+        if journey["read_only"]:
+            scenes = [s for s in scenes if s["scene_id"] == area_id]
+    else:
+        location = _resolve_room_scene(scenario, room_dir, info)
+        area_id = _resolve_scene_area(info, scenario, location)
+    binding = _scene_binding_view(state, scenario, location, bool(manager and not journey), area_id)
+    if journey and journey["read_only"]:
+        binding["managed"] = False
     return {
+        **({"journey": journey} if journey else {}),
         "map": view,
         "fog": fog_payload,
-        "combat": _combat_payload(room_dir),
+        "combat": _combat_payload(room_dir) if _ruleset_enabled(info) else {"active": False},
         "can_manage": manager,
         "player_move_enabled": _map_permission(room_dir),
-        "scene_binding": _scene_binding_view(state, scenario, location, manager, area_id),
+        "scene_binding": binding,
         "area_id": area_id,
         "room_id": str(room_id),
         "scene_id": view.get("scene_id") or state.get("scene_id"),
@@ -3621,7 +3784,9 @@ def get_map(room_id: str):
     room_dir, info, denied = _map_room_or_error(room_id)
     if denied:
         return denied
-    return success_response(_map_payload(room_id, room_dir, info), "Map loaded")
+    response = current_app.make_response(success_response(_map_payload(room_id, room_dir, info), "Map loaded"))
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @bp.route("/rooms/<room_id>/map", methods=["PUT"])
@@ -3795,6 +3960,9 @@ def sync_scene_map(room_id: str):
     room_dir, info, denied = _map_room_or_error(room_id)
     if denied:
         return denied
+    if _agent_ruleset_id(info) == "coc7" and (load_room_state(Path(room_dir)).get("narrative") or {}).get("party_split"):
+        # A delayed sync from another tab must never switch the map of a split party.
+        return success_response({**_map_payload(room_id, room_dir, info), "changed": False, "created": False})
     _role, manager = _room_context(info)
     scenario = _room_scenario(info)
     location = _resolve_room_scene(scenario, room_dir, info)
@@ -3823,6 +3991,10 @@ def sync_scene_map(room_id: str):
     state = result["state"]
     if result.get("changed"):
         _broadcast(room_id, state)
+    if _scenario_map_config(scenario, location).get("exploration"):
+        return success_response({**_map_payload(room_id, room_dir, info),
+                                 "changed": bool(result.get("changed")),
+                                 "created": bool(result.get("created"))})
     return success_response(
         {
             "changed": bool(result.get("changed")),
@@ -4167,7 +4339,9 @@ def move_token(room_id: str, token_id: str):
                 revision=state["revision"],
                 data=data,
             )
-        ok, code, message = _apply_combat_cost(room_id, room_dir, state, token, cell_x, cell_y)
+        ok, code, message = (True, "", "")
+        if _ruleset_enabled(info):
+            ok, code, message = _apply_combat_cost(room_id, room_dir, state, token, cell_x, cell_y)
         if not ok:
             return _rejected_request(
                 message,
@@ -4185,7 +4359,8 @@ def move_token(room_id: str, token_id: str):
             {"request_id": request_id, "action": "token.move", "token_id": token["id"]},
         )
         view, fog_view, _visible = _observer_scope(state, room_dir, viewer_id, manager)
-    _notify_area_move(room_dir, token, from_cell, (cell_x, cell_y))
+    if _ruleset_enabled(info):
+        _notify_area_move(room_dir, token, from_cell, (cell_x, cell_y))
     _broadcast(room_id, state)
     return _receipt(
         "success",
@@ -4197,7 +4372,7 @@ def move_token(room_id: str, token_id: str):
             "map": view,
             "fog": fog_view,
             "token": token,
-            "combat": _combat_payload(room_dir),
+            "combat": _combat_payload(room_dir) if _ruleset_enabled(info) else {"active": False},
             "can_manage": manager,
         },
     )
@@ -4724,6 +4899,25 @@ def calibrate_map(room_id: str):
         code="map.calibrated",
         data={"map": state, "fog": fog_payload, "can_manage": True},
     )
+
+
+@bp.route("/rooms/<room_id>/exploration/<location>.png")
+def exploration_image(room_id: str, location: str):
+    """Only issue artwork for locations already initialized by story sync."""
+    room_dir, info, denied = _map_room_or_error(room_id)
+    if denied:
+        return denied
+    sid = str(info.get("scenario_id", ""))
+    if (not sid.isdecimal() or not re.fullmatch(r"[a-zA-Z0-9_-]+", location)
+            or not scene_store.has_scene(room_dir, location)):
+        return error_response("场景尚未开放", 404, "map.scene_unavailable")
+    state = scene_store.load_scene(room_dir, location) or {}
+    expected = f"/api/plugins/veil-map/rooms/{room_id}/exploration/{location}.png"
+    if (state.get("scene_binding") or {}).get("url") != expected:
+        return error_response("场景尚未开放", 404, "map.scene_unavailable")
+    response = send_from_directory(_PLUGIN_DIR / "maps" / sid, location + ".png")
+    response.headers["Cache-Control"] = "private, max-age=3600"
+    return response
 
 
 @bp.route("/rooms/<room_id>/assets/maps/<path:filename>")

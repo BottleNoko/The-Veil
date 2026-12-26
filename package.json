@@ -8,7 +8,7 @@
     "typecheck": "npm run prepare:frontend && tsc --noEmit && tsc --project tsconfig.react.json --noEmit",
     "build:react": "esbuild frontend/src/react/main.tsx --bundle --format=iife --target=es2022 --jsx=automatic --minify \"--external:/assets/*\" --outfile=dist/public/js/react/main.js",
     "build:dice3d": "esbuild frontend/src/dice3d/main.ts --bundle --format=iife --target=es2022 --minify --outfile=dist/public/js/dice/dice3d.js",
-    "build:frontend": "node scripts/build-frontend.mjs && tsc --project tsconfig.frontend.json && node scripts/relocate-tools.mjs && npm run build:react && npm run build:dice3d"
+    "build:frontend": "node scripts/build-frontend.mjs && tsc --project tsconfig.frontend.json && node scripts/relocate-tools.mjs && npm run build:react && npm run build:dice3d && node scripts/pack-frontend.mjs"
   },
   "devDependencies": {
     "@types/react": "^19.2.17",

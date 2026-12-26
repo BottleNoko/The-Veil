@@ -31,6 +31,7 @@ from trpg_server.agents.tools.reactions import REACTION_TOOLS, REACTION_TOOL_NAM
 from trpg_server.agents.tools.spells import SPELL_TOOLS, SPELL_TOOL_NAMES
 from trpg_server.agents.tools.workflow import WORKFLOW_TOOLS, WORKFLOW_TOOL_NAMES
 from trpg_server.agents.tools.music import MUSIC_REQUEST_TOOL
+from trpg_server.agents.tools.inventory import INVENTORY_TOOL
 from trpg_server.agents.tools.character_items import ADD_CHARACTER_ITEM_TOOL
 from trpg_server.agents.tools.coc7 import COC7_EXTRA_TOOL_NAMES, COC7_EXTRA_TOOLS
 from trpg_server.agents.tools.chase import CHASE_TOOL_NAMES, CHASE_TOOLS
@@ -74,6 +75,7 @@ def _core_tools() -> list[AgentTool]:
         SUGGEST_ACTIONS_TOOL,
         MUSIC_REQUEST_TOOL,
         ADD_CHARACTER_ITEM_TOOL,
+        INVENTORY_TOOL,
         SET_CHARACTER_SKILL_TOOL,
         SET_CHARACTER_ATTRIBUTE_TOOL,
         *COMBAT_TOOLS,
@@ -107,7 +109,11 @@ def _coc7_tools() -> list[AgentTool]:
             return []
     except Exception:  # noqa: BLE001 - 注册表构建异常不阻断核心工具
         return []
+    from trpg_server.agents.kp_world import WORLD_TOOL
+    from trpg_server.agents.tools.private_intel import PRIVATE_INTEL_TOOL
     return [
+        WORLD_TOOL,
+        PRIVATE_INTEL_TOOL,
         ROLL_COC_CHECK_TOOL,
         ROLL_ROOM_CHECK_TOOL,
         ROLL_SANITY_CHECK_TOOL,

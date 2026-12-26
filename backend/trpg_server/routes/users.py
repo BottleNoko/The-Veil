@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 
+from trpg_server import invitations
 from flask import Blueprint, current_app, request, session
 
 from trpg_server.json_store import read_json
@@ -55,6 +56,7 @@ def _public_user(user):
         "id": user["id"],
         "username": user["username"],
         "email": user["email"],
+        "access": invitations.access(user["id"]),
         "role": user["role"],
         "is_online": is_socket_user_online(user["id"]),
         "presence": user.get("presence", "online"),
@@ -277,6 +279,10 @@ def update_current_user_presence():
 @require_permission_node("accounts.manage_users")
 def update_user_status(user_id):
     try:
+        if invitations.enabled():
+            target = get_user_manager().get_user_by_id(user_id)
+            if session.get("role") != "OWNER" or not target or target["role"] != "USER":
+                return error_response("只有站主可管理普通账号。", 403)
         status_data = request.get_json(silent=True)
         if not status_data or "status" not in status_data:
             return error_response("Please provide status data", 400, "No data")
@@ -290,6 +296,8 @@ def update_user_status(user_id):
             )
 
         success, message = get_user_manager().update_user_status(user_id, status)
+        if invitations.enabled() and success and status != "active":
+            invitations.disconnect_devices(user_id)
         if not success:
             return error_response(message, 404, message)
 

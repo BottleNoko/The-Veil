@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -159,6 +160,11 @@ def _settle_after_time_change(
     except Exception:  # noqa: BLE001 - 结算失败不能回滚已经推进的时间
         pass
     if elapsed_seconds > 0:
+        try:
+            from trpg_server.agents.kp_world import after_clock
+            after_clock(room_dir, room_id)
+        except Exception:  # An unavailable graph cannot undo an already committed clock update.
+            logging.getLogger(__name__).warning("NPC schedules deferred until next turn", exc_info=True)
         try:
             from trpg_server import room_spells
             from trpg_server import room_rules

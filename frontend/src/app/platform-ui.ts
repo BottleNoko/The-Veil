@@ -112,15 +112,12 @@ function platformT(key: string, fallback: string, values: Record<string, string 
 
 async function initAIPlatforms(): Promise<void> {
     try {
-        const platforms = await aiPlatformManager.loadPlatforms();
-        renderPlatforms(platforms);
         bindRoleConfigSettings();
-        await loadRoleConfigs();
-        await loadDebugPrompt();
         bindDebugPromptSettings();
         bindAddModelEvents();
         bindAddPlatformEvents();
         bindAPITestEvents();
+        await Promise.all([aiPlatformManager.loadPlatforms().then(renderPlatforms), loadRoleConfigs(), loadDebugPrompt()]);
         console.log("AI 平台管理初始化完成");
     } catch (error) {
         console.error("初始化 AI 平台管理失败:", error);

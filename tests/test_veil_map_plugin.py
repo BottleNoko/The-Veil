@@ -674,11 +674,11 @@ def test_write_requires_request_envelope(client):
     assert bad_revision.get_json()["code"] == "map.invalid_revision"
 
 
-def test_coc7_room_has_no_map_endpoint(tmp_path):
+def test_unknown_room_has_no_map_endpoint(tmp_path):
     rooms = _write_room(tmp_path)
     info_path = rooms / "room1" / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    info["ruleset_id"] = "coc7"
+    info["ruleset_id"] = "unknown"
     info_path.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     app = Flask(__name__)
     app.secret_key = "test"
@@ -2429,11 +2429,11 @@ def test_fog_falls_back_to_party_view_without_bound_token(client):
     assert (0, 0) in visible and (1, 0) in visible and (2, 0) in visible
 
 
-def test_coc7_room_has_no_fog_entry(tmp_path):
+def test_unknown_room_has_no_fog_entry(tmp_path):
     rooms = _write_room(tmp_path)
     info_path = rooms / "room1" / "info.json"
     info = json.loads(info_path.read_text(encoding="utf-8"))
-    info["ruleset_id"] = "coc7"
+    info["ruleset_id"] = "unknown"
     info_path.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     app = Flask(__name__)
     app.secret_key = "test"
@@ -3004,3 +3004,68 @@ def test_add_token_accepts_img_and_rejects_external_url(client):
     )
     assert rv.status_code == 200
     assert rv.get_json()["data"]["token"]["img"] == ""
+
+
+def test_coc7_manual_exploration(client, monkeypatch):
+    owner, app = client
+    room_dir = Path(app.config["ROOMS_DIR"]) / "room1"
+    path = room_dir / "info.json"
+    info = json.loads(path.read_text())
+    info["ruleset_id"] = "coc7"
+    path.write_text(json.dumps(info))
+    _login(owner, "u1")
+    assert _map(owner)["fog"]["enabled"]
+    assert not (room_dir / "plugins" / "veil-map").exists()
+    assert _import_map(owner, _png(800, 600), "manor.png", "manor").status_code == 200
+    player = app.test_client()
+    _login(player, "u2")
+    assert _map(player)["fog"]["viewer"] == "player"
+    assert _move(player, "member-u1", {"cell_x": 4, "cell_y": 0}).status_code != 200
+    monkeypatch.setattr(veil_map, "_apply_combat_cost", lambda *args: pytest.fail("5e movement"))
+    for x in (-14, 8):
+        moved = _move(player, "member-u2", {"cell_x": x, "cell_y": 0})
+        assert moved.status_code == 200, moved.get_json()
+    rejoined = app.test_client()
+    _login(rejoined, "u2")
+    data = _map(rejoined)
+    assert _token(data, "member-u2")["cell_x"] == 8
+    fog = data["fog"]
+    assert (-14, 0) in veil_map.visibility.decode_mask(fog["explored"], fog["bounds_cells"])
+    assert (-14, 0) not in veil_map.visibility.decode_mask(fog["visible"], fog["bounds_cells"])
+
+
+def test_greywall_maps_follow_story_and_restore_exploration(client):
+    from trpg_server.agents.narrative.state_store import save_narrative_state
+
+    player, app = client
+    scenarios = Path(__file__).resolve().parents[1] / "data" / "scenarios"
+    app.config["SCENARIOS_DIR"] = str(scenarios)
+    room = Path(app.config["ROOMS_DIR"]) / "room1"
+    path = room / "info.json"
+    info = json.loads(path.read_text())
+    info.update(ruleset_id="coc7", scenario_id="1793438085450", scenario_version="1.0.0")
+    path.write_text(json.dumps(info))
+    _login(player, "u1")
+    root = "/api/plugins/veil-map/rooms/room1"
+    assert player.get(root + "/exploration/ritual.png").status_code == 404
+    for location in ("porch", "library", "cellar", "ritual", "porch"):
+        save_narrative_state(room, {"location": location})
+        before = _map(player)
+        assert before["scene_binding"]["url"] == root + "/exploration/" + location + ".png"
+        response = player.post(root + "/map/sync-scene", json={})
+        assert response.status_code == 200, response.get_json()
+        data = response.get_json()["data"]
+        assert data["scene_binding"]["applied"]
+        assert data["map"]["scene_id"] == location
+        assert data["fog"]["enabled"] and data["fog"]["visible_count"]
+        assert data["map"]["walls"]
+        image = player.get(data["map"]["background"])
+        assert image.status_code == 200 and image.data.startswith(b"\x89PNG")
+        assert struct.unpack(">II", image.data[16:24]) == (1536, 1024)
+        if data["created"]:
+            assert _token(data, "member-u1")["cell_y"] == 4
+            if location == "porch":
+                assert _move(player, "member-u1", {"cell_x": -4, "cell_y": 1}).status_code == 200
+        else:
+            assert _token(data, "member-u1")["cell_x"] == -4
+    assert not data["created"]

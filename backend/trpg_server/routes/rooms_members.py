@@ -56,7 +56,7 @@ from trpg_server.room_ops.storage import (
     _write_room,
 )
 from trpg_server.room_ops.views import _room_summary
-from trpg_server.room_ops.visibility import visible_messages
+from trpg_server.room_ops.visibility import room_chat_payload
 
 @bp.route("/api/rooms/<room_id>/members/<user_id>/character", methods=["PUT"])
 def bind_room_member_character(room_id, user_id):
@@ -104,7 +104,7 @@ def bind_room_member_character(room_id, user_id):
             角色名=entry.get("name"),
         )
         data = _room_summary(info)
-        data["messages"] = visible_messages(room_dir, info, session.get("user_id"))
+        data.update(room_chat_payload(room_dir, info, session.get("user_id")))
         return success_response(data, "Preset character card bound")
 
     character_card = data.get("character_card")
@@ -139,7 +139,7 @@ def bind_room_member_character(room_id, user_id):
         释放的预设卡=(preset_released or {}).get("id"),
     )
     data = _room_summary(info)
-    data["messages"] = visible_messages(room_dir, info, session.get("user_id"))
+    data.update(room_chat_payload(room_dir, info, session.get("user_id")))
     return success_response(data, "Character bound successfully")
 
 

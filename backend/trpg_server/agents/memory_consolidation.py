@@ -705,7 +705,8 @@ def archive_history_for_memory(
     """
     if not room_dir or not isinstance(history, list):
         return 0
-    window = history[-MAX_ARCHIVE_ITEMS:]
+    from trpg_server.agents.kp_identity import history_labels, label
+    window = history_labels(history[-MAX_ARCHIVE_ITEMS:])
     if exclude_recent > 0:
         window = window[:-exclude_recent]
     candidates: list[dict[str, Any]] = []
@@ -719,6 +720,10 @@ def archive_history_for_memory(
         if not content:
             continue
         prefix = {"user": "玩家", "assistant": "KP", "system": "系统"}[role]
+        if role == "user" and item.get("speaker"):
+            prefix += "·" + ("联合行动" if content.startswith("【联合行动】") else label(item["speaker"]))
+        elif role == "assistant" and item.get("reply_to"):
+            prefix += " 回复 " + item["reply_to"]
         candidates.append(
             _make_record(
                 text=f"{prefix}：{content[:MAX_ARCHIVE_TEXT]}",

@@ -28,6 +28,7 @@ interface RoomEntrySelection {
 interface RoomInviteTokenResponse {
     invite_token: string;
     can_rotate?: boolean;
+    policy?: { expires?: number; limit?: number; used?: number; number?: string; protected?: boolean };
 }
 
 let currentRoom: Room | null = null;
@@ -121,6 +122,18 @@ function initRoomManagement(): void {
     createSaveModalElement?.addEventListener("hidden.bs.modal", closeRoomScenarioPicker);
     document.getElementById("confirmCreateSave")?.addEventListener("click", () => {
         void createRoom();
+    });
+    const roomInput = document.querySelector<HTMLInputElement>("#roomCodeInput");
+    const password = document.querySelector<HTMLInputElement>("#roomJoinPassword");
+    roomInput?.addEventListener("input", () => {
+        if (password) {
+            password.value = "";
+            password.hidden = !/^\d{6}$/.test(roomInput.value.trim());
+        }
+    });
+    document.querySelector<HTMLInputElement>("#inviteNumberEnabled")?.addEventListener("change", () => {
+        const field = document.querySelector<HTMLInputElement>("#invitePassword");
+        if (field) field.hidden = !document.querySelector<HTMLInputElement>("#inviteNumberEnabled")?.checked;
     });
     document.getElementById("joinRoom")?.addEventListener("click", () => {
         void joinRoomByCode();
@@ -1184,7 +1197,7 @@ async function bindSelfPresetCard(roomId: string, presetCardId: string): Promise
     const userId = String(window.currentUser?.user_id || "");
     if (!userId || !roomId || !presetCardId) return null;
     const response = await TrpgApi.put<ApiResponse<Room>>(
-        `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character`,
+        `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character?message_limit=50`,
         { preset_card_id: presetCardId },
     );
     if (!response.success || !response.data) {
@@ -1205,7 +1218,7 @@ async function bindSelfCharacterCard(roomId: string, characterCard: Partial<COC7
     const userId = String(window.currentUser?.user_id || "");
     if (!userId) return null;
     const response = await TrpgApi.put<ApiResponse<Room>>(
-        `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character`,
+        `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character?message_limit=50`,
         { character_card: characterCard },
     );
     if (!response.success || !response.data) {
@@ -1247,16 +1260,25 @@ async function joinRoomByCodeUnlocked(): Promise<void> {
         return;
     }
 
+    const numbered = /^\d{6}$/.test(roomCode);
+    const passwordField = document.querySelector<HTMLInputElement>("#roomJoinPassword");
+    const roomPassword = numbered ? passwordField?.value.trim() || "" : "";
+    if (passwordField) {
+        passwordField.hidden = !numbered;
+        passwordField.value = "";
+    }
     // 先用房间码查询模式：无 AI 房间允许不绑定角色卡进入。
     let allowCardless = false;
     let lookedUpRoomId: string | null = null;
     try {
-        const lookup = await TrpgApi.get<ApiResponse<RoomLookupResult>>(`/api/rooms/lookup?code=${encodeURIComponent(roomCode)}`);
+        const lookup = numbered
+            ? await TrpgApi.post<ApiResponse<RoomLookupResult>>("/api/rooms/lookup", {room_code: roomCode, room_password: roomPassword})
+            : await TrpgApi.get<ApiResponse<RoomLookupResult>>(`/api/rooms/lookup?code=${encodeURIComponent(roomCode)}`);
         if (!lookup.success || !lookup.data) {
             showNotification(`加入房间失败：${lookup.message || lookup.error || "房间码无效"}`, "error");
             return;
         }
-        allowCardless = lookup.data.ai_kp_enabled === false;
+        allowCardless = lookup.data.ai_kp_enabled === false || window.currentUser?.access === "SPECTATOR";
         // 已知房间 id 才能拉「剧本预设角色卡」（仅对已是成员的账号可见）。
         lookedUpRoomId = lookup.data.id ? String(lookup.data.id) : null;
     } catch (error) {
@@ -1264,16 +1286,19 @@ async function joinRoomByCodeUnlocked(): Promise<void> {
         return;
     }
 
-    let roomEntrySelection = await promptRoomEntryCharacterSelection("join", lookedUpRoomId, {}, { allowCardless });
+    let roomEntrySelection: RoomEntrySelection | null = window.currentUser?.access === "SPECTATOR"
+        ? { action: "join" }
+        : await promptRoomEntryCharacterSelection("join", lookedUpRoomId, {}, { allowCardless });
     if (!roomEntrySelection) return;
     if (roomEntrySelection.createCharacter || roomEntrySelection.action === "create") return;
 
     try {
         // 角色卡冲突时重新打开选卡弹窗，让用户当场换卡；每次重试都由用户确认，不会空转。
         while (true) {
-            const endpoint = roomEntrySelection.action === "invisible" ? "/api/rooms/spectate" : "/api/rooms/join";
+            const endpoint = roomEntrySelection.action === "invisible" ? "/api/rooms/spectate" : "/api/rooms/join?message_limit=50";
             const data = await TrpgApi.post<ApiResponse<Room>>(endpoint, {
                 room_code: roomCode,
+                ...(numbered ? {room_password: roomPassword} : {}),
                 ...(roomEntrySelection.action === "invisible" || !roomEntrySelection.characterCard
                     ? {}
                     : { character_card: roomEntrySelection.characterCard }),
@@ -1288,7 +1313,7 @@ async function joinRoomByCodeUnlocked(): Promise<void> {
                 }
                 showNotification("已加入房间", "success");
                 // 无卡进入时，房间若提供剧本预设角色卡，进房后再问一次（预设卡接口只对成员开放）。
-                if (!roomEntrySelection.characterCard) {
+                if (!roomEntrySelection.characterCard && window.currentUser?.access !== "SPECTATOR") {
                     await offerPresetCardAfterEntry(String(data.data.id));
                 }
                 return;
@@ -1412,7 +1437,7 @@ async function openRoomDetail(roomId: string): Promise<void> {
         // Prefer the live room so that archived rooms (kept in place) retain all
         // non-AI features (dice, history, tools). Fall back to the archive
         // snapshot only for legacy rooms that were moved/removed.
-        const data = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${roomId}`);
+        const data = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${roomId}?message_limit=50`);
         if (!data.success || !data.data) {
             const archiveResponse = await TrpgApi.get<ApiResponse<Room>>(`/api/room-archives/${encodeURIComponent(roomId)}`);
             if (archiveResponse.success && archiveResponse.data) {
@@ -1463,7 +1488,7 @@ async function openRoomDetail(roomId: string): Promise<void> {
 
         if (!roomEntrySelection.characterCard) {
             if (!existingMember) {
-                const joinResponse = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join", {
+                const joinResponse = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join?message_limit=50", {
                     room_code: data.data.room_code || data.data.code,
                 });
                 if (!joinResponse.success || !joinResponse.data) {
@@ -1492,7 +1517,7 @@ async function openRoomDetail(roomId: string): Promise<void> {
         }
 
         if (!existingMember) {
-            const joinResponse = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join", {
+            const joinResponse = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join?message_limit=50", {
                 room_code: data.data.room_code || data.data.code,
                 character_card: roomEntrySelection.characterCard,
             });
@@ -1509,7 +1534,7 @@ async function openRoomDetail(roomId: string): Promise<void> {
         }
 
         const bindResponse = await TrpgApi.put<ApiResponse<Room>>(
-            `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character`,
+            `/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character?message_limit=50`,
             { character_card: roomEntrySelection.characterCard },
         );
         if (!bindResponse.success || !bindResponse.data) {
@@ -1542,8 +1567,6 @@ async function enterRoom(room: Room): Promise<void> {
     window.TrpgImmersive?.setRoom(room);
     // 房间规则优先级最高：切换房间后重建技能基础值，使新房规即时生效。
     void defaultRoomCharacterSheet()?.reloadSkillBases?.();
-    window.restoreThinkingState?.();
-    window.resumePendingAIRequest?.();
     const invisibleView = room.invisible_view === true;
     if (invisibleView) TrpgCookies.remove(getLastRoomStorageKey());
     else TrpgCookies.set(getLastRoomStorageKey(), room.id);
@@ -1553,8 +1576,11 @@ async function enterRoom(room: Room): Promise<void> {
     updateHomeRoomMeta();
     const messages = Array.isArray(room.messages)
         ? room.messages
-        : window.getCurrentChatMessages?.() || [];
-    window.renderChatMessages?.(messages);
+        : previousRoomId === String(room.id) ? window.getCurrentChatMessages?.() || [] : [];
+    window.renderChatMessages?.(messages, room.messages_before);
+    renderRoomRecap(messages);
+    window.restoreThinkingState?.();
+    window.resumePendingAIRequest?.();
     setText("homeRoomTitle", room.name);
     setText("homeRoomOnlineCount", formatRoomOnlineCount(room));
     // workspace 顶栏/场景名与在线人数由统一事件同步，避免重复查询 DOM。
@@ -1563,7 +1589,10 @@ async function enterRoom(room: Room): Promise<void> {
     if (selfMember?.character_card) {
         syncRoomCharacterSelection(room.id, selfMember.character_card);
     }
-    window.setChatReadOnly?.(invisibleView);
+    window.setChatReadOnly?.(invisibleView || window.currentUser?.access === "SPECTATOR");
+    const user = window.currentUser;
+    document.getElementById("roomInvitePlayersBtn")?.toggleAttribute("hidden",
+        !!user?.access && (!canManageRoom(room) || (user.role === "USER" && user.access !== "HOST")));
     applyInvisibleRoomView(invisibleView);
     if (invisibleView) {
         window.RoomNarrative?.clear();
@@ -1592,7 +1621,7 @@ async function enforceSelfCardSkillBaseLimit(room: Room): Promise<void> {
     const clamped = await enforceSkillBaseLimits(card, overrides, "该角色卡的基础值超过本房间规则上限。");
     if (!clamped || clamped === card) return;
     const response = await TrpgApi.put<ApiResponse<Room>>(
-        `/api/rooms/${encodeURIComponent(room.id)}/members/${encodeURIComponent(userId)}/character`,
+        `/api/rooms/${encodeURIComponent(room.id)}/members/${encodeURIComponent(userId)}/character?message_limit=50`,
         { character_card: clamped }
     );
     if (!response.success || !response.data) return;
@@ -1750,9 +1779,9 @@ async function refreshCurrentRoomMembers(): Promise<void> {
     const room = currentRoom;
     if (!room?.id || room.invisible_view) return;
     try {
-        const response = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${encodeURIComponent(room.id)}`);
-        if (!response.success || !response.data) return;
-        const nextRoom: Room = { ...response.data, messages: room.messages ?? [] };
+        const response = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${encodeURIComponent(room.id)}?message_limit=0`);
+        if (!response.success || !response.data || currentRoom?.id !== room.id) return;
+        const nextRoom: Room = { ...response.data, messages: currentRoom.messages ?? [], messages_before: currentRoom.messages_before ?? null };
         currentRoom = nextRoom;
         window.currentRoom = nextRoom;
         updateRoomDetail(nextRoom);
@@ -1824,6 +1853,16 @@ function renderRoomUsage(usage: RoomUsage | undefined): void {
         setText("roomUsageTokens", usage ? `${formatRoomTokenCount(usage.total_tokens)} tokens` : "");
         setText("roomUsageCost", usage ? formatRoomCosts(usage.costs) : "");
     }
+    const rows = document.getElementById("roomModelRows");
+    const models = Object.entries(usage?.models || {});
+    document.getElementById("roomModelDetails")?.toggleAttribute("hidden", !models.length);
+    if (rows) rows.replaceChildren(...models.map(([name, item]) => {
+        const row = document.createElement("div");
+        const duration = item.timed_requests ? ((item.elapsed_ms || 0) / item.timed_requests / 1000).toFixed(1) + " 秒" : "暂无计时";
+        const cost = name.startsWith("lmstudio/") && !Object.keys(item.costs || {}).length ? "本地推理" : formatRoomCosts(item.costs);
+        row.textContent = `${name} · ${item.requests} 次 · ${formatRoomTokenCount(item.total_tokens)} tokens · 平均 ${duration} · ${cost}`;
+        return row;
+    }));
     const detail = document.getElementById("roomDetailUsage") as HTMLElement | null;
     if (detail) {
         detail.hidden = !text;
@@ -1840,6 +1879,7 @@ async function refreshRoomUsage(): Promise<void> {
     }
     try {
         const response = await TrpgApi.get<ApiResponse<RoomUsage>>(`/api/rooms/${encodeURIComponent(room.id)}/usage`);
+        if (room.id !== currentRoom?.id) return;
         if (response.success && response.data) {
             renderRoomUsage(response.data);
             if (currentRoom) currentRoom.usage = response.data;
@@ -1848,7 +1888,7 @@ async function refreshRoomUsage(): Promise<void> {
     } catch {
         /* 网络异常时保留上一次展示 */
     }
-    renderRoomUsage(room.usage);
+    if (room.id === currentRoom?.id) renderRoomUsage(room.usage);
 }
 
 /**
@@ -1925,17 +1965,55 @@ async function refreshRoomAiUsagePanel(): Promise<void> {
     }
 }
 
-async function reloadRoomMessages(): Promise<void> {
+// Never expose the KP's private rolling summary. Use only visible narration.
+function renderRoomRecap(messages: ChatMessage[]): void {
+    document.getElementById("roomRecap")?.remove();
+    const chat = document.getElementById("chatHistory");
+    const recent = messages.filter(m => m.type === "kp" && typeof m.content === "string" && m.content.trim()).slice(-3);
+    if (!chat || !recent.length) return;
+    const recap = document.createElement("details");
+    recap.id = "roomRecap";
+    recap.className = "small px-3 py-2 border-bottom";
+    recap.style.cssText = "max-height:26vh;overflow:auto;flex-shrink:0";
+    const title = document.createElement("summary");
+    title.textContent = "上回剧情 · 最近 " + recent.length + " 段旁白";
+    recap.append(title);
+    for (const msg of recent) {
+        const line = document.createElement("p");
+        line.className = "my-2";
+        const text = String(msg.content).replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim();
+        line.textContent = text.length > 180 ? text.slice(0, 95) + "…" + text.slice(-85) : text;
+        recap.append(line);
+    }
+    chat.before(recap);
+}
+
+async function reloadRoomMessages(reconnect = false): Promise<void> {
     const room = currentRoom;
     if (!room?.id || room.invisible_view) return;
     try {
-        const response = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${encodeURIComponent(room.id)}`);
-        if (!response.success || !response.data) return;
+        const response = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${encodeURIComponent(room.id)}?message_limit=50`);
+        if (!response.success || !response.data || currentRoom?.id !== room.id) return;
         const nextRoom: Room = { ...response.data, messages: response.data.messages ?? [] };
         currentRoom = nextRoom;
         window.currentRoom = nextRoom;
-        window.renderChatMessages?.(nextRoom.messages ?? []);
+        const pending = Array.from(document.querySelectorAll<HTMLElement>("#chatHistory .thinking[data-ai-request-id]"));
+        const messages = nextRoom.messages ?? [];
+        window.renderChatMessages?.(messages, nextRoom.messages_before, true);
+        for (const bubble of pending) {
+            if (!messages.some(m => m.metadata?.aiRequestId === bubble.dataset.aiRequestId)) {
+                document.getElementById("chatHistory")?.append(bubble);
+            }
+        }
         updateRoomDetail(nextRoom);
+        if (reconnect) {
+            const member = activeRoomMembers(nextRoom).find(m => String(m.user_id) === String(window.currentUser?.user_id));
+            syncRoomCharacterSelection(nextRoom.id, member?.character_card || null);
+            renderRoomRecap(messages);
+            window.dispatchEvent(new CustomEvent("trpg:room-meta", {detail: {room: nextRoom}}));
+            void window.RoomNarrative?.load(nextRoom.id);
+            void window.TrpgCombat?.refresh();
+        }
     } catch {
         /* 网络异常时等待下一次房间事件 */
     }
@@ -3483,7 +3561,7 @@ async function confirmRoomCharacterBindingUnlocked(userId: string): Promise<void
         await enterRoom(created.data);
         return;
     }
-    const response = await TrpgApi.put<ApiResponse<Room>>(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/character`, {
+    const response = await TrpgApi.put<ApiResponse<Room>>(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/character?message_limit=50`, {
         character_card: characterCard,
     });
     if (!response.success || !response.data) {
@@ -3883,12 +3961,21 @@ async function autoLoadLastRoom(): Promise<void> {
     if (!window.currentUser?.user_id) return;
     // 通过邀请链接（?join=房间码）进入时优先处理邀请，避免被上次房间覆盖。
     if (await tryJoinRoomFromInvite()) return;
-    const lastRoomId = TrpgCookies.get(getLastRoomStorageKey());
+    // Restore only a pending turn in this tab, even without a persistent room cookie.
+    let pendingRoom = "";
+    try {
+        const user = window.currentUser.user_id;
+        const id = sessionStorage.getItem("trpg_resume_room:" + user);
+        const state = JSON.parse(sessionStorage.getItem("trpg_ai_thinking:" + user + ":" + id) || "null");
+        if (id && state?.roomId === id && Date.now() - state.startedAt < 900000) pendingRoom = id;
+    } catch { /* browser storage disabled */ }
+    const lastRoomId = pendingRoom || TrpgCookies.get(getLastRoomStorageKey());
     if (!lastRoomId) return;
     await openRoomDetail(lastRoomId);
 }
 
 function clearCurrentRoom(): void {
+    document.getElementById("roomRecap")?.remove();
     if (currentRoom?.id) window.leaveSocketRoom?.(currentRoom.id);
     currentRoom = null;
     window.currentRoom = null;
@@ -4163,13 +4250,15 @@ async function fetchRoomInviteToken(): Promise<{ token: string; canRotate: boole
     if (!currentRoom) {
         throw new Error("请先进入一个房间");
     }
-    const response = await TrpgApi.get<ApiResponse<RoomInviteTokenResponse>>(
-        `/api/rooms/${encodeURIComponent(currentRoom.id)}/invite-token`,
-    );
+    const [response] = await Promise.all([
+        TrpgApi.get<ApiResponse<RoomInviteTokenResponse>>(`/api/rooms/${encodeURIComponent(currentRoom.id)}/invite-token`),
+        ensureNetworkConfig(),
+    ]);
     const token = String(response?.data?.invite_token || "").trim();
     if (!response?.success || !token) {
         throw new Error(response?.message || response?.error || "未能获取邀请链接");
     }
+    displayInvitePolicy(response.data?.policy);
     return { token, canRotate: response.data?.can_rotate !== false };
 }
 
@@ -4191,6 +4280,10 @@ function renderRoomInviteModal(link: string, canRotate: boolean): void {
 
 /** 打开「邀请玩家」弹窗：展示邀请链接与二维码（链接即为可轮换的邀请令牌）。 */
 async function openRoomInviteModal(): Promise<void> {
+    const input = document.getElementById("roomInviteLinkInput") as HTMLInputElement;
+    if (input) input.value = "";
+    setText("roomQrCodeContainer", "正在加载…");
+    setText("inviteStatus", "");
     const modalElement = document.getElementById("roomQrModal");
     if (modalElement && typeof bootstrap !== "undefined") {
         bootstrap.Modal.getOrCreateInstance(modalElement).show();
@@ -4201,6 +4294,26 @@ async function openRoomInviteModal(): Promise<void> {
     } catch (error) {
         showNotification(roomErrorMessage(error), "error");
     }
+}
+
+function displayInvitePolicy(policy: RoomInviteTokenResponse["policy"]): void {
+    document.getElementById("inviteSettings")?.toggleAttribute("hidden", !policy || !window.currentUser?.access);
+    const toggle = document.querySelector<HTMLInputElement>("#inviteNumberEnabled");
+    if (toggle) toggle.checked = Boolean(policy?.number);
+    const password = document.querySelector<HTMLInputElement>("#invitePassword");
+    if (password) {
+        password.value = "";
+        password.hidden = !policy?.number;
+    }
+    setText("inviteNumberStatus", policy?.number ? policy.number + (policy.protected ? " · 有密码" : " · 免密") : "");
+    const line = document.getElementById("inviteStatus");
+    if (!line) return;
+    const end = policy?.expires ? new Date(policy.expires * 1000) : null;
+    const remaining = policy?.limit ? Math.max(0, policy.limit - (policy.used || 0)) : null;
+    const until = end ? (end.getTime() <= Date.now() ? "已过期" : end.toLocaleString("zh-CN") + " 到期") : "长期有效";
+    line.textContent = until + " · " + (remaining === null ? "人数不限" : "剩余 " + remaining + " / " + policy?.limit + " 人");
+    const copy = document.getElementById("roomInviteCopyBtn") as HTMLButtonElement;
+    if (copy) copy.disabled = remaining === 0 || (!!end && end.getTime() <= Date.now());
 }
 
 function currentRoomInviteLink(): string {
@@ -4225,9 +4338,21 @@ async function copyRoomInviteLink(): Promise<void> {
 /** 刷新邀请令牌：生成新链接并让此前分享出去的旧链接立即失效。 */
 async function rotateRoomInviteToken(): Promise<void> {
     if (!currentRoom) return;
+    const limit = (document.getElementById("inviteLimit") as HTMLInputElement).valueAsNumber;
+    const days = Number((document.getElementById("inviteDays") as HTMLSelectElement).value);
+    if (!Number.isInteger(limit) || limit < 0 || limit > 1000) {
+        showNotification("人数请填 0 到 1000 的整数", "error");
+        return;
+    }
+    const enableNumber = Boolean(document.querySelector<HTMLInputElement>("#inviteNumberEnabled")?.checked);
+    const password = enableNumber ? document.querySelector<HTMLInputElement>("#invitePassword")?.value.trim() || "" : "";
+    if (password && password.length < 4) {
+        showNotification("房间密码至少 4 个字符，或留空。", "error");
+        return;
+    }
     const confirmed = await window.TrpgDialog?.confirm({
         title: "刷新邀请链接",
-        message: "刷新后将生成新的邀请链接，之前分享出去的旧链接会立即失效。",
+        message: "旧链接和旧房间号会立即失效。" + (enableNumber ? (password ? "新房间号需要密码。" : "新房间号无需密码。") : "将关闭房间号加入。"),
         confirmText: "刷新",
         danger: true,
     });
@@ -4235,12 +4360,13 @@ async function rotateRoomInviteToken(): Promise<void> {
     try {
         const response = await TrpgApi.post<ApiResponse<RoomInviteTokenResponse>>(
             `/api/rooms/${encodeURIComponent(currentRoom.id)}/invite-token`,
-            {},
+            { days, limit, enable_number: enableNumber, room_password: password },
         );
         const token = String(response?.data?.invite_token || "").trim();
         if (!response?.success || !token) {
             throw new Error(response?.message || response?.error || "刷新失败，请稍后重试");
         }
+        displayInvitePolicy(response.data?.policy);
         renderRoomInviteModal(buildRoomInviteUrl(token), true);
         showNotification("邀请链接已刷新，旧链接已失效", "success");
     } catch (error) {
@@ -4275,6 +4401,14 @@ function stripRoomInviteFromUrl(): void {
 
 /** 通过邀请令牌加入房间（链接失效时后端返回 404）。 */
 async function joinRoomByInviteToken(token: string): Promise<void> {
+    if (window.currentUser?.access) {
+        const result = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join?message_limit=50", { invite_token: token });
+        if (result.success && result.data) {
+            await enterRoom(result.data);
+            await loadRoomsList();
+        } else showNotification(result.message || "邀请已失效，请联系房主", "error");
+        return;
+    }
     const roomEntrySelection = await promptRoomEntryCharacterSelection("join");
     if (!roomEntrySelection) return;
     if (roomEntrySelection.createCharacter || roomEntrySelection.action === "create") return;
@@ -4283,7 +4417,7 @@ async function joinRoomByInviteToken(token: string): Promise<void> {
         return;
     }
     try {
-        const data = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join", {
+        const data = await TrpgApi.post<ApiResponse<Room>>("/api/rooms/join?message_limit=50", {
             invite_token: token,
             character_card: roomEntrySelection.characterCard,
         });

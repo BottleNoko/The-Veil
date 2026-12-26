@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from trpg_server.room_clock import room_lock
+from trpg_server.agents.kp_continuity import asking_about_people, move_error, npc_presence
 from trpg_server.agents.narrative.ledger import append_fact, load_facts
 from trpg_server.agents.narrative.runtime import NarrativeRuntime, NarrativeRuntimeError
 from trpg_server.agents.tools.base import AgentTool
@@ -34,12 +36,41 @@ def list_exits(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
 
 
 def move_to_location(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+    with room_lock(context.room_dir):
+        return _move_locked(arguments, context)
+
+
+def _move_locked(arguments, context):
     target = arguments.get("location") or arguments.get("target")
     if not target:
         return {"error": "location is required"}
+    runtime = None
     try:
-        return _runtime(context).move(target, actor=arguments.get("actor"))
+        runtime = _runtime(context)
+        node = runtime.resolve_node(target, kinds=("location", "ending"))
+        if node and node.id == runtime.location_id and getattr(context, "tool_state", {}).get("kp_route"):
+            context.tool_state["kp_move_failed"] = True
+            return {"moved": False, "already_here": True, "location_id": node.id,
+                    "message": "已在此处。继续当前行动，不要重新入场或改走其他出口。"}
+        denied = move_error(context, [target, node.id, node.title, *node.aliases] if node else [target])
+        if denied:
+            return denied
+        tools = getattr(context, "tool_state", {})
+        if tools.get("unassigned_actor") or (tools.get("kp_origin") and tools["kp_origin"] != runtime.location_id):
+            tools["kp_move_failed"] = True
+            return {"moved": False, "error": "行动角色或当前位置已变化，请重新确认。"}
+        actor = tools.get("scene_actor") if "kp_route" in tools else arguments.get("actor")
+        result = runtime.move(target, actor=actor, actors=tools.get("scene_party", ()),
+                              roster=tools.get("scene_roster", ()))
+        if result.get("moved") and "kp_route" in getattr(context, "tool_state", {}):
+            context.tool_state["kp_moved"] = True
+        return result
     except NarrativeRuntimeError as exc:
+        if "kp_route" in getattr(context, "tool_state", {}):
+            context.tool_state["kp_move_failed"] = True
+            if runtime and getattr(context, "user_id", None) and context.tool_state.get("kp_targets"):
+                from trpg_server.agents.scene_travel import blocked
+                context.tool_state["travel_block"] = blocked(context, runtime, str(target))
         return {"ok": False, "error": str(exc), "code": exc.code}
 
 
@@ -68,14 +99,28 @@ def travel_to(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     if not target:
         return {"error": "to_area is required"}
     try:
-        return _runtime(context).travel_to(
+        runtime = _runtime(context)
+        node = runtime.resolve_node(target)
+        if node and node.id == runtime.location_id and getattr(context, "tool_state", {}).get("kp_route"):
+            context.tool_state["kp_move_failed"] = True
+            return {"moved": False, "already_here": True, "location_id": node.id,
+                    "message": "已在此处。继续当前行动，不要重新入场或改走其他出口。"}
+        denied = move_error(context, [target, node.id, node.title, *node.aliases] if node else [target])
+        if denied:
+            return denied
+        result = runtime.travel_to(
             target,
             from_poi=arguments.get("from_poi"),
             entry_poi=arguments.get("entry_poi"),
             actor=arguments.get("actor"),
             request_id=arguments.get("request_id"),
         )
+        if result.get("moved", result.get("ok")) and "kp_route" in getattr(context, "tool_state", {}):
+            context.tool_state["kp_moved"] = True
+        return result
     except NarrativeRuntimeError as exc:
+        if "kp_route" in getattr(context, "tool_state", {}):
+            context.tool_state["kp_move_failed"] = True
         return {"ok": False, "error": str(exc), "code": exc.code}
 
 
@@ -87,6 +132,9 @@ def inspect_object(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
 
 
 def resolve_interaction(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+    action = getattr(context, "tool_state", {}).get("local_action")
+    if action and not action.done:
+        return {"error": "当前个人行动尚未成功，不能改用物件互动来判定。"}
     obj = arguments.get("object") or arguments.get("object_id")
     result = arguments.get("result")
     if not obj or not result:
@@ -104,6 +152,9 @@ def resolve_interaction(arguments: dict[str, Any], context: Any) -> dict[str, An
 
 
 def reveal_clue(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+    action = getattr(context, "tool_state", {}).get("local_action")
+    if action and not action.done:
+        return {"error": "当前行动未成功，不能据此发放线索。"}
     clue = arguments.get("clue") or arguments.get("clue_id")
     if not clue:
         return {"error": "clue is required"}
@@ -119,9 +170,62 @@ def update_npc_state(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
         for key in ("value", "delta", "location", "visible", "known_clues")
         if key in arguments
     }
-    if not allowed:
-        return {"error": "at least one of value/delta/location/visible/known_clues is required"}
-    return _runtime(context).update_npc_state(npc, allowed)
+    with room_lock(context.room_dir):
+        runtime = _runtime(context)
+        tools = getattr(context, "tool_state", {})
+        action = tools.get("local_action")
+        if action and (action.blocked or ("known_clues" in allowed and not action.done)):
+            return {"error": "这次行动没有确认该人物或线索的变化。"}
+        if any(field in arguments for field in ("location", "visible", "follow_party")):
+            subject = runtime.resolve_node(npc, kinds=("npc",))
+            if subject and (runtime.narrative.get("npc_state", {}).get(subject.id) or {}).get("restrained_by"):
+                return {"error": "对方仍受控制。先由控制者明确解除控制，不能通过修改位置绕过。"}
+            if action and action.kind in ("capture", "release") and (not action.target or
+                    (subject and subject.id == action.target)):
+                return {"error": "不能用行动声明或位置修改代替现场判定。"}
+        if npc in tools.get("temporary_contacts", []) and not runtime.resolve_node(npc, kinds=("npc",)):
+            return {"updated": False, "temporary": True,
+                    "message": "已在本场交谈记录中，无正式人物节点。无需重试，不能据此改变位置或发放线索。"}
+        detail = tools.get("scene_detail")
+        if detail and allowed.get("location"):
+            # A nearby alley can be described by referring to its neighbour.
+            # Do not silently relocate a speaker to that other building.
+            subject = runtime.resolve_node(npc, kinds=("npc",))
+            if subject and subject.id in tools.get("local_contacts", []):
+                raw = str(allowed["location"])
+                dest = runtime.resolve_node(raw, kinds=("location",))
+                if dest and dest.id != runtime.location_id:
+                    return {"error": "现场交谈仍在当前位置的局部区域，不能因此把人物移到另一地点。"}
+                if not dest and (detail in raw or detail in ("夹道", "后巷", "小巷", "巷子") and "巷" in raw):
+                    if npc_presence(runtime, subject, runtime.location_id) != "present":
+                        return {"error": "局部位置不能用来更改未确认在场人物的正式位置。"}
+                    allowed["location"] = runtime.location_id
+        # An inquiry cannot establish presence by editing the subject's position first.
+        if (getattr(context, "tool_state", {}).get("kp_route")
+                and ("location" in allowed or "visible" in allowed)
+                and asking_about_people(getattr(context, "request_content", ""))):
+            subject = runtime.resolve_node(npc, kinds=("npc",))
+            if subject and (subject.id in tools.get("distant_contacts", ())
+                            or npc_presence(runtime, subject, runtime.location_id) != "present"):
+                return {"error": "尚未确认此人在场。打听下落不能改变对方的位置或可见性。"}
+        if "follow_party" in arguments:
+            if not isinstance(arguments["follow_party"], bool):
+                return {"error": "follow_party must be boolean"}
+            allowed["following"] = None
+            if arguments["follow_party"]:
+                person = runtime.resolve_node(npc, kinds=("npc",))
+                actor = getattr(context, "tool_state", {}).get("scene_actor")
+                if (not actor or not person or allowed.get("visible") is False
+                        or person.id in tools.get("distant_contacts", ())
+                        or npc_presence(runtime, person, runtime.location_id) != "present"):
+                    return {"error": "只能让已确认在场的人物随当前调查员同行。"}
+                allowed.update(location=runtime.location_id, following=actor)
+        if not allowed:
+            return {"error": "NPC state change required"}
+        result = runtime.update_npc_state(npc, allowed)
+        if result.get("updated") and ("location" in allowed or "visible" in allowed):
+            tools.setdefault("updated_contacts", set()).add(result["npc_id"])
+        return result
 
 
 def write_fact(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -131,6 +235,9 @@ def write_fact(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     if not subject or not predicate or not object_value:
         return {"error": "subject, predicate and object are required"}
     status = str(arguments.get("status") or "provisional").strip().lower()
+    action = getattr(context, "tool_state", {}).get("local_action")
+    if action and not action.done and status in ("canon", "learned"):
+        return {"error": "当前行动尚未成功，不能据此确立事实或解锁情报。"}
     if status == "canon":
         conflict = [
             item for item in load_facts(context.room_dir)
@@ -364,6 +471,7 @@ UPDATE_NPC_STATE_TOOL = AgentTool(
             "delta": {"type": "integer", "description": "态度增减量。"},
             "location": {"type": "string", "description": "NPC 所在位置。"},
             "visible": {"type": "boolean", "description": "玩家是否看得到该 NPC。"},
+            "follow_party": {"type": "boolean", "description": "已确认在场并同行时设为真，停止跟随设为假。"},
             "known_clues": {"type": "array", "items": {"type": "string"}, "description": "NPC 知晓的线索 id。"},
         },
         "required": ["npc"],

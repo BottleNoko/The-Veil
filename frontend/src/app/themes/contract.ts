@@ -872,6 +872,20 @@ namespace ThemeRegistry {
         }
     }
 
+    // 打包版只载入当前主题的动效。引擎注册时会重新核对页面主题，切换期间不会误挂载。
+    const requestedEffects = new Set<string>();
+    function requestEffects(id: string): void {
+        if (requestedEffects.has(id)) return;
+        const src = document.querySelector<HTMLMetaElement>(`meta[name="veil-fx-${id}"]`)?.content;
+        if (!src) return;
+        requestedEffects.add(id);
+        const script = document.createElement("script");
+        script.src = src;
+        script.async = true;
+        script.onerror = () => { requestedEffects.delete(id); script.remove(); };
+        document.head.appendChild(script);
+    }
+
     export function activate(themeId: string, overrideValues?: ThemeValues, preview = false): void {
         const resolved = themeId === "system" ? resolveSystemTheme() : themeId;
         const definition = DEFINITIONS[resolved];
@@ -883,6 +897,7 @@ namespace ThemeRegistry {
         }
         activeThemeId = themeId;
         activeResolvedId = resolved;
+        requestEffects(resolved);
         definition.mount();
         if (!preview) {
             previewState = null;

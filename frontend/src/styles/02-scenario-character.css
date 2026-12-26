@@ -6676,3 +6676,130 @@ body.is-guest .guest-login-hint {
         flex-wrap: wrap;
     }
 }
+
+/* 导入弹窗内的离线拆本工具 */
+.scenario-import-skill {
+    padding: 0.875rem 1rem;
+    border: 1px solid var(--theme-border-subtle);
+    border-inline-start: 3px solid var(--theme-accent-primary);
+    border-radius: var(--theme-radius-md);
+    background: var(--theme-bg-panel-muted);
+    overflow-wrap: anywhere;
+}
+
+.scenario-import-skill h6 {
+    color: var(--theme-text-primary);
+    font-weight: 600;
+}
+
+.scenario-import-skill h6 i {
+    margin-inline-end: 0.25rem;
+    color: var(--theme-accent-primary);
+}
+
+.scenario-import-skill-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.scenario-import-skill [role="status"]:not(:empty) {
+    margin-top: 0.5rem;
+}
+
+@media (max-width: 575px) {
+    .scenario-import-skill-actions .btn {
+        flex: 1 1 auto;
+        min-height: 42px;
+        white-space: normal;
+        align-content: center;
+    }
+}
+
+/* 剧本包审核沿用导入弹窗与当前主题。 */
+.scenario-import-review .modal-content {
+    overflow-wrap: anywhere;
+    max-height: 92dvh;
+}
+.scenario-import-review .modal-title {
+    font-weight: 650;
+}
+.scenario-import-review small {
+    display: block;
+    color: var(--theme-text-secondary);
+}
+.scenario-import-review .modal-footer small {
+    flex: 1 1 240px;
+    font-size: .8rem;
+}
+.scenario-review-stats {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    margin-bottom: 1rem;
+    padding: .75rem 0;
+    border-radius: var(--theme-radius-md);
+    background: var(--theme-bg-panel-muted);
+    font-size: .8rem;
+    text-align: center;
+}
+.scenario-review-stats b {
+    display: block;
+    font-size: 1.3rem;
+    color: var(--theme-accent-primary);
+    font-variant-numeric: tabular-nums;
+}
+.scenario-review-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .35rem;
+    margin-bottom: 1rem;
+}
+.scenario-review-tabs .btn {
+    color: var(--theme-text-primary);
+    border-color: var(--theme-border-subtle);
+}
+.scenario-review-tabs .btn[aria-pressed="true"] {
+    font-weight: 600;
+    color: var(--theme-accent-primary);
+    border-color: currentColor;
+    background: var(--theme-bg-panel-muted);
+}
+.scenario-import-review [data-review-panel] p {
+    white-space: pre-wrap;
+    line-height: 1.8;
+    margin: .65rem 0;
+}
+.scenario-review-intro {
+    border-inline-start: 3px solid var(--theme-accent-primary);
+    padding-inline-start: 1rem;
+}
+.scenario-import-review [data-review-panel] article,
+.scenario-import-review [data-review-card] {
+    border-bottom: 1px solid var(--theme-border-subtle);
+    padding: .75rem .25rem;
+}
+.scenario-import-review summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+.scenario-import-review summary small {
+    display: inline-block;
+    margin-inline-start: .65rem;
+    font-weight: 400;
+}
+.scenario-import-review article img {
+    display: block;
+    max-width: 100%;
+    max-height: 60dvh;
+    margin: .65rem auto;
+    border-radius: var(--theme-radius-md);
+}
+.scenario-import-review .alert {
+    font-size: .875rem;
+}
+@media (max-width: 575px) {
+    .scenario-import-review .modal-footer small { flex-basis: 100%; }
+    .scenario-import-review .modal-footer { padding: .5rem; }
+    .scenario-review-stats { font-size: .72rem; }
+    .scenario-review-tabs .btn { min-height: 38px; }
+}

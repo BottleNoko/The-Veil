@@ -52,6 +52,7 @@ class UserService:
         email: str,
         terms_accepted: bool,
         ip_address: str | None = None,
+        *, nickname=None, enroll=None,
     ) -> tuple[bool, str, dict[str, Any] | None]:
         if not terms_accepted:
             return False, "Terms must be accepted", None
@@ -60,7 +61,7 @@ class UserService:
         email = email.strip()
         if not _is_valid_username(username):
             return False, "Invalid username", None
-        if not _is_valid_email(email):
+        if email and not _is_valid_email(email):
             return False, "Invalid email", None
 
         password_ok, password_message = validate_password_strength(password)
@@ -68,7 +69,7 @@ class UserService:
             return False, password_message, None
 
         username_normalized = username.lower()
-        email_normalized = email.lower()
+        email_normalized = email.lower() or "absent:" + secrets.token_hex(20)
 
         with self.db.connect() as connection:
             if _identity_exists(connection, "username_normalized", username_normalized):
@@ -114,7 +115,7 @@ class UserService:
                 )
                 VALUES (?, ?, ?, ?)
                 """,
-                (user_id, username, "", "online"),
+                (user_id, nickname or username, "", "online"),
             )
             connection.execute(
                 """
@@ -143,6 +144,9 @@ class UserService:
                 """,
                 (user_id,),
             ).fetchone()
+
+            if enroll:
+                enroll(user_id)
 
         return True, "User registered", dict(row)
 
@@ -207,15 +211,6 @@ class UserService:
             now = _utc_now()
             now_iso = _to_iso(now)
             token = secrets.token_urlsafe(32)
-            connection.execute(
-                """
-                UPDATE user_sessions
-                SET revoked_at = ?
-                WHERE user_id = ?
-                    AND revoked_at IS NULL
-                """,
-                (now_iso, user_id),
-            )
             connection.execute(
                 """
                 INSERT INTO user_sessions (
@@ -406,14 +401,14 @@ class UserService:
         email = email.strip()
         if not _is_valid_username(username):
             return False, "Invalid username"
-        if not _is_valid_email(email):
+        if email and not _is_valid_email(email):
             return False, "Invalid email"
 
         if password:
             return False, "Use /api/auth/password/change to change password"
 
         username_normalized = username.lower()
-        email_normalized = email.lower()
+        email_normalized = email.lower() or "absent:" + secrets.token_hex(20)
         now_iso = _to_iso(_utc_now())
 
         with self.db.connect() as connection:
@@ -496,6 +491,7 @@ class UserService:
         user_id: int,
         current_password: str,
         new_password: str,
+        *, keep_token=None,
     ) -> tuple[bool, str]:
         password_ok, password_message = validate_password_strength(new_password)
         if not password_ok:
@@ -522,6 +518,8 @@ class UserService:
                 (hash_password(new_password), _to_iso(_utc_now()), user_id),
             )
 
+            connection.execute("UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL AND session_token_hash<>?",
+                               (_to_iso(_utc_now()), user_id, _hash_token(keep_token or "")))
         return True, "Password changed"
 
     def force_password_reset(self, user_id: int) -> tuple[bool, str, str | None]:
@@ -719,6 +717,8 @@ class UserService:
                 """,
                 (value, now_iso, user_id),
             )
+            if field_name == "status" and value != "active":
+                connection.execute("UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL", (now_iso, user_id))
         if cursor.rowcount == 0:
             return False, "User does not exist"
         return True, success_message

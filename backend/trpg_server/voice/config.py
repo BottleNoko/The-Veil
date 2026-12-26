@@ -156,7 +156,13 @@ def resolve_room_voice(
     enabled = bool(settings.get("enabled")) and (room_enabled is not False)
     engine_name = str(settings.get("engine") or "system")
     local_enabled = bool(settings.get("local_enabled")) and rules.get("voice_local_enabled") is not False
-    engine_available = True if engine_name == "system" else (local_enabled if engine_name == "local" else False)
+    from trpg_server.voice import bailian
+
+    allowed = settings.get("engine_allowed") or _DEFAULT_ALLOWED
+    cloud_ready = engine_name == "cloud" and "cloud" in allowed and bool(bailian.credentials())
+    if engine_name == "cloud" and not cloud_ready and local_enabled and "local" in allowed:
+        engine_name = "local"
+    engine_available = engine_name == "system" or cloud_ready or (engine_name == "local" and local_enabled)
     return {
         "enabled": enabled,
         "engine": engine_name,
@@ -279,7 +285,8 @@ def resolve_profile_id(
     for key, value in mappings.items():
         if normalize_speaker_name(key) in names and value in PROFILE_MAP and PROFILE_MAP[value].kind == "npc":
             return str(value)
-    profile = auto_profile_for(display_name, getattr(npc_entry, "data", None))
+    # A character addressed by surname and by full name must keep one voice.
+    profile = auto_profile_for(getattr(npc_entry, "name", "") or display_name, getattr(npc_entry, "data", None))
     return profile.id if profile.id in NPC_PROFILE_IDS else "npc_male_youth"
 
 

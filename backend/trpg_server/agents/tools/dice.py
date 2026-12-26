@@ -1,8 +1,11 @@
+import hashlib
 import logging
 import random
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -114,15 +117,20 @@ def _find_member(player_name: str, context: Any) -> dict[str, Any] | None:
     expected = str(player_name or "").strip().casefold()
     if not expected:
         return None
-    return next(
-        (
-            m for m in _active_members(context)
-            if m.get("is_active", True) is not False
-            and m.get("status", "active") != "removed"
-            and expected in _member_names(m)
-        ),
-        None,
-    )
+    members = [
+        m for m in _active_members(context)
+        if m.get("is_active", True) is not False and m.get("status", "active") != "removed"
+    ]
+    matches = [m for m in members if expected in _member_names(m)]
+    if not matches and re.fullmatch(r"[a-z]+", expected):
+        # 英文角色名允许唯一的完整首词，不猜测登录名和部分拼写。
+        for member in members:
+            card = member.get("character_card")
+            names = (member.get("character_name"), card.get("name") if isinstance(card, dict) else None)
+            words = (str(name or "").casefold().split() for name in names)
+            if any(len(parts) > 1 and parts[0] == expected for parts in words):
+                matches.append(member)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _checks_capability(ruleset_id: str | None = None):
@@ -1276,6 +1284,9 @@ def _execute_room_check(arguments: dict[str, Any], context: Any, *, tool_name: s
     result = _attach_combat_turn_hint(result, context, _resolve_check_name(arguments))
     _record_growth_mark(result, context, member)
     _log_roll_result(result, context, tool_name=tool_name, actor=player_name)
+    local_action = getattr(context, "tool_state", {}).get("local_action")
+    if local_action is not None and tool_name == "check.roll_room_check":
+        local_action.observe(roller_id, result)
     return result
 
 
@@ -1483,9 +1494,45 @@ def _sanity_day_key(arguments: dict[str, Any], context: Any) -> str:
     if not explicit and context is not None and hasattr(context, "room_info"):
         info = context.room_info()
         if isinstance(info, dict):
-            explicit = info.get("game_date") or info.get("game_day")
+            from trpg_server import room_clock
+
+            moment = room_clock.read_clock(info)
+            explicit = moment["current"][:10] if moment else info.get("game_date") or info.get("game_day")
     text = str(explicit or "").strip()
     return text[:32] or time.strftime("%Y-%m-%d")
+
+
+def _san_event_key(arguments: dict[str, Any], context: Any, member: dict[str, Any]) -> str:
+    """同一角色显式事件只结算一次。未指定事件时按游戏日、地点和来源区分。"""
+    event = str(arguments.get("event_id") or "").strip()
+    source = str(arguments.get("source") or arguments.get("cause") or "").strip()
+    if event:
+        key = ("event", event)
+    elif source:
+        snapshot = context.room_state() if hasattr(context, "room_state") else {}
+        narrative = snapshot.get("narrative") if isinstance(snapshot.get("narrative"), dict) else {}
+        positions = narrative.get("party_locations") if isinstance(narrative.get("party_locations"), dict) else {}
+        location = positions.get(str(member.get("user_id"))) or narrative.get("location") or snapshot.get("active_scene_id")
+        key = ("source", _sanity_day_key({}, context), str(location or ""), " ".join(source.casefold().split()))
+    else:
+        # 没有来源时不能跨回合猜测两次惊吓相同，只在本次请求内去重。
+        state = getattr(context, "tool_state", None)
+        if not isinstance(state, dict):
+            return ""
+        key = ("request", state.setdefault("_san_request_key", str(time.time_ns())))
+    # 房间状态可能在客户端可见，勿写入隐藏的怪物或场景名。
+    return hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
+
+
+def _prior_san_event(member: dict[str, Any], event_key: str) -> dict[str, Any] | None:
+    state = member.get("character_state")
+    if event_key and isinstance(state, dict):
+        for item in state.get("san_check_events") or []:
+            if isinstance(item, dict) and item.get("key") == event_key:
+                return {"duplicate": True, "change": 0, "previous_roll": item.get("roll"),
+                        "previous_change": item.get("change"), "current_san": state.get("current_san"),
+                        "summary": "该调查员已完成这次理智检定，沿用原结果，不再投骰或扣除理智。"}
+    return None
 
 
 def roll_sanity_check(
@@ -1493,8 +1540,10 @@ def roll_sanity_check(
     context: Any,
     rng: Callable[[int], int] | None = None,
     faces: list[int] | tuple[int, ...] | None = None,
+    *,
+    event_key: str = "",
 ) -> dict[str, Any]:
-    """理智检定。``faces`` 只用于 1d100 判定，SAN 变化骰仍由服务端生成。"""
+    """底层按带符号的变化值结算，控制台和 AI 各自在入口处规范化。``faces`` 只用于 1d100 判定，SAN 变化骰仍由服务端生成。"""
     player_name = str(arguments.get("player_name") or arguments.get("playerName") or "").strip()
     change = str(arguments.get("san_change") or arguments.get("sanity_change") or arguments.get("change") or arguments.get("san") or "").strip()
     if not player_name: return {"error": "player_name is required"}
@@ -1551,6 +1600,10 @@ def roll_sanity_check(
     daily = outcome.get("daily") or {}
     flags = outcome.get("flags") or {}
     madness_check_required = bool(outcome.get("madness_required"))
+    if event_key:
+        events = list(state.get("san_check_events") or [])
+        events.append({"key": event_key, "roll": roll, "change": delta})
+        state["san_check_events"] = events[-64:]
     # 房间快照里的 SAN 变化需要由归档流程写回持久角色卡，见 room_rules。
     state["pending_persist"] = True
     try:
@@ -1613,30 +1666,93 @@ def roll_sanity_check(
     )
     return result
 
+
 def execute_roll_sanity_check(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     player_name = str(arguments.get("player_name") or arguments.get("playerName") or "").strip()
     member = _find_member(player_name, context)
-    roller_id = member.get("user_id") if isinstance(member, dict) else None
+    if not member:
+        return {"error": "找不到唯一的调查员，请填写当前房间的完整角色名或登录名"}
+    card = member.get("character_card")
+    if not isinstance(card, dict):
+        return {"error": f"player {player_name} has no bound character card"}
+    sanity = _sanity_for(card)
+    if sanity is None:
+        return {"error": "当前规则集不支持理智检定"}
+    normalize = getattr(sanity, "normalize_ai_change", None)
+    if callable(normalize):
+        value = next((arguments[k] for k in ("san_change", "sanity_change", "change", "san") if k in arguments), "")
+        try:
+            arguments = {**arguments, "san_change": normalize(value)}
+        except ValueError as exc:
+            return {"error": str(exc)}
+    event_key = _san_event_key(arguments, context, member)
+    prior = _prior_san_event(member, event_key)
+    if prior:
+        return prior
+    roller_id = member.get("user_id")
+    card_id = card.get("id")
+
+    from trpg_server import room_clock, room_rules
+
+    room_dir = getattr(context, "room_dir", None)
+
+    def check_target(target):
+        if (not target or target.get("user_id") != roller_id
+                or not isinstance(target.get("character_card"), dict)
+                or target["character_card"].get("id") != card_id):
+            return {"error": "等待期间调查员或角色卡发生变化，请重新确认检定对象"}
+        return _prior_san_event(target, event_key)
+
     physics = _should_wait_for_visual_roll(context, arguments, roller_id)
     click = _should_wait_for_player(context, arguments, roller_id)
     if physics or click:
         from trpg_server.agents import player_roll
 
-        # 理智变化必须延迟到玩家投掷完成后由 resolver 写入房间状态；
-        # 物理模式只把 1d100 判定交给骰面，SAN 变化骰仍由服务端生成。
+        # 重投可能多次调用 resolver。各次在隔离副本上预览，确认后只提交最终一次。
+        preview = {}
+
+        def settle(faces=None):
+            info = context.room_info()
+            draft = room_rules.RoomRuleContext(None, deepcopy(info), config_dir=getattr(context, "config_dir", None))
+            target = _find_member(player_name, draft)
+            problem = check_target(target)
+            if problem:
+                return problem
+            preview["before"] = deepcopy((target["character_card"], target.get("character_state")))
+            preview["target"] = target
+            return roll_sanity_check(arguments, draft, faces=faces, event_key=event_key)
+
         result = player_roll.wait_for_player_roll(
             context,
             _sanity_check_plan(arguments, context),
-            lambda: roll_sanity_check(arguments, context),
+            settle,
             roller_user_id=roller_id,
             roller_name=player_name,
             tool_name="san.roll_sanity_check",
-            face_resolver=(lambda faces: roll_sanity_check(arguments, context, faces=faces)) if physics else None,
+            face_resolver=settle if physics else None,
             auto_roll=physics and not click,
         )
+        if "current_san" in result and not result.get("duplicate"):
+            with room_clock.room_lock(room_dir) if room_dir else nullcontext():
+                info = context.room_info()
+                target = _find_member(player_name, room_rules.RoomRuleContext(None, info))
+                problem = check_target(target)
+                if problem:
+                    return problem
+                if preview["before"] != (target["character_card"], target.get("character_state")):
+                    return {"error": "投骰期间调查员状态已更新，本次未扣除理智，请重新核对。"}
+                for field in ("character_card", "character_state"):
+                    target[field] = preview["target"][field]
+                if room_dir:
+                    room_rules.save_room_info(room_dir, info)
         result = _finalize_dice_metadata(result, context, show_table=True, player_roll_requested=click)
     else:
-        result = _finalize_dice_metadata(roll_sanity_check(arguments, context), context)
+        with room_clock.room_lock(room_dir) if room_dir else nullcontext():
+            problem = check_target(_find_member(player_name, context))
+            if problem:
+                return problem
+            result = roll_sanity_check(arguments, context, event_key=event_key)
+        result = _finalize_dice_metadata(result, context)
     _log_roll_result(result, context, tool_name="san.roll_sanity_check", actor=player_name)
     return result
 
@@ -1839,7 +1955,7 @@ def execute_roll_dice(arguments: dict[str, Any], context: Any) -> dict[str, Any]
 ROLL_COC_CHECK_TOOL = AgentTool(name="dice.roll_coc_check", description="Roll a real backend COC7 percentile check. The result reports whether it is a critical success or fumble. Uses the room's configured critical/fumble thresholds unless overridden by arguments.", parameters={"type": "object", "properties": {"character_name": {"type": "string"}, "skill": {"type": "string"}, "target": {"type": "integer", "minimum": 1, "maximum": 100}, "difficulty": {"type": "string"}, "adjustment": {"type": "string"}, "correction": {"type": "string"}, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "reason": {"type": "string"}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["skill", "target"]}, handler=execute_roll_coc_check)
 ROLL_ROOM_CHECK_TOOL = AgentTool(name="check.roll_room_check", description="Resolve a current-room player's character card and roll the check declared by the room ruleset (percentile for CoC7, d20 for 5e). player_name accepts the login name OR the character card name. For percentile rulesets pass skill (preferred) or name with the skill/attribute; for d20 rulesets pass name (e.g. 力量检定/敏捷豁免) plus dc. Never put a player or character name into the check name.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name (not the skill name)."}, "skill": {"type": "string", "description": "Percentile rulesets: skill or attribute to test, e.g. 力量/敏捷/侦察/聆听/心理学. Prefer this field."}, "name": {"type": "string", "description": "Check name. Must be a skill/attribute/saving-throw name, never a player/character name."}, "difficulty": {"type": "string", "description": "Percentile rulesets only: regular/hard/extreme/普通/困难/极难."}, "dc": {"type": "integer", "description": "d20 rulesets only: difficulty class (DC) of the check."}, "modifier": {"type": "integer", "description": "d20 rulesets only: temporary situational modifier added to the d20 total."}, "advantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the higher."}, "disadvantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the lower."}, "adjustment": {"type": "string"}, "correction": {"type": "string"}, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "bonus_terms": {"type": "array", "items": {"type": "string"}, "description": "Optional. Bonus dice formulas the player explicitly chose for this roll, e.g. [\"+1d4\"] (Bless / Guidance). Only pass what was actually chosen; each term is rolled once and added to the d20 total. Optional bonuses never apply on their own."}, "use_optional": {"type": "array", "items": {"type": "string"}, "description": "Optional. Ids of the optional bonuses to apply (the id field of bonus_options, e.g. \"midi:guidance\"). Ids that are not in this check's list are ignored with a note. Options with a limited count (midi-qol count) are dropped from the list once used up, and come back after a long rest (usage is recorded on the character card, so binding the same card in another room does not refill them)."}, "exposure": {"type": "string", "description": "Optional. Exact name (or id/English name) of one of the character's recorded phobias/manias that the keeper judges is directly exposed right now, e.g. 蜘蛛恐惧. Use san.traits to look up the exact name first. Only an exact match grants the one penalty die; do not pass a loose keyword."}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["player_name"]}, handler=execute_roll_room_check)
 DND5E_ROLL_CHECK_TOOL = AgentTool(name="dnd5e.roll_check", description="Roll a D&D 5e ability check, saving throw, or skill check for a current-room player. Resolves the character card's ability modifier, saving-throw proficiency, and skill proficiency, then rolls d20 + modifiers against dc. Use advantage/disadvantage when the situation grants them. Never use percentile/COC7 difficulty for this tool.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name."}, "name": {"type": "string", "description": "Check name, e.g. 力量检定 / 敏捷豁免 / 察觉检定."}, "skill": {"type": "string", "description": "Alias of name."}, "dc": {"type": "integer", "description": "Difficulty class (DC).", "default": 10}, "modifier": {"type": "integer", "description": "Temporary situational modifier added to the d20 total."}, "advantage": {"type": "boolean"}, "disadvantage": {"type": "boolean"}, "dry_run": {"type": "boolean", "description": "Set true to only list the optional bonus dice available for this check (bonus_options) without rolling anything."}, "bonus_terms": {"type": "array", "items": {"type": "string"}, "description": "Optional. Bonus dice formulas the player explicitly chose for this roll, e.g. [\"+1d4\"] (Bless / Guidance). Only pass what was actually chosen; each term is rolled once and added to the d20 total. Optional bonuses never apply on their own."}, "use_optional": {"type": "array", "items": {"type": "string"}, "description": "Optional. Ids of the optional bonuses to apply (the id field of bonus_options, e.g. \"midi:guidance\"). Ids that are not in this check's list are ignored with a note. Options with a limited count (midi-qol count) are dropped from the list once used up, and come back after a long rest (usage is recorded on the character card, so binding the same card in another room does not refill them)."}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. Reveal the gated scenario trigger in the same round when this check succeeds."}}, "required": ["player_name", "name"]}, handler=execute_roll_dnd5e_check)
-ROLL_SANITY_CHECK_TOOL = AgentTool(name="san.roll_sanity_check", description="Roll a player's SAN check and apply success/failure sanity change directly to the room character state. If the room enables sanity habituation, pass source (the creature/phenomenon) so cumulative loss from that source is tracked and capped. Set illusion=true only when the loss comes from a hallucination, so a successful reality check's resistance can cancel it. Never add penalty dice for a phobia here; use check.roll_room_check with exposure for that.", parameters={"type": "object", "properties": {"player_name": {"type": "string"}, "san_change": {"type": "string", "description": "Success/failure change, e.g. 1d4/1d6 or +1d4/-1d6"}, "source": {"type": "string", "description": "Optional. The mythos source of this SAN check (e.g. 深潜者). Used for habituation tracking when enabled."}, "illusion": {"type": "boolean", "description": "Optional. True when the Sanity loss is caused by a hallucination/illusion, which can be cancelled by a successful reality check's resistance."}}, "required": ["player_name", "san_change"]}, handler=execute_roll_sanity_check)
+ROLL_SANITY_CHECK_TOOL = AgentTool(name="san.roll_sanity_check", description="Roll a player's SAN check and apply success/failure sanity change directly to the room character state. If the room enables sanity habituation, pass source (the creature/phenomenon) so cumulative loss from that source is tracked and capped. Set illusion=true only when the loss comes from a hallucination, so a successful reality check's resistance can cancel it. Never add penalty dice for a phobia here; use check.roll_room_check with exposure for that.", parameters={"type": "object", "properties": {"player_name": {"type": "string"}, "san_change": {"type": "string", "description": "Success/failure losses, e.g. 0/1 or 1/1d4. Only explicit recovery uses +."}, "event_id": {"type": "string", "description": "Stable identifier for this specific fright. Reuse across retries and retellings. Give separate incidents distinct IDs."}, "source": {"type": "string", "description": "Optional. The mythos source of this SAN check (e.g. 深潜者). Used for habituation tracking when enabled."}, "illusion": {"type": "boolean", "description": "Optional. True when the Sanity loss is caused by a hallucination/illusion, which can be cancelled by a successful reality check's resistance."}}, "required": ["player_name", "san_change"]}, handler=execute_roll_sanity_check)
 ROLL_SANITY_CHECK_ALIAS_TOOL = AgentTool(name="sanity.roll_sanity_check", description=ROLL_SANITY_CHECK_TOOL.description, parameters=ROLL_SANITY_CHECK_TOOL.parameters, handler=execute_roll_sanity_check, hidden_alias=True)
 ROLL_MADNESS_TOOL = AgentTool(name="san.roll_madness", description="CoC7 madness resolution. Call this immediately whenever a player loses 5 or more SAN from one sanity roll: it makes the INT check, decides temporary/indefinite/permanent insanity, rolls 1D10 on the Bouts of Madness table, and writes the result (including any new phobia/mania) into the player's character card. Pass loss (defaults to the last SAN loss recorded by san.roll_sanity_check) and an optional cause.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name."}, "loss": {"type": "integer", "minimum": 0, "description": "SAN points lost in this single incident. Omit to use the last SAN check's loss."}, "cause": {"type": "string", "description": "What caused the madness, used for the card's madness record."}, "force": {"type": "boolean", "description": "Set true to force a madness roll even if loss is below 5 (e.g. keeper decision)."}, "bout_mode": {"type": "string", "enum": ["immediate", "summary"], "description": "Optional. immediate = 1D10 combat rounds (others present); summary = 1D10 hours (alone / montage). Defaults to immediate."}}, "required": ["player_name"]}, handler=execute_roll_madness)
 ROLL_MADNESS_ALIAS_TOOL = AgentTool(name="sanity.roll_madness", description=ROLL_MADNESS_TOOL.description, parameters=ROLL_MADNESS_TOOL.parameters, handler=execute_roll_madness, hidden_alias=True)

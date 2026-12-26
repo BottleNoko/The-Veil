@@ -88,7 +88,7 @@ def load_room_info(room_dir: Any) -> dict[str, Any]:
     return attach_view(info) if isinstance(info, dict) else {}
 
 
-def save_room_info(room_dir: Any, info: dict[str, Any]) -> None:
+def save_room_info(room_dir: Any, info: dict[str, Any], *, invitation_change=False) -> None:
     """房间 ``info.json`` 的唯一整份写入口。
 
     写入方通常先读后改再整份写回；这里在房间锁内重读磁盘，把期间被时钟推进过的
@@ -98,6 +98,12 @@ def save_room_info(room_dir: Any, info: dict[str, Any]) -> None:
 
     with room_clock.room_lock(room_dir):
         room_clock.preserve_stored_clock(room_dir, info)
+        if not invitation_change:
+            # A delayed gameplay save must never resurrect an old link or restore spent slots.
+            stored = read_json(Path(room_dir) / "info.json", default={}) or {}
+            for key in ("invite_token", "invitation"):
+                if key in stored:
+                    info[key] = stored[key]
         # 预设角色卡：房间内的一切数值变化都先落到成员的卡面上，这里在落盘前把它
         # 镜像回房间副本（``preset_characters[].sheet``）。放在唯一写入口，扣 SAN、
         # 掉 HP、技能成长这些改动点不需要各自记得同步；剧本记录永远不在这里。
@@ -501,7 +507,7 @@ def _add_pending_change(state: dict[str, Any], change: dict[str, Any]) -> dict[s
         **change,
     }
     records.insert(0, record)
-    del records[MAX_RECORDS:]
+    # Unarchived relative inventory deltas cannot be truncated like display history.
     state["pending_persist"] = True
     return record
 
@@ -1369,7 +1375,8 @@ def _pending_write_changes(member: dict[str, Any], card: dict[str, Any], state: 
     ``item_changes`` / ``pending_persist``，并转换成等价的字段级变更。
     """
     queued = pending_changes(state)
-    changes = list(queued)
+    # Relative inventory operations must replay in chronological order (gain before spend).
+    changes = list(reversed(queued))
     covered = {str(change.get("record_id")) for change in queued if change.get("record_id")}
     for record in state.get("item_changes") or []:
         if not isinstance(record, dict) or record.get("persisted"):
@@ -1381,7 +1388,10 @@ def _pending_write_changes(member: dict[str, Any], card: dict[str, Any], state: 
         if not item_name:
             continue
         kind = str(record.get("kind") or "item").lower()
-        if kind == "weapon":
+        if record.get("change") in {"移除", "消耗", "转交"}:
+            changes.append({"type": kind+"_remove", "amount": record.get("amount", 1),
+                            "name": item_name, "record_id": record.get("id")})
+        elif kind == "weapon":
             row = next(
                 (
                     item

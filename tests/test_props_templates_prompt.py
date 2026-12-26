@@ -282,11 +282,21 @@ def test_switches_on_keep_props_tools_and_directive(tmp_path, monkeypatch):
 
 def test_directive_is_prescriptive_not_permissive():
     directive = props_prompt.build_props_directive({"enabled": True}, registry.list_templates(), [])
-    assert "线索是实体文件时，用道具呈现" in directive
-    assert "你可以把线索做成实物" not in directive
-    # 一步式工具必须写进指令，否则弱模型仍然会漏掉 reveal
-    assert "props.publish" in directive
-    assert "redaction" in directive
+    # 只核对指令中的规则，不让模板描述或工具清单误满足断言。
+    rules = directive.partition(props_prompt.TEMPLATE_TABLE_HEADER)[0].split("。")
+
+    def require_rule(*terms):
+        assert any(all(term in rule for term in terms) for rule in rules), terms
+
+    require_rule("KP", "独立裁定", "是否发放", "发给谁")
+    require_rule("要求领取", "不代表", "已获得")
+    require_rule("仅提及", "未打开", "检定未成功", "无法确定收件人", "不发")
+    require_rule("已交付", "调用", "props.publish", "实际获知")
+    require_rule("to", "数字 ID", "仅明确", "全房间", "all")
+    require_rule("不得猜", "ID")
+    require_rule("不得", "公共旁白", "泄露", "私发")
+    require_rule("不该被玩家看到", "redaction")
+    require_rule("工具成功", "才算发放")
 
 
 def test_template_table_uses_manifest_field_keys():

@@ -28,6 +28,32 @@ def _find_scenario(scenarios_dir, scenario_id, scenario_version=None):
     return scenario
 
 
+def _turn_scenario(context, info):
+    """Only the immutable source is shared. Room state is read again after each action."""
+    sid, version = info.get("scenario_id"), info.get("scenario_version")
+    cache = getattr(context, "tool_state", {}).get("_scenario_reads")
+    if cache is None:
+        return _find_scenario(context.scenarios_dir, sid, version)
+    key = (str(context.scenarios_dir), str(sid), str(version))
+    if cache.get("key") != key:
+        scenario = _find_scenario(context.scenarios_dir, sid, version)
+        if not scenario:
+            return None
+        cache.clear()
+        cache.update(key=key, scenario=scenario)
+    return cache["scenario"]
+
+
+def _turn_has_map(context, info):
+    cache = getattr(context, "tool_state", {}).get("_scenario_reads")
+    if cache is not None and "map" in cache:
+        return cache["map"]
+    value = scenario_has_map_layer(context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version"))
+    if cache is not None:
+        cache["map"] = value
+    return value
+
+
 def _matches_query(value: Any, query: str) -> bool:
     if not query:
         return True
@@ -434,6 +460,7 @@ def scene_static_payload(
     scenario_version: Any = None,
     scene_id: Any = None,
     node: dict[str, Any] | None = None,
+    *, request_context=None,
 ) -> dict[str, Any] | None:
     """读取当前场景的静态层内容（摘要 + 原文），供 KP 提示词的静态前缀使用。
 
@@ -466,7 +493,10 @@ def scene_static_payload(
     if not scenarios_dir or scenario_id in (None, "") or scene_id in (None, ""):
         return None
     try:
-        scenario = _find_scenario(scenarios_dir, scenario_id, scenario_version)
+        if request_context is not None:
+            scenario = _turn_scenario(request_context, {"scenario_id": scenario_id, "scenario_version": scenario_version})
+        else:
+            scenario = _find_scenario(scenarios_dir, scenario_id, scenario_version)
     except (OSError, ValueError):
         return None
     if not scenario:
@@ -549,9 +579,18 @@ def scene_static_payload(
     )
 
 
+def _current_scene_info(context, info):
+    if not getattr(context, "tool_state", {}).get("graph_enabled"):
+        return info
+    location = (context.room_state().get("narrative") or {}).get("location")
+    if not location:
+        return info
+    return {**info, "active_scene_id": location, "active_scene_title": None}
+
+
 def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
-    info = context.room_info()
-    scenario = _find_scenario(context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version"))
+    info = _current_scene_info(context, context.room_info())
+    scenario = _turn_scenario(context, info)
     if not scenario:
         return {"scenario": None, "matches": [], "message": "current room scenario was not found"}
 
@@ -559,27 +598,56 @@ def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[s
     scene_id = str(arguments.get("scene_id") or "").strip()
     module_type = str(arguments.get("module_type") or "").strip().lower()
     max_items = max(1, min(20, int(arguments.get("max_items") or 5)))
-    map_layer = scenario_has_map_layer(
-        context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version")
-    )
+    map_layer = _turn_has_map(context, info)
 
-    candidates = []
+    # Scene and module IDs are both shown in the manifest. An explicit ID takes
+    # precedence over optional search terms, which often paraphrase the text.
+    compact = "_scenario_reads" in getattr(context, "tool_state", {})
+    words = query.casefold().split()
+    ranked = []
     for module in _scenario_modules(scenario):
-        if scene_id and str(module.get("scene_id") or module.get("id")) != scene_id:
+        if scene_id and scene_id not in (str(module.get("scene_id") or ""), str(module.get("id") or "")):
             continue
         if module_type and _module_type(module) != module_type:
             continue
-        if _matches_query(
-            {
-                "title": module.get("title"),
-                "summary": module.get("summary") or module.get("marker"),
-                "content": module.get("content"),
-                "code": module.get("code"),
-                "module_type": module.get("module_type"),
-            },
-            query,
-        ):
-            candidates.append(_summarize_module(module, include_content=False))
+        text = " ".join(str(module.get(k) or "") for k in
+                        ("title", "summary", "marker", "content", "code", "module_type")).casefold()
+        score = sum(word in text for word in words)
+        if words and not score and not scene_id:
+            continue
+        ranked.append((score, module))
+    ranked.sort(key=lambda pair: -pair[0])
+    candidates = []
+    for _, module in ranked[:max_items]:
+        item = _summarize_module(module, include_content=False)
+        if compact:
+            item["summary"] = str(item.get("summary") or "")[:240]
+            if len(ranked) == 1 and module.get("send_to_ai") is not False:
+                body = str(module.get("content") or "")
+                if map_layer:
+                    body = redact_map_text(body)
+                item["excerpt"] = body[:1400]
+                if len(body) > 1400:
+                    item["next_offset"] = 1400
+        candidates.append(item)
+
+    if compact:
+        # The complete index is already in the static prompt. Never let it
+        # displace the answer when the provider's tool result limit is applied.
+        result = {"matches": candidates, "active_scene_id": info.get("active_scene_id")}
+        if not candidates:
+            result["hint"] = "未命中。请按静态目录中的正确编号定位，勿反复改写同一搜索。"
+        elif not scene_id or len(ranked) != 1:
+            result["hint"] = "需要原文时直接按 id 调 room.get_scenario_module，无需再查目录。"
+        trigger_scene = scene_id
+        if scene_id and ranked:
+            trigger_scene = str(ranked[0][1].get("scene_id") or scene_id)
+        result["triggers"] = [
+            public_trigger_item(t) if map_layer else t
+            for t in iter_scenario_trigger_catalog(scenario, scene_id=trigger_scene or None)
+            if isinstance(t, dict)
+        ]
+        return result
 
     return {
         "scenario": {
@@ -605,14 +673,18 @@ def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[s
 
 def get_room_scenario_module(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     info = context.room_info()
-    scenario = _find_scenario(context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version"))
+    scenario = _turn_scenario(context, info)
     if not scenario:
         return {"error": "current room scenario was not found"}
 
     module_id = str(arguments.get("module_id") or arguments.get("id") or "").strip()
     module_type = str(arguments.get("module_type") or "").strip().lower() or None
     scene_id = str(arguments.get("scene_id") or "").strip() or None
-    module = _find_module(scenario, module_id=module_id or None, module_type=module_type, scene_id=scene_id)
+    # A type hint must not select the first scene before the requested ID.
+    module = _find_module(scenario, module_id=module_id or None,
+                          module_type=None if (module_id or scene_id) else module_type, scene_id=scene_id)
+    if not module and scene_id and not module_id:
+        module = _find_module(scenario, module_id=scene_id)
     if not module:
         return {"error": "scenario module was not found"}
 
@@ -621,20 +693,26 @@ def get_room_scenario_module(arguments: dict[str, Any], context: Any) -> dict[st
     # Provide a bounded, pageable excerpt while retaining all structured fields.
     offset = max(0, int(arguments.get("offset") or 0))
     max_chars = max(1000, min(8000, int(arguments.get("max_chars") or 5000)))
-    map_layer = scenario_has_map_layer(
-        context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version")
-    )
+    map_layer = _turn_has_map(context, info)
     content = redact_map_text(str(module.get("content") or "")) if map_layer else str(module.get("content") or "")
     payload_source = {key: value for key, value in module.items() if key != "content"}
     if map_layer:
         payload_source = strip_trigger_asset_fields(strip_map_fields(payload_source))
-    module_payload = payload_source
+    if "_scenario_reads" in getattr(context, "tool_state", {}):
+        # Keep paging metadata and the actual page ahead of verbose extra fields.
+        max_chars = min(max_chars, 2600)
+        module_payload = {"id": module.get("id"), "title": module.get("title")}
+    else:
+        module_payload = payload_source
     module_payload["content"] = content[offset : offset + max_chars]
     module_payload["content_offset"] = offset
     module_payload["content_length"] = len(content)
     module_payload["content_truncated"] = offset + max_chars < len(content)
     if module_payload["content_truncated"]:
         module_payload["next_offset"] = offset + max_chars
+    if module_payload is not payload_source:
+        for key, value in payload_source.items():
+            module_payload.setdefault(key, value)
 
     return {
         "scenario": {
@@ -655,7 +733,7 @@ def activate_scenario_scene(arguments: dict[str, Any], context: Any) -> dict[str
     if not context.room_dir:
         return {"error": "room context is required"}
     info = context.room_info()
-    scenario = _find_scenario(context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version"))
+    scenario = _turn_scenario(context, info)
     if not scenario:
         return {"error": "current room scenario was not found"}
     scene_id = str(arguments.get("scene_id") or arguments.get("module_id") or "").strip()
@@ -665,11 +743,20 @@ def activate_scenario_scene(arguments: dict[str, Any], context: Any) -> dict[str
     # model calls from chat must be backed by an explicit transition request.
     if getattr(context, "request_content", "") and not getattr(context, "tool_state", {}).get("allow_scene_transition"):
         return {"error": "scene transition requires an explicit player transition"}
-    if getattr(context, "request_content", "") and getattr(context, "tool_state", {}).get("allow_scene_transition"):
-        context.tool_state["scene_transition_verified"] = True
     module = _find_module(scenario, scene_id=scene_id, module_id=scene_id)
     if not module or _module_type(module) not in {"scene", "ending"}:
         return {"error": "scene_id is not present in the bound scenario", "scene_id": scene_id}
+    active = load_room_state(context.room_dir).get("active_scene_id") or info.get("active_scene_id")
+    if active and str(active) in (str(module.get("scene_id")), str(module.get("id"))):
+        if getattr(context, "tool_state", {}).get("kp_route"):
+            context.tool_state["kp_move_failed"] = True
+        return {"activated": False, "already_here": True, "active_scene_id": active}
+    from trpg_server.agents.kp_continuity import move_error
+    denied = move_error(context, [scene_id, module.get("title")])
+    if denied:
+        return denied
+    if context.tool_state.get("kp_route") and context.tool_state.get("graph_enabled"):
+        return {"error": "图谱房间请使用地点移动工具校验路径，不得用章节切换代替移动。"}
     info["active_scene_id"] = str(module.get("scene_id") or module.get("id"))
     info["active_scene_title"] = module.get("title")
     from trpg_server import room_rules
@@ -682,6 +769,10 @@ def activate_scenario_scene(arguments: dict[str, Any], context: Any) -> dict[str
     if str(state.get("active_scene_id") or "") != info["active_scene_id"]:
         state["active_scene_id"] = info["active_scene_id"]
         save_room_state(context.room_dir, state)
+    if getattr(context, "request_content", "") and context.tool_state.get("allow_scene_transition"):
+        context.tool_state["scene_transition_verified"] = True
+        if context.tool_state.get("kp_route"):
+            context.tool_state["kp_moved"] = True
     context.tool_state["active_scene_id"] = info["active_scene_id"]
     return {"activated": True, "active_scene_id": info["active_scene_id"],
             "module": _summarize_module(module, include_content=False)}
@@ -806,8 +897,8 @@ def _active_chase_snapshot(context: Any) -> dict[str, Any] | None:
 
 
 def get_room_snapshot(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
-    info = context.room_info()
-    scenario = _find_scenario(context.scenarios_dir, info.get("scenario_id"), info.get("scenario_version"))
+    info = _current_scene_info(context, context.room_info())
+    scenario = _turn_scenario(context, info)
     characters = get_room_character_cards(
         {"include_inactive": bool(arguments.get("include_inactive", False))},
         context,
@@ -853,7 +944,7 @@ GET_ROOM_SNAPSHOT_TOOL = AgentTool(
 
 GET_SCENARIO_CONTEXT_TOOL = AgentTool(
     name="room.get_scenario_context",
-    description="Load scenario module summaries for the current room, including scenes, endings, NPCs, monsters, and custom modules.",
+    description="Search missing scenario facts only. Use the existing scene card first. Supply scene_id OR space-separated keywords. For known module IDs read room.get_scenario_module directly. Do not repeat a successful lookup.",
     parameters={
         "type": "object",
         "properties": {

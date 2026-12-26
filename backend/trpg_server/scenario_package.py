@@ -40,6 +40,7 @@ from typing import Any, Callable, Iterable, Mapping
 from trpg_server.agents.narrative.model import SCHEMA_VERSION as NARRATIVE_MODEL_VERSION
 from trpg_server.agents.narrative.model import NarrativeBundle
 from trpg_server.agents.narrative.repair import repair_bundle
+from trpg_server.agents.narrative.layout import apply_layout
 from trpg_server.json_store import read_json
 from trpg_server.preset_characters import PRESET_CHARACTERS_KEY, normalize_preset_characters
 from trpg_server.security import safe_join
@@ -561,6 +562,9 @@ def prepare_package_scenario(
         normalized = rewrite_inbound_assets(dict(package.narrative), storage_name, path_list)
         bundle = NarrativeBundle.from_dict(normalized)
         repair = repair_bundle(bundle)
+        # 离线拆本包可能没有可视化坐标。只为完全未排版的图谱布局，保留作者原有位置。
+        if bundle.nodes and not any(node.layout for node in bundle.nodes):
+            apply_layout(bundle)
         bundle.scenario_id = str(script_id)
         bundle.scenario_version = scenario["scenario_version"]
         bundle.meta = {

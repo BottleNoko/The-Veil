@@ -28,7 +28,7 @@ interface RulesetWorkspaceSpec {
     left_rail: RulesetLeftRailSpec;
     panels: Record<string, string>;
     priority: number;
-    detail: Record<string, unknown>;
+    detail: Record<string, unknown> & { optional_canvas?: RulesetWorkspaceSpec };
 }
 
 interface RulesetWorkspaceRow {

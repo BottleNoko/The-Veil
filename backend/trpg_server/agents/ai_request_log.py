@@ -48,7 +48,7 @@ RETENTION_MAX_DAYS = 30
 # （循环报错、超大剧本导入）才会触顶，那时停写比把磁盘写满更重要。
 MAX_DAILY_BYTES = 200 * 1024 * 1024
 
-# 凭据类字段整值替换成该掩码；正文（messages/choices/工具结果）一律原样。
+# 凭据和涉及私人检定的请求正文均不留原文。
 REDACTED = "<redacted>"
 # ``headers`` 不在 ``secret_keys`` 的后缀清单里（它不是「密钥」而是「装密钥的容器」），
 # 但整个头字典里通常只有 Authorization，直接整块打码最安全。
@@ -320,6 +320,22 @@ def build_record(
     }
     for key, value in extra.items():
         record.setdefault(key, value)
+    # The provider can echo a private observation in reasoning, plain text, or
+    # serialized function arguments. Keep usage metrics but discard the entire
+    # exchange, not just parsed argument fields. Tool definitions are not calls.
+    def contains_private_call(value):
+        if isinstance(value, dict):
+            return any(contains_private_call(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(contains_private_call(v) for v in value)
+        return isinstance(value, str) and ("investigator_private_intel" in value or "investigator.private_intel" in value)
+
+    messages = payload.get("messages", []) if isinstance(payload, dict) else []
+    history = [m for m in messages or [] if isinstance(m, dict) and m.get("role") in ("assistant", "tool")]
+    if contains_private_call((data, raw_text, history, error)):
+        for field in ("payload", "raw_text", "data", "error"):
+            if record[field] is not None:
+                record[field] = REDACTED
     return record
 
 

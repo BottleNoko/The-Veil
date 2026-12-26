@@ -141,21 +141,6 @@ def _conditions_text(entry: Mapping[str, Any]) -> str:
     return "，".join(parts)
 
 
-def _known_clue_labels(narrative: Mapping[str, Any], bundle: NarrativeBundle | None) -> list[str]:
-    labels: list[str] = []
-    revealed = [str(item) for item in narrative.get("revealed_clues") or [] if str(item)]
-    pc_clues = narrative.get("pc_known_clues") or {}
-    if isinstance(pc_clues, Mapping) and pc_clues:
-        for pc_id, clues in pc_clues.items():
-            for clue_id in clues or []:
-                label = _node_title(bundle, str(clue_id))
-                if label and label not in labels:
-                    labels.append(label)
-    else:
-        labels = [_node_title(bundle, clue_id) for clue_id in revealed]
-    return [label for label in dict.fromkeys(labels) if label]
-
-
 def render_state_summary(
     narrative: Mapping[str, Any] | None,
     bundle: NarrativeBundle | None = None,
@@ -164,6 +149,8 @@ def render_state_summary(
     area: str | None = None,
     poi: str | None = None,
     nearby: tuple[str, ...] | list[str] = (),
+    show_exits: bool = True,
+    show_attendance: bool = True,
 ) -> str:
     """渲染每轮注入的状态摘要；无位置且无回合时返回空串。
 
@@ -193,7 +180,7 @@ def render_state_summary(
     pc_state = state.get("pc_state") if isinstance(state.get("pc_state"), Mapping) else {}
     party_locations = state.get("party_locations") if isinstance(state.get("party_locations"), Mapping) else {}
     party_split = bool(state.get("party_split")) and len(set(party_locations.values())) > 1
-    if party_split:
+    if party_split and show_attendance:
         members: list[str] = []
         for pc_id, pc_location in list(party_locations.items())[:3]:
             name = _pc_name(str(pc_id), pc_state.get(pc_id))
@@ -217,14 +204,19 @@ def render_state_summary(
     if inventory:
         lines.append("背包：" + "、".join(inventory[:8]))
 
-    clues = _known_clue_labels(state, bundle)
+    # Individual discoveries are also indexed in revealed_clues. Do not
+    # present their union as common party knowledge.
+    owners: dict[str, list[str]] = {}
+    for pc_id, ids in (state.get("pc_known_clues") or {}).items():
+        for clue_id in ids or []:
+            owners.setdefault(str(clue_id), []).append(_pc_name(str(pc_id), pc_state.get(pc_id)))
+    clues = []
+    for key in dict.fromkeys([*owners, *(str(k) for k in state.get("revealed_clues") or [])]):
+        label = _node_title(bundle, key)
+        if label:
+            clues.append(label + ("（仅" + "、".join(owners[key]) + "）" if key in owners else ""))
     if clues:
-        suffix = ""
-        pc_known = state.get("pc_known_clues")
-        if isinstance(pc_known, Mapping) and len(pc_known) == 1:
-            pc_id = next(iter(pc_known))
-            suffix = f"（仅{_pc_name(str(pc_id), pc_state.get(pc_id))}）"
-        lines.append("已知线索：" + "、".join(clues[:6]) + suffix)
+        lines.append("已知线索：" + "、".join(clues[:6]))
 
     npc_state = state.get("npc_state") if isinstance(state.get("npc_state"), Mapping) else {}
     present = [
@@ -234,10 +226,10 @@ def render_state_summary(
         and _text(entry.get("location")) == location
         and entry.get("visible", True)
     ]
-    if present:
+    if present and show_attendance:
         lines.append("在场：" + "、".join(present[:4]))
 
-    if bundle is not None and location:
+    if show_exits and bundle is not None and location:
         exits = _exit_entries(bundle, state, location)
         if area:
             from trpg_server.agents.narrative import mapgraph
@@ -299,7 +291,7 @@ def render_state_summary(
                 if labels:
                     lines.append("附近：" + "、".join(labels))
             # 地图房间未分队时也给出「同在此处」，让 KP 知道队友仍在当前图。
-            if party_locations and not party_split:
+            if party_locations and not party_split and show_attendance:
                 names: list[str] = []
                 for pc_id in list(party_locations)[:4]:
                     name = _pc_name(str(pc_id), pc_state.get(pc_id))

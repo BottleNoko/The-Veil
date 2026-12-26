@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "investigator-book",
+  "name": "调查员手册",
+  "description": "聊天框右上角的抽拉书签。查看本人角色卡和状态、快速技能检定、接收 KP 发放的资料、查看随身物品、摘录证据、同步私人笔记和草稿、主动分享证据。",
+  "author": "帷幕",
+  "version": "0.8.0",
+  "api_version": 1,
+  "code":{"entry":"entry.py"},
+  "capabilities": {
+    "http_blueprints":{"module":"entry.py","blueprints":["bp"]},
+    "ui": {"api_version":1,"slots":[{"id":"investigator-book-shell","slot":"app.shell","title_i18n":"investigator_book.title","priority":85,"layout":{"desktop":"overlay"},"permissions":[],"mount":"mountBook"}]},
+    "frontend_assets":[{"path":"ui/book.css","type":"style"},{"path":"ui/book.js","type":"script"}]
+  }
+}

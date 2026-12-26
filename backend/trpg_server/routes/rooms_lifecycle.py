@@ -1,6 +1,8 @@
 """房间生命周期路由：创建/加入/查询/场景切换/删除/归档/邀请令牌。"""
 from typing import Any
 
+from trpg_server import invitations
+from trpg_server.room_rules import save_room_info
 from flask import current_app
 from flask import request
 from flask import session
@@ -78,7 +80,7 @@ from trpg_server.room_ops.views import (
     _room_visibility,
     _scenario_finished,
 )
-from trpg_server.room_ops.visibility import visible_messages
+from trpg_server.room_ops.visibility import room_chat_payload
 from trpg_server.room_usage import load_room_usage
 from trpg_server.ruleset import RulesetSelectionError
 from trpg_server.ruleset import builtin_registry
@@ -98,7 +100,7 @@ def list_rooms():
     for room_dir in _iter_room_dirs():
         info = _read_room(room_dir)
         # 公开房间展示给所有玩家；私人房间仅成员可访问。
-        if _can_access(info) or (_room_visibility(info) == ROOM_VISIBILITY_PUBLIC and not info.get("archived")):
+        if _can_access(info) or (not invitations.enabled() and _room_visibility(info) == ROOM_VISIBILITY_PUBLIC and not info.get("archived")):
             summary = _room_summary(info)
             usage = _room_usage_for(info, room_dir)
             if usage is not None:
@@ -194,6 +196,7 @@ def create_room():
         "room_code": _new_room_code(),
         # 可轮换的邀请令牌：邀请链接/二维码用它生成，刷新后旧链接立即失效。
         "invite_token": _new_invite_token(),
+        **({"invitation": invitations.invitation()} if invitations.enabled() else {}),
         # 模式能力位：room_mode 负责展示与预设，两个布尔/枚举位负责实际校验。
         "room_mode": room_mode,
         "ai_kp_enabled": preset["ai_kp_enabled"],
@@ -267,6 +270,9 @@ def create_room():
     data = _room_summary(info)
     data["messages"] = []
     data["usage"] = load_room_usage(room_dir, str(room_id))
+    if info.get("ai_kp_enabled", True) and room_mode != "manual":
+        from trpg_server.agents.fish import prepare_room
+        prepare_room()
     return success_response(data, "Room created successfully", 201)
 
 @bp.route("/api/rooms/spectate", methods=["POST"])
@@ -283,7 +289,7 @@ def spectate_room_by_code():
         return error_response("Room not found", 404, "Room not found")
     return success_response(_invisible_room_view(room_dir, info), "Room spectated successfully")
 
-@bp.route("/api/rooms/lookup", methods=["GET"])
+@bp.route("/api/rooms/lookup", methods=["GET", "POST"])
 def lookup_room_by_code():
     """按房间码/邀请令牌查询最小的房间信息。
 
@@ -294,10 +300,17 @@ def lookup_room_by_code():
     if login_error:
         return login_error
     invite_token = str(request.args.get("invite_token") or "").strip()
-    if invite_token:
+    if request.method == "POST":
+        room_dir, info = invitations.numbered_room(request.get_json(silent=True) or {})
+        if not room_dir:
+            return error_response("房间号或密码无效、邀请已失效或尝试过于频繁。", 403)
+    elif invite_token:
         room_dir, info = _find_room_by_invite_token(invite_token)
     else:
         room_dir, info = _find_room_by_code(request.args.get("code"))
+        if invitations.enabled() and not _is_elevated() and not _find_member(
+                info or {}, user_id=session["user_id"], active_only=True):
+            return invitations.invalid()
     if not room_dir:
         return error_response("Room not found", 404, "Room not found")
     mode = normalize_room_mode(info)
@@ -330,6 +343,11 @@ def join_room_by_code():
                 404,
                 "Invite link is invalid or has expired",
             )
+    elif invitations.enabled() and len(str(data.get("room_code") or "").strip()) == 6:
+        room_dir, info = invitations.numbered_room(data)
+        if not room_dir or not info.get("invite_token"):
+            return invitations.invalid()
+        invite_token = info["invite_token"]
     else:
         room_dir, info = _find_room_by_code(data.get("room_code"))
         if not room_dir:
@@ -344,6 +362,14 @@ def join_room_by_code():
         # 老房间（本功能上线前建的）在首次进房时补一份预设卡副本，不需要迁移脚本。
         presets_initialized = ensure_room_presets(info)
         member = _find_member(info, user_id=user_id)
+        new_member = not member or not _is_active_member(member)
+        if invitations.enabled() and new_member:
+            if invite_token and (info.get("invite_token") != invite_token or not invitations.valid(info)):
+                return invitations.invalid()
+            if not invite_token and not _is_elevated():
+                return invitations.invalid()
+            if invite_token:
+                invitations.consume(info)
         will_bind_card = bool(character_card) and (
             member is None or not _is_active_member(member) or not member.get("character_card")
         )
@@ -379,7 +405,7 @@ def join_room_by_code():
             # 已在房间里且无需绑卡：重复加入保持幂等，不写盘也不报冲突。
             changed = False
         if changed:
-            _write_room(room_dir, info)
+            save_room_info(room_dir, info, invitation_change=invitations.enabled() and new_member)
     if rebound:
         # 重进房间/补绑卡会重设 ``character_state``（效果清空）：棋子光源在锁外
         # 跟着熄，别把上一条命的光留到下一次战斗落盘。
@@ -396,7 +422,7 @@ def join_room_by_code():
         房间名=info.get("name"),
     )
     data = _room_summary(info)
-    data["messages"] = visible_messages(room_dir, info, user_id)
+    data.update(room_chat_payload(room_dir, info, user_id))
     usage = _room_usage_for(info, room_dir)
     if usage is not None:
         data["usage"] = usage
@@ -415,9 +441,15 @@ def get_room_invite_token(room_id):
     if not _can_access(info):
         return _denied(room_id)
 
-    token = _ensure_invite_token(room_dir, info)
+    with card_binding_lock():
+        info = _read_room(room_dir)
+        if invitations.enabled() and not _can_manage(info):
+            return _denied(room_id)
+        if invitations.enabled() and not info.get("invite_token"):
+            info["invitation"] = invitations.invitation()
+        token = _ensure_invite_token(room_dir, info)
     return success_response(
-        {"invite_token": token, "can_rotate": _can_manage(info)},
+        {"invite_token": token, "can_rotate": _can_manage(info), "policy": invitations.public_policy(info)},
         "Invite token loaded successfully",
     )
 
@@ -434,9 +466,24 @@ def rotate_room_invite_token(room_id):
     if not _can_manage(info):
         return _denied(room_id)
 
-    token = _new_invite_token()
-    info["invite_token"] = token
-    _write_room(room_dir, info)
+    data = request.get_json(silent=True) or {}
+    with card_binding_lock():
+        info = _read_room(room_dir)
+        if not _can_manage(info):
+            return _denied(room_id)
+        if invitations.enabled():
+            days, limit = data.get("days", 7), data.get("limit", 5)
+            if type(days) is not int or type(limit) is not int or not (0 <= days <= 365 and 0 <= limit <= 1000):
+                return error_response("请检查邀请期限和人数。", 400)
+            info["invitation"] = invitations.invitation(days, limit)
+            if data.get("enable_number") is True:
+                password = data.get("room_password", "")
+                if not isinstance(password, str) or (password and not 4 <= len(password.strip()) <= 64):
+                    return error_response("房间密码请填 4 至 64 个字符，或留空。", 400)
+                invitations.enable_number(info["invitation"], password.strip())
+        token = _new_invite_token()
+        info["invite_token"] = token
+        save_room_info(room_dir, info, invitation_change=True)
     log_room_event(
         room_dir,
         user_action_text(session.get("username"), "刷新了房间邀请链接"),
@@ -447,7 +494,7 @@ def rotate_room_invite_token(room_id):
         房间码=info.get("room_code"),
         房间名=info.get("name"),
     )
-    return success_response({"invite_token": token}, "Invite link refreshed successfully")
+    return success_response({"invite_token": token, "policy": invitations.public_policy(info)}, "Invite link refreshed successfully")
 
 @bp.route("/api/rooms/<room_id>", methods=["GET"])
 def get_room(room_id):
@@ -462,7 +509,7 @@ def get_room(room_id):
         return _denied(room_id)
 
     data = _room_summary(info)
-    data["messages"] = visible_messages(room_dir, info, session.get("user_id"))
+    data.update(room_chat_payload(room_dir, info, session.get("user_id")))
     usage = _room_usage_for(info, room_dir)
     if usage is not None:
         data["usage"] = usage
@@ -929,4 +976,11 @@ def get_room_archive(room_id):
         return error_response("Room archive not found", 404, "Room archive not found")
     if not _archive_visible(archive):
         return _denied(room_id)
+    if isinstance(archive.get("ai_history"), list):
+        # Private map observations stay in the server-side archive, including on
+        # completed campaigns. Keep the player-facing transcript unchanged.
+        archive["ai_history"] = [
+            {key: value for key, value in entry.items() if key != "dialogue_state"}
+            if isinstance(entry, dict) else entry for entry in archive["ai_history"]
+        ]
     return success_response(archive, "Room archive loaded successfully")

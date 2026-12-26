@@ -308,12 +308,23 @@ interface Window {
                     return;
                 }
                 try {
-                    await api().reveal(roomId, entry.id, {
+                    const result = await api().reveal(roomId, entry.id, {
                         ...(all ? { all: true } : { to }),
                         message: t("prop.reveal.message", "递来一件道具：{title}", { title: entry.title }),
                     });
                     instance.hide();
-                    global.showNotification?.(t("prop.reveal.success", "已发给玩家。"), "success");
+                    const skipped = result.skipped_recipients || [];
+                    if (skipped.length) {
+                        const names = skipped.map((id) =>
+                            members.find((member) => String(member.user_id) === String(id))?.username || "ID " + id,
+                        ).join("、");
+                        global.showNotification?.(
+                            t("prop.reveal.partial", "已发给有效成员。" + names + " 不在房间内，未收到道具。", { names }),
+                            "warning",
+                        );
+                    } else {
+                        global.showNotification?.(t("prop.reveal.success", "已发给玩家。"), "success");
+                    }
                     await refresh();
                 } catch (error) {
                     notifyError(error);

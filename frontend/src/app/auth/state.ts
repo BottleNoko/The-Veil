@@ -17,6 +17,7 @@ namespace AuthModule {
         user_id: number;
         username: string;
         role: string;
+        access?: "PLAYER" | "HOST" | "SPECTATOR";
         email?: string;
         avatar?: string;
         nickname?: string;
@@ -37,6 +38,15 @@ namespace AuthModule {
 
     export function setCurrentUser(user: CurrentUser | null): void {
         window.currentUser = user;
+        const limited = user?.role === "USER" && user.access && user.access !== "HOST";
+        for (const id of ["createSave", "createScenario", "importScenarioEntry", "scenarioBatchToggle"]) {
+            document.getElementById(id)?.toggleAttribute("hidden", !!limited);
+        }
+        if (user?.access) {
+            for (const id of ["joinRoom", "roomCodeInput"]) {
+                document.getElementById(id)?.removeAttribute("hidden");
+            }
+        }
         const name = document.getElementById("userName");
         const avatar = document.querySelector<HTMLImageElement>(".user-avatar img");
         const cardName = document.getElementById("userCardName");
@@ -52,10 +62,10 @@ namespace AuthModule {
         const homePresenceDot = document.getElementById("personalHomePresenceDot");
         const presenceButtonLabel = document.querySelector<HTMLElement>("#presence-menu-button .presence-current-label");
         if (user) {
-            if (name) name.textContent = user.username;
+            if (name) name.textContent = user.nickname || user.username;
             if (avatar) avatar.src = TrpgAvatar.resolveAvatarSrc(user.username, user.avatar);
-            if (cardName) cardName.textContent = user.username;
-            if (cardRole) cardRole.textContent = user.role || "USER";
+            if (cardName) cardName.textContent = user.nickname || user.username;
+            if (cardRole) cardRole.textContent = user.role === "USER" && user.access ? ({HOST:"主持人", PLAYER:"玩家", SPECTATOR:"旁观者"})[user.access] : user.role;
             if (cardImpersonation) cardImpersonation.hidden = !user.impersonation_mode;
             if (cardImpersonationText) {
                 cardImpersonationText.textContent = user.impersonation_mode
@@ -97,8 +107,7 @@ namespace AuthModule {
         window.refreshScenarioManagement?.();
         // 未登录时标记 body，供剧本/角色卡页的「登录后可创建」提示条显隐（CSS 控制）。
         document.body.classList.toggle("is-guest", !user);
-        // 骰子贴图库依赖管理员角色；启动时用户信息尚未恢复，登录/会话恢复后再初始化。
-        if (user && (user.role === "ADMIN" || user.role === "OWNER")) {
+        if (user && document.querySelector("#settings.active #play-settings-content.active")) {
             window.TrpgAdminDiceTextures?.init();
         }
         // 放在最后派发：监听方（如设置页深链接）需要看到已完成角色同步的导航状态，

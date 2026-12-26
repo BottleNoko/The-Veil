@@ -409,11 +409,27 @@ def _apply_move(narrative: dict[str, Any], event: Mapping[str, Any], turn: int) 
     narrative["clock"] = clock
 
     actor = str(event.get("actor") or "").strip()
-    if actor:
-        party = dict(narrative.get("party_locations") or {})
-        party[actor] = target
-        narrative["party_locations"] = party
-        narrative["party_split"] = len(set(party.values())) > 1
+    party = dict(narrative.get("party_locations") or {})
+    for pc in event.get("roster") or []:
+        party.setdefault(str(pc), source)
+    actors = set(event.get("actors") or ([actor] if actor else []))
+    for entry in (narrative.get("npc_state") or {}).values():
+        follows = entry.get("following")
+        if follows and entry.get("location") == source and (not actors or follows in actors):
+            entry["location"] = target
+    if actors:
+        for pc in actors:
+            if party.get(pc, source) == source:
+                party[pc] = target
+    else:
+        # Group move: update only those at the origin. Preserve actual splits.
+        party = {pc: target if loc == source else loc
+                 for pc, loc in party.items()}
+    narrative["party_locations"] = party
+    narrative["party_split"] = len(set(party.values())) > 1
+    if narrative.get("free_actions"):
+        from trpg_server.agents.kp_consequence import clear_departed
+        clear_departed(narrative)
 
 
 def _apply_clue(narrative: dict[str, Any], event: Mapping[str, Any]) -> None:
@@ -492,9 +508,11 @@ def _apply_attitude(narrative: dict[str, Any], event: Mapping[str, Any]) -> None
     else:
         value = _as_int(entry.get("attitude"), 0) + _as_int(event.get("delta"), 0)
     entry["attitude"] = value
-    if "location" in event:
+    if "location" in event and not entry.get("restrained_by"):
         entry["location"] = str(event.get("location") or "").strip() or None
-    if "visible" in event:
+    if "following" in event and not entry.get("restrained_by"):
+        entry["following"] = event["following"] or None
+    if "visible" in event and not entry.get("restrained_by"):
         entry["visible"] = _as_bool(event.get("visible"), True)
     if "known_clues" in event:
         entry["known_clues"] = list(dict.fromkeys(
@@ -564,7 +582,13 @@ def apply_to_narrative(narrative: Mapping[str, Any], event: Mapping[str, Any]) -
         state["clock"] = clock
 
     kind = str(event.get("kind") or "").strip().lower()
-    if kind == "move":
+    if kind == "dialogue" and event.get("source") == "system" and isinstance(event.get("story_time"), Mapping):
+        # Informational story time only. Rule clocks and scene triggers are independent.
+        for key in ("story_day", "in_game_time", "story_minutes"):
+            if key in event["story_time"]:
+                clock[key] = event["story_time"][key]
+        state["clock"] = clock
+    elif kind == "move":
         _apply_move(state, event, turn)
     elif kind == "clue":
         _apply_clue(state, event)
@@ -580,6 +604,12 @@ def apply_to_narrative(narrative: Mapping[str, Any], event: Mapping[str, Any]) -
         _apply_item(state, event)
     elif kind == "attitude":
         _apply_attitude(state, event)
+    elif kind == "action" and event.get("source") == "system" and event.get("consequence"):
+        from trpg_server.agents.kp_consequence import apply_consequence
+        apply_consequence(state, event)
+    elif kind == "world_plan" and event.get("source") == "system":
+        from trpg_server.agents.kp_world import project_plan
+        project_plan(state, event)
     elif kind == "visited_object":
         object_id = str(event.get("object_id") or "").strip()
         if object_id:
@@ -638,6 +668,9 @@ def apply_to_narrative(narrative: Mapping[str, Any], event: Mapping[str, Any]) -
         patch = event.get("patch")
         if isinstance(patch, Mapping):
             state.update({str(key): value for key, value in patch.items()})
+    if state.get("world_plans") and kind in ("attitude", "flag", "action", "item", "state_patch", "world_plan"):
+        from trpg_server.agents.kp_world import interrupt
+        interrupt(state)
     return state
 
 

@@ -120,6 +120,7 @@ interface PropDraftResult {
 
 interface PropRevealResult {
     prop: PropSpec;
+    skipped_recipients?: number[];
     message?: ChatMessage;
 }
 

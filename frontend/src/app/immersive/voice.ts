@@ -1,5 +1,5 @@
 /**
- * AI 对话语音配音播放器（system / local 双引擎）。
+ * AI 对话语音配音播放器（system / local / cloud）。
  *
  * - ``system``：浏览器 Web Speech（默认、无外部依赖）；
  * - ``local``：向 ``/api/voice/synthesize`` 按片段拉取真实 WAV 播放，
@@ -43,6 +43,7 @@ namespace TrpgVoiceModule {
     let unlocked = false;
     let voices: SpeechSynthesisVoice[] = [];
     let active: ActivePlayback | null = null;
+    let breathTimer: number | null = null;
     let queued: PlaybackTask[] = [];
     let pendingBlocked: PlaybackTask | null = null;
     let activeUtterance: SpeechSynthesisUtterance | null = null;
@@ -164,6 +165,11 @@ namespace TrpgVoiceModule {
         const candidates = zhVoices();
         if (!candidates.length) {
             return { voice: null, reason: "no_zh_voice" };
+        }
+        // Safari exposes Meijia as a separate Mandarin voice from Tingting.
+        if (segment.profile_id === "narrator") {
+            const narrator = candidates.find(v => /Meijia|美佳/i.test(v.name));
+            if (narrator) return { voice: narrator, reason: "" };
         }
         const preferred = Array.isArray(segment.preferred_voices) ? segment.preferred_voices : [];
         for (const token of preferred) {
@@ -325,6 +331,7 @@ namespace TrpgVoiceModule {
             const id = String(segment.speaker_id || "").trim().toLowerCase();
             return !muted.has(name) && !muted.has(id);
         });
+        if (visible.some(segment => segment.narration_ticket)) return visible;
         return repairMidWordSegments(visible, Number(payload.settings?.max_segment_chars) || 60);
     }
 
@@ -371,6 +378,7 @@ namespace TrpgVoiceModule {
 
     function finish(status: VoicePlaybackStatus = "ready", reason = ""): void {
         const finished = active;
+        if (status !== "ready" && finished?.payload === early) early = null;
         if (finished) {
             reportPlayback(status === "ready" ? "ended" : status, finished, finished.segments[finished.segments.length - 1], finished.segments.length, reason);
         }
@@ -408,6 +416,10 @@ namespace TrpgVoiceModule {
     }
 
     function cleanupAudio(preservePrefetch = false): void {
+        if (breathTimer !== null) {
+            window.clearTimeout(breathTimer);
+            breathTimer = null;
+        }
         try {
             activeAbort?.abort();
         } catch {
@@ -439,7 +451,7 @@ namespace TrpgVoiceModule {
         }
     }
 
-    function fetchLocalSegmentBlob(
+    async function fetchLocalSegmentBlob(
         task: ActivePlayback,
         segment: VoiceSegmentPayload,
         controller: AbortController,
@@ -455,24 +467,40 @@ namespace TrpgVoiceModule {
             turn: task.payload.turn || 0,
             text: String(segment.text || ""),
             profile_id: segment.profile_id || "narrator",
+            narration_ticket: segment.narration_ticket,
             sid: segment.speaker_sid,
             speaker: segment.display_name || "",
             speed: Number(speedRatio.toFixed(3)),
         };
-        return fetch("/api/voice/synthesize", {
-            method: "POST",
-            headers,
-            credentials: "same-origin",
-            signal: controller.signal,
-            body: JSON.stringify(body),
-        }).then((response) => {
-            if (!response.ok) throw new Error(`local_${response.status}`);
-            return response.blob();
-        });
+        async function load(cacheOnly: boolean): Promise<Blob> {
+            const response = await fetch("/api/voice/synthesize", {
+                method: "POST", headers, credentials: "same-origin", signal: controller.signal,
+                body: JSON.stringify(cacheOnly ? { ...body, cache_only: true } : body),
+            });
+            if (!response.ok) throw new Error(`synthesis_http_${response.status}`);
+            const blob = await response.blob();
+            if (!blob.size) throw new Error("synthesis_empty");
+            return blob;
+        }
+        try {
+            return await load(false);
+        } catch (error) {
+            // 网络中断后，服务器可能已合成并缓存。只补取缓存，绝不重新发起付费合成。
+            const temporary = error instanceof TypeError ||
+                (error instanceof Error && /^synthesis_(empty|http_50[24])$/.test(error.message));
+            if (!temporary || !segment.narration_ticket || controller.signal.aborted) throw error;
+            await new Promise(resolve => setTimeout(resolve, 350));
+            if (controller.signal.aborted || active !== task) throw new DOMException("Cancelled", "AbortError");
+            try {
+                return await load(true);
+            } catch {
+                throw error;
+            }
+        }
     }
 
     function prefetchLocalSegment(task: ActivePlayback, nextIndex: number): void {
-        if (task.payload.engine !== "local" || !audioSupported) return;
+        if (!["local", "cloud"].includes(task.payload.engine) || !audioSupported) return;
         if (nextIndex < 0 || nextIndex >= task.segments.length) return;
         if (activePrefetches.has(nextIndex)) return;
         const segment = task.segments[nextIndex];
@@ -482,6 +510,30 @@ namespace TrpgVoiceModule {
         // 避免预取失败产生未捕获 Promise 拒绝；真正轮到该段播放时会重新处理失败。
         promise.catch(() => undefined);
         activePrefetches.set(nextIndex, { promise, controller });
+    }
+
+    // Let a change of speaker or a trailing pause breathe. Don't insert a
+    // gap at the engine's length cuts, or start a cancelled line later.
+    function advancePhrase(task: ActivePlayback): void {
+        const previous = task.segments[task.index];
+        const index = ++task.index;
+        const next = task.segments[index];
+        if (!previous || !next) {
+            speakNext();
+            return;
+        }
+        const switches = (previous.speaker_id || previous.display_name)
+            !== (next.speaker_id || next.display_name);
+        const trailsOff = /(?:…|——|\.{3})[”」』"’）\s]*$/.test(previous.text);
+        const gap = trailsOff ? 270 : switches ? 160 : 0;
+        if (!gap) {
+            speakNext();
+            return;
+        }
+        breathTimer = window.setTimeout(() => {
+            breathTimer = null;
+            if (active === task && task.index === index) speakNext();
+        }, gap * 100 / clamp(task.settings.rate, 65, 170));
     }
 
     function speakNext(): void {
@@ -496,7 +548,7 @@ namespace TrpgVoiceModule {
             finish("ready", "");
             return;
         }
-        if (task.payload.engine === "local" && audioSupported) {
+        if (["local", "cloud"].includes(task.payload.engine) && audioSupported) {
             speakLocalSegment(task, segment);
             return;
         }
@@ -511,7 +563,7 @@ namespace TrpgVoiceModule {
             status: "playing",
             reason: "local_synthesizing",
             messageId,
-            engine: "local",
+            engine: task.payload.engine,
             speaker: segment.display_name || "旁白",
             profileId: segment.profile_id || "",
             segmentIndex: currentIndex,
@@ -540,6 +592,10 @@ namespace TrpgVoiceModule {
                 const audio = new Audio(objectUrl);
                 activeAudio = audio;
                 audio.preload = "auto";
+                if (segment.narration_ticket) {
+                    const siteRate = Math.max(50, Number(task.payload.settings?.rate) || 100);
+                    audio.playbackRate = clamp(task.settings.rate / siteRate, 0.5, 2.0);
+                }
                 audio.volume = clamp(task.settings.volume / 100, 0, 1);
                 audio.onplaying = () => {
                     setState({
@@ -547,7 +603,7 @@ namespace TrpgVoiceModule {
                         reason: "",
                         speaker: segment.display_name || "旁白",
                         profileId: segment.profile_id || "",
-                        engine: "local",
+                        engine: task.payload.engine,
                         segmentIndex: currentIndex,
                     });
                     reportPlayback("playing", task, segment, task.segments.length);
@@ -558,8 +614,7 @@ namespace TrpgVoiceModule {
                     settled = true;
                     cleanupAudio(true);
                     if (!active || active !== task) return;
-                    task.index += 1;
-                    speakNext();
+                    advancePhrase(task);
                 };
                 audio.onerror = () => {
                     if (settled) return;
@@ -589,7 +644,9 @@ namespace TrpgVoiceModule {
                 if (!active || active !== task) return;
                 if (String((error as { name?: string } | null)?.name || "") === "AbortError") return;
                 activeAbort = null;
-                const reason = "local_unavailable";
+                const detail = error instanceof Error ? error.message : "";
+                const reason = /^synthesis_(http_\d{3}|empty)$/.test(detail)
+                    ? detail : error instanceof TypeError ? "synthesis_network" : "local_unavailable";
                 reportPlayback("degraded", task, segment, task.segments.length, reason);
                 speakSystemSegment(task, segment, reason);
             });
@@ -607,7 +664,8 @@ namespace TrpgVoiceModule {
         utterance.lang = voice?.lang || "zh-CN";
         if (voice) utterance.voice = voice;
         utterance.pitch = clamp(Number(segment.pitch) || 1, 0.1, 2);
-        utterance.rate = clamp((Number(segment.rate) || 1) * (task.settings.rate / 100), 0.5, 2);
+        const pace = segment.profile_id === "narrator" && voice && /Meijia|美佳/i.test(voice.name) ? 0.95 : 1;
+        utterance.rate = clamp((Number(segment.rate) || 1) * pace * (task.settings.rate / 100), 0.5, 2);
         utterance.volume = clamp(task.settings.volume / 100, 0, 1);
         const mergedReason = fallbackReason || reason;
         utterance.onstart = () => {
@@ -620,13 +678,12 @@ namespace TrpgVoiceModule {
                 segmentIndex: task.index,
                 segmentCount: task.segments.length,
             });
-            reportPlayback("playing", task, segment, task.segments.length);
+            reportPlayback("playing", task, { ...segment, engine: "system" }, task.segments.length);
         };
         utterance.onend = () => {
             if (!active || active !== task || activeUtterance !== utterance) return;
             activeUtterance = null;
-            active.index += 1;
-            speakNext();
+            advancePhrase(task);
         };
         utterance.onerror = (event: SpeechSynthesisErrorEvent) => {
             if (!active || active !== task || activeUtterance !== utterance) return;
@@ -799,15 +856,17 @@ namespace TrpgVoiceModule {
         return nextEnabled;
     }
 
+    let early: VoicePayload | null = null;
+
     export function playPayload(
         payload: VoicePayload | null | undefined,
-        options: { force?: boolean; messageId?: string } = {}
+        options: { force?: boolean; messageId?: string; preview?: boolean } = {}
     ): void {
         if (!payload || !Array.isArray(payload.segments) || !payload.segments.length) {
             return;
         }
         const messageId = options.messageId || payload.message_id || "";
-        if (payload.engine !== "system" && payload.engine !== "local") {
+        if (!["system", "local", "cloud"].includes(payload.engine)) {
             setState({ status: "degraded", reason: payload.reason || "engine_unavailable", messageId, engine: payload.engine });
             return;
         }
@@ -826,6 +885,28 @@ namespace TrpgVoiceModule {
             return;
         }
         const settings = effectiveSettings(payload);
+        const sameTurn = early && early.message_id === payload.message_id && early.room_id === payload.room_id;
+        if (options.preview) {
+            if (!unlocked || active || sameTurn || !settings.autoplay || payload.engine !== "cloud"
+                || segments.length !== 1 || !segments[0]?.narration_ticket) return;
+            early = payload;
+        } else if (sameTurn && early) {
+            const first = early;
+            early = null;
+            if (!options.force && settings.autoplay && first.engine === payload.engine
+                && first.segments[0]?.text === segments[0]?.text
+                && first.segments[0]?.profile_id === segments[0]?.profile_id) {
+                if (active?.payload === first) {
+                    active.payload = payload;
+                    active.messageId = messageId;
+                    active.segments = segments;
+                    prefetchLocalSegment(active, 1);
+                    return;
+                }
+                if (segments.length === 1) return;
+                payload = { ...payload, segments: segments.slice(1) };
+            }
+        }
         const task: PlaybackTask = { payload, messageId, force: Boolean(options.force) };
         if (!options.force && !settings.autoplay) {
             setState({
@@ -878,7 +959,10 @@ namespace TrpgVoiceModule {
         button.type = "button";
         button.className = "voice-replay-btn";
         const label = payload.reason === "engine_unavailable" ? "语音引擎不可用" : "朗读这条消息";
-        const voiceLabel = payload.engine === "local" ? "本地音色" : "浏览器音色";
+        const roleLines = payload.segments.filter(segment => segment.kind === "npc");
+        const cloudLabel = !roleLines.length ? "百炼旁白" : roleLines.every(segment => segment.narration_ticket)
+            ? "百炼多音色" : "百炼旁白 / 本地角色";
+        const voiceLabel = payload.engine === "cloud" ? cloudLabel : payload.engine === "local" ? "本地音色" : "浏览器音色";
         const summary = payload.segments?.length ? speakerSummary(payload.segments) : "";
         button.title = summary ? `${label}（${voiceLabel}：${summary}）` : `${label}（${voiceLabel}）`;
         button.setAttribute("aria-label", label);

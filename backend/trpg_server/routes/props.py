@@ -28,6 +28,7 @@ from trpg_server.props import draft, image, normalize, policy, registry, store
 from trpg_server.props.render import RenderError, render_cached, render_circuit_open
 from trpg_server.responses import error_response, success_response
 from trpg_server.room_log.fonts import FontMissing, resolve_font
+from trpg_server.room_log.jobs import room_log_settings
 from trpg_server.routes.rooms import (
     ROOM_ROLE_ADMIN,
     ROOM_ROLE_OWNER,
@@ -502,7 +503,10 @@ def render_prop_file(room_id, prop_id):
             trace_id=trace_id,
         )
     try:
-        _family, font_path = resolve_font()
+        font_settings = room_log_settings(current_app.config.get("CONFIG_DIR"))
+        _family, font_path = resolve_font(
+            str(font_settings.get("font_file") or ""), data_dir=current_app.config.get("DATA_DIR")
+        )
     except FontMissing:
         return error_response("No usable CJK font", 503, "prop.font_missing")
 
@@ -572,26 +576,19 @@ def reveal_prop(room_id, prop_id):
 
     body = _payload()
     recipients: list[int] = []
+    skipped: list[int] = []
+    audience: list[int] | None = None
     if body.get("all") is True:
         visibility = {"mode": "revealed", "revealed_to": []}
     else:
-        raw = body.get("to")
-        if not isinstance(raw, (list, tuple)) or not raw:
-            return error_response("需要 to 数组或 all=true", 400, "prop.invalid_body")
-        member_ids = {
-            str(member.get("user_id"))
-            for member in info.get("members") or []
-            if member.get("is_active", True) is not False
-        }
-        for item in raw:
-            try:
-                value = int(item)
-            except (TypeError, ValueError):
-                continue
-            if str(value) in member_ids and value not in recipients:
-                recipients.append(value)
+        targets = policy.partial_delivery(info, body.get("to"))
+        if targets is None:
+            return error_response("需要玩家 ID 数组或 all=true", 400, "prop.invalid_body")
+        recipients, skipped, audience = targets
         if not recipients:
-            return error_response("收件人不在房间内", 400, "prop.invalid_recipients")
+            return error_response(
+                "收件人均不在房间内，未发送。", 400, "prop.invalid_recipients", skipped_recipients=skipped
+            )
         visibility = {"mode": "partial", "revealed_to": recipients}
 
     updated = store.update_prop(
@@ -601,22 +598,6 @@ def reveal_prop(room_id, prop_id):
     )
     if updated is None:
         return _not_found()
-
-    # partial 投递只把 socket 推送给收件人与 KP/房管，避免非收件人看到卡片（C1）。
-    audience: list[int] | None = None
-    if visibility["mode"] == "partial":
-        audience = list(recipients)
-        for member in info.get("members") or []:
-            if member.get("is_active", True) is False:
-                continue
-            if str(member.get("room_role") or "") not in _WRITE_ROLES:
-                continue
-            try:
-                value = int(member.get("user_id"))
-            except (TypeError, ValueError):
-                continue
-            if value not in audience:
-                audience.append(value)
 
     content = str(body.get("message") or "").strip() or f"递来一件道具：{updated.get('title') or ''}"
     message = {
@@ -645,7 +626,9 @@ def reveal_prop(room_id, prop_id):
     except Exception:  # noqa: BLE001 - 广播失败不回滚已落库的消息
         logger.warning("props reveal broadcast failed room=%s id=%s", room_id, prop_id, exc_info=True)
 
-    return success_response({"prop": updated, "message": message}, "Prop revealed")
+    return success_response(
+        {"prop": updated, "message": message, "skipped_recipients": skipped}, "Prop revealed"
+    )
 
 
 @bp.route("/api/rooms/<room_id>/props/<prop_id>/redact", methods=["POST"])

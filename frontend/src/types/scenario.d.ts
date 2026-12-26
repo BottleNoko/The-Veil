@@ -409,6 +409,15 @@ interface ScenarioImportJob {
     stage_meta?: Record<string, unknown>;
     error?: string;
     preview?: ScenarioInput;
+    /** 仅单条待审任务具有路线与临时附件目录，不随剧本保存。 */
+    review?: {
+        repairs: Array<{target: string; action: string}>;
+        start: { location_id?: string; public_intro?: string[] | string };
+        nodes: Array<{ id: string; title: string; kind: string; completion?: unknown }>;
+        edges: number;
+        routes: Array<{ from: string; to: string; type: string; bidirectional?: boolean; condition?: unknown; hard?: boolean }>;
+        assets: string[];
+    };
     source_filename?: string;
     metadata?: Record<string, string>;
     retry_count?: number;

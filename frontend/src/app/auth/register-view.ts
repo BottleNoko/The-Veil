@@ -12,7 +12,7 @@ namespace AuthModule {
         const password = (document.getElementById("registerPassword") as HTMLInputElement | null)?.value || "";
         const confirmPassword = (document.getElementById("registerConfirmPassword") as HTMLInputElement | null)?.value || "";
         const termsAccepted = (document.getElementById("acceptTerms") as HTMLInputElement | null)?.checked || false;
-        if (!username || !email || !password || !confirmPassword) {
+        if (!username || !password || !confirmPassword) {
             showMessage("registerMessage", authText("auth.error.incomplete_data", "请完整填写注册信息"), true);
             return;
         }
@@ -27,6 +27,8 @@ namespace AuthModule {
         try {
             const response = await TrpgApi.post<ApiResponse>("/api/auth/register", {
                 username,
+                nickname: (document.getElementById("registerNickname") as HTMLInputElement)?.value.trim(),
+                invite_token: new URLSearchParams(location.search).get("invite") || undefined,
                 email,
                 password,
                 confirm_password: confirmPassword,
@@ -36,8 +38,15 @@ namespace AuthModule {
                 showMessage("registerMessage", localizedAuthMessage(response, authText("auth.error.registration_failed", "注册失败")), true);
                 return;
             }
-            showMessage("registerMessage", authText("auth.success.registered", "注册成功，请登录"));
+            showMessage("registerMessage", "账号已创建，正在登录…");
             showLoginView();
+            (document.getElementById("loginUsername") as HTMLInputElement).value = username;
+            (document.getElementById("loginPassword") as HTMLInputElement).value = password;
+            for (const id of ["registerPassword", "registerConfirmPassword"]) {
+                (document.getElementById(id) as HTMLInputElement).value = "";
+            }
+            await login();
+            (document.getElementById("loginPassword") as HTMLInputElement).value = "";
         } catch (error) {
             console.error("注册失败:", error);
             showMessage("registerMessage", authText("auth.error.registration_failed_retry", "注册失败，请稍后重试"), true);

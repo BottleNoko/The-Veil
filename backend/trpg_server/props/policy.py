@@ -6,13 +6,50 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 
 PLAYER_MASK = "█"
 AI_MASK = "████"
 VISIBILITY_MODES = ("hidden", "revealed", "partial")
 # 渲染层用不同标记字符区分两种遮盖效果（最终仍会被 PDF 覆盖图层盖住）。
 RENDER_MARKS = {"ink": "█", "burn": "▓"}
+
+
+class PartialDelivery(NamedTuple):
+    recipients: list[int]
+    skipped: list[int]
+    audience: list[int]
+
+
+def partial_delivery(info: Mapping[str, Any], raw: Any) -> PartialDelivery | None:
+    """按房间成员筛选定向名单。格式错误拒绝整单，失效 ID 单独报告给 KP。"""
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    ids: dict[int, None] = {}
+    for item in raw:
+        # 禁止把布尔值、浮点数或混在数组中的 all 转成玩家 ID 或全房投递。
+        if type(item) not in (int, str):
+            return None
+        value = str(item)
+        if not value.isascii() or not value.isdigit() or len(value) > 20:
+            return None
+        ids[int(value)] = None
+
+    members = set()
+    managers = []
+    for member in info.get("members") or []:
+        if not isinstance(member, Mapping) or member.get("is_active") is False or member.get("status") == "removed":
+            continue
+        uid = str(member.get("user_id"))
+        if not uid.isascii() or not uid.isdigit() or len(uid) > 20:
+            continue
+        members.add(int(uid))
+        if member.get("room_role") in ("owner", "admin"):
+            managers.append(int(uid))
+    recipients = [uid for uid in ids if uid in members]
+    skipped = [uid for uid in ids if uid not in members]
+    audience = list(dict.fromkeys([*recipients, *managers])) if recipients else []
+    return PartialDelivery(recipients, skipped, audience)
 
 
 def visibility_mode(spec: Mapping[str, Any] | None) -> str:
@@ -243,6 +280,7 @@ __all__ = [
     "filter_messages",
     "has_redaction",
     "message_visible_to",
+    "partial_delivery",
     "redacted_for_ai",
     "render_redaction",
     "revealed_to",

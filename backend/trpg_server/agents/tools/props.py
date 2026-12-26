@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Mapping
 
 from trpg_server.agents.tools.base import AgentTool
-from trpg_server.props import normalize, registry, store
+from trpg_server.props import normalize, policy, registry, store
 from trpg_server.props import props_enabled
 from trpg_server.props import props_settings
 from trpg_server.room_ops.storage import (
@@ -114,74 +114,45 @@ def _truncation_notice(
     return details, "以下字段超长，已按模板上限截断：" + "、".join(parts)
 
 
-def _member_ids(context: Any) -> set[str]:
-    info = context.room_info() if hasattr(context, "room_info") else {}
-    members = info.get("members") if isinstance(info, Mapping) else []
-    result: set[str] = set()
-    for member in members or []:
-        if not isinstance(member, Mapping):
-            continue
-        if member.get("is_active") is False or member.get("status") == "removed":
-            continue
-        if member.get("user_id") is not None:
-            result.add(str(member.get("user_id")))
-    return result
-
-
-def _parse_recipients(raw: Any) -> tuple[str, list[int]] | None:
-    """返回 ``(mode, ids)``；``mode`` 为 ``all`` 或 ``partial``。"""
-    if raw == "all" or (isinstance(raw, str) and raw.strip().lower() == "all"):
-        return ("all", [])
-    if isinstance(raw, (list, tuple)):
-        if any(str(item).strip().lower() == "all" for item in raw):
-            return ("all", [])
-        ids: list[int] = []
-        for item in raw:
-            try:
-                value = int(item)
-            except (TypeError, ValueError):
-                continue
-            if value not in ids:
-                ids.append(value)
-        return ("partial", ids) if ids else None
-    return None
-
-
-def _delivery_audience(context: Any, mode: str, recipients: list[int]) -> list[int] | None:
-    """partial 时的 socket 推送名单：收件人 + 房间 owner/admin（C1）。"""
-    if mode == "all":
-        return None
-    audience = list(recipients)
-    info = context.room_info() if hasattr(context, "room_info") else {}
-    for member in (info.get("members") if isinstance(info, Mapping) else []) or []:
-        if not isinstance(member, Mapping) or member.get("is_active") is False:
-            continue
-        if str(member.get("room_role") or "") not in {"owner", "admin"}:
-            continue
-        try:
-            value = int(member.get("user_id"))
-        except (TypeError, ValueError):
-            continue
-        if value not in audience:
-            audience.append(value)
-    return audience
+def _delivery_note(visibility: Mapping[str, Any], skipped: list[int]) -> str:
+    """仅用于返回 KP 的工具回执，不写入玩家消息。"""
+    target = "全体成员" if visibility["mode"] == "revealed" else "玩家 " + "、".join(
+        map(str, visibility["revealed_to"])
+    )
+    note = f"已投递给{target}。"
+    if skipped:
+        note += "\n仅供 KP 核对，请勿在旁白中公开。以下玩家 ID 不在房间内，未收到道具：" + "、".join(map(str, skipped)) + "。"
+    return note
 
 
 def _deliver(
     context: Any,
     spec: Mapping[str, Any],
-    mode: str,
-    recipients: list[int],
+    raw: Any,
     message: str = "",
 ) -> dict[str, Any]:
     room_dir = _room_dir(context)
     if room_dir is None:
         return {"ok": False, "error": _MISSING_ROOM_TEXT}
     room_id = str(getattr(context, "room_id", "") or "")
-    visibility = {
-        "mode": "revealed" if mode == "all" else "partial",
-        "revealed_to": [] if mode == "all" else recipients,
-    }
+    recipients: list[int] = []
+    skipped: list[int] = []
+    audience: list[int] | None = None
+    if isinstance(raw, str) and raw.strip().lower() == "all":
+        visibility = {"mode": "revealed", "revealed_to": []}
+    else:
+        info = context.room_info() if hasattr(context, "room_info") else {}
+        targets = policy.partial_delivery(info, raw)
+        if targets is None:
+            return {"ok": False, "error": "收件人需要是玩家 ID 数组或字符串 all。"}
+        recipients, skipped, audience = targets
+        if not recipients:
+            return {
+                "ok": False,
+                "error": "收件人均不在房间内，未发送。仅供 KP 核对的玩家 ID：" + "、".join(map(str, skipped)),
+                "skipped_recipients": skipped,
+            }
+        visibility = {"mode": "partial", "revealed_to": recipients}
     updated = store.update_prop(
         room_dir,
         str(spec.get("id")),
@@ -213,11 +184,11 @@ def _deliver(
         broadcast.emit(
             "new_message",
             {**payload, "room_id": room_id},
-            audience=_delivery_audience(context, mode, recipients),
+            audience=audience,
         )
     except Exception:  # noqa: BLE001 - 广播失败不回滚已落库的消息
         logger.warning("props tool reveal broadcast failed room=%s", room_id, exc_info=True)
-    return {"ok": True, "message": payload, "visibility": visibility}
+    return {"ok": True, "visibility": visibility, "skipped_recipients": skipped}
 
 
 def execute_create_prop(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -294,35 +265,21 @@ def execute_create_prop(arguments: dict[str, Any], context: Any) -> dict[str, An
     state["props_created"] = created + 1
     truncated, notice = _truncation_notice(template_id, raw_fields, fields)
 
-    delivered = 0
-    warn = ""
-    reveal_error = ""
-    parsed = _parse_recipients(arguments.get("reveal_to"))
-    if parsed is not None:
-        mode, recipients = parsed
-        if mode == "partial":
-            allowed = _member_ids(context)
-            recipients = [value for value in recipients if str(value) in allowed]
-            if not recipients:
-                reveal_error = "reveal_to 中没有房间内的玩家，已按仅 KP 可见保存。"
-        if not reveal_error:
-            result = _deliver(context, spec, mode, recipients, str(arguments.get("message") or ""))
-            if result.get("ok"):
-                delivered = 1
-                spec = store.read_prop(room_dir, str(spec["id"])) or spec
-            else:
-                reveal_error = str(result.get("error") or "投递失败")
+    delivery = {}
+    if arguments.get("reveal_to") is not None:
+        delivery = _deliver(context, spec, arguments["reveal_to"], str(arguments.get("message") or ""))
 
-    if delivered:
-        target = "全体成员" if parsed and parsed[0] == "all" else "指定玩家"
-        summary = f"已创建《{spec['title']}》{spec['id']}（模板 {template_id}），已投递给{target}。"
+    skipped = delivery.get("skipped_recipients", [])
+    visibility = delivery.get("visibility") or spec["visibility"]
+    if delivery.get("ok"):
+        summary = f"已创建《{spec['title']}》{spec['id']}（模板 {template_id}），" + _delivery_note(visibility, skipped)
     else:
         summary = (
             f"已创建《{spec['title']}》{spec['id']}（模板 {template_id}，仅 KP 可见）。"
             "调用 props.reveal 可发给玩家。"
         )
-        if reveal_error:
-            summary += "\n" + reveal_error
+        if delivery.get("error"):
+            summary += "\n" + delivery["error"]
     if notice:
         summary += "\n" + notice
 
@@ -331,7 +288,8 @@ def execute_create_prop(arguments: dict[str, Any], context: Any) -> dict[str, An
         "prop_id": spec["id"],
         "template_id": template_id,
         "title": spec["title"],
-        "visibility": (spec.get("visibility") or {}).get("mode", "hidden"),
+        "visibility": visibility["mode"],
+        "skipped_recipients": skipped,
         "truncated": truncated,
         "summary": summary,
     }
@@ -352,26 +310,14 @@ def execute_reveal_prop(arguments: dict[str, Any], context: Any) -> dict[str, An
     if spec is None:
         return {"ok": False, "error": _MISSING_PROP_TEXT}
 
-    parsed = _parse_recipients(arguments.get("to"))
-    if parsed is None:
-        return {"ok": False, "error": "to 需要是玩家 id 数组或字符串 all。"}
-    mode, recipients = parsed
-    if mode == "partial":
-        allowed = _member_ids(context)
-        recipients = [value for value in recipients if str(value) in allowed]
-        if not recipients:
-            return {"ok": False, "error": "收件人不在房间内；请先查看房间成员再投递。"}
-
-    result = _deliver(context, spec, mode, recipients, str(arguments.get("message") or ""))
+    result = _deliver(context, spec, arguments.get("to"), str(arguments.get("message") or ""))
     if not result.get("ok"):
         return result
-    target = "全体成员" if mode == "all" else "玩家 " + "、".join(str(value) for value in recipients)
-    return {
-        "ok": True,
-        "prop_id": prop_id,
-        "visibility": result["visibility"],
-        "summary": f"已将《{spec.get('title') or prop_id}》{prop_id} 发给{target}。",
-    }
+    result["prop_id"] = prop_id
+    result["summary"] = f"《{spec.get('title') or prop_id}》{prop_id} " + _delivery_note(
+        result["visibility"], result["skipped_recipients"]
+    )
+    return result
 
 
 def execute_update_prop(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -543,11 +489,13 @@ def execute_publish_prop(arguments: dict[str, Any], context: Any) -> dict[str, A
         {"prop_id": prop_id, "to": reveal_to, "message": arguments.get("message")},
         context,
     )
+    skipped = revealed.get("skipped_recipients", [])
     if not revealed.get("ok"):
         reason = str(revealed.get("error") or "投递失败")
         return {
             "ok": False,
             "stage": "reveal",
+            "skipped_recipients": skipped,
             "created": True,
             "prop_id": prop_id,
             "template_id": template_id,
@@ -559,14 +507,14 @@ def execute_publish_prop(arguments: dict[str, Any], context: Any) -> dict[str, A
             ),
         }
 
-    target = "全体成员" if str(reveal_to).strip().lower() == "all" else "指定玩家"
-    summary = f"已创建《{title}》{prop_id}（模板 {template_id}）并发给{target}。"
+    summary = f"已创建《{title}》{prop_id}（模板 {template_id}），" + _delivery_note(revealed["visibility"], skipped)
     notice = str(created.get("summary") or "")
     if "截断" in notice:
         summary += "\n" + notice.split("\n", 1)[-1]
     return {
         "ok": True,
         "stage": "revealed",
+        "skipped_recipients": skipped,
         "created": True,
         "prop_id": prop_id,
         "template_id": template_id,

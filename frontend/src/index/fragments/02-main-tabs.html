@@ -270,6 +270,7 @@
                                 </header>
                                 <div class="room-join-toolbar d-flex gap-2">
                                     <input type="text" class="form-control" id="roomCodeInput" placeholder="输入房间码" data-i18n-placeholder="room.field.code.placeholder">
+                                    <input hidden type="password" maxlength="64" autocomplete="off" class="form-control" id="roomJoinPassword" style="width:10rem;max-width:100%;flex:1 1 9rem" aria-label="房间密码" placeholder="房间密码（可选）">
                                     <button class="btn btn-outline-primary" id="joinRoom" data-i18n="room.action.join"><i class="fa fa-sign-in" aria-hidden="true"></i> 加入房间</button>
                                     <button class="btn btn-primary" id="createSave" data-i18n="room.action.create"><i class="fa fa-plus" aria-hidden="true"></i> 创建房间</button>
                                 </div>
@@ -333,6 +334,11 @@
                                         </div>
                                     </div>
                                     <p class="small text-muted mb-0" id="roomDetailUsage" hidden></p>
+                                    <details id="roomModelDetails" class="small mt-2" hidden>
+                                        <summary>各模型用量与平均耗时</summary>
+                                        <div id="roomModelRows" class="text-muted"></div>
+                                        <small>按已记录的模型用量和配置单价估算，平均耗时仅统计有计时的回合。未含语音费用。</small>
+                                    </details>
                                 </div>
                             </div>
                             <!-- 世界树运行态：当前地点、队伍分布、时钟与 KP 手动触发 -->

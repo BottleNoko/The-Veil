@@ -34,7 +34,14 @@ class AgentRequestContext:
     def room_state(self) -> dict[str, Any]:
         if not self.room_dir:
             return {}
-        return load_room_state(self.room_dir)
+        state = load_room_state(self.room_dir)
+        actor = self.tool_state.get("scene_actor")
+        if actor and state.get("narrative"):
+            from trpg_server.agents.scene_travel import focus
+            focus(state["narrative"], actor)
+            if state["narrative"].get("location"):
+                state["active_scene_id"] = state["narrative"]["location"]
+        return state
 
 
 def build_agent_context(

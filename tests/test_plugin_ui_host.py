@@ -154,3 +154,42 @@ def test_plugin_asset_only_serves_declared_files(tmp_path):
 
     anonymous = app.test_client()
     assert anonymous.get("/api/plugins/stage-ui/assets/ui/stage.js").status_code == 401
+
+
+def test_coc7_optional_map_with_bundled_plugins(tmp_path):
+    rooms = tmp_path / "rooms"
+    _write_room(rooms, "room-coc", "coc7")
+    app = create_app({
+        "TESTING": True, "USER_MANAGER": _FakeManager(),
+        "PLUGIN_DIR": str(Path(__file__).resolve().parents[1] / "data" / "plugins"),
+        "CONFIG_DIR": tmp_path / "config", "ROOMS_DIR": rooms,
+        "SCENARIOS_DIR": tmp_path / "scenarios", "CHARACTERS_DIR": tmp_path / "characters",
+        "ROOM_ARCHIVES_DIR": tmp_path / "room-archives", "HISTORY_DIR": tmp_path / "history",
+    })
+    client = app.test_client()
+    _login(client)
+    rows = client.get("/api/rulesets").get_json()["data"]
+    spec = next(row["workspace"] for row in rows if row["id"] == "coc7")
+    assert spec["primary"] == "conversation"
+    assert spec["detail"]["optional_canvas"]["primary"] == "canvas"
+    ui = client.get("/api/rooms/room-coc/ui").get_json()["data"]
+    stage = [slot for slot in ui["slots"] if slot["slot"] == "room.stage.primary"]
+    assert [slot["plugin_id"] for slot in stage] == ["veil-map"]
+    for asset in stage[0]["assets"]:
+        assert client.get(asset["url"]).status_code == 200
+    result = client.get("/api/plugins/veil-map/rooms/room-coc/map")
+    assert result.status_code == 200, result.get_json()
+    assert result.get_json()["data"]["fog"]["viewer"] == "player"
+    # Exercise the actual mounted plugin, including story auto-sync and PNG serving.
+    path = rooms / "room-coc" / "info.json"
+    info = json.loads(path.read_text())
+    info.update(scenario_id="1793438085450", scenario_version="1.0.0")
+    path.write_text(json.dumps(info))
+    app.config["SCENARIOS_DIR"] = Path(__file__).resolve().parents[1] / "data" / "scenarios"
+    root = "/api/plugins/veil-map/rooms/room-coc"
+    sync = client.post(root + "/map/sync-scene", headers={"X-CSRF-Token": "c"}, json={})
+    assert sync.status_code == 200, sync.get_json()
+    data = sync.get_json()["data"]
+    assert data["scene_binding"]["location_id"] == "porch"
+    assert data["fog"]["viewer"] == "player"
+    assert client.get(data["map"]["background"]).mimetype == "image/png"

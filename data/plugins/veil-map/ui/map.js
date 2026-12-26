@@ -259,6 +259,9 @@
         host.appendChild(panel);
 
         var context = canvas.getContext("2d");
+        var journey = (ctx.ruleset_id || ctx.room.ruleset_id) === "coc7" && window.VeilJourney
+            ? window.VeilJourney.create(host, ctx, scheduleDraw) : null;
+        var journeyTimer = 0;
         var panelGrid = panel.querySelector("[data-vmap-grid]");
         var panelBounds = panel.querySelector("[data-vmap-bounds]");
         var panelBackground = panel.querySelector("[data-vmap-bg]");
@@ -401,10 +404,12 @@
             if (!url) {
                 fogBackgroundSize = { width: 0, height: 0 };
                 fogBackgroundUrl = "";
+                fogBackgroundProbe = null;
                 return;
             }
             if (url === fogBackgroundUrl && fogBackgroundSize.width > 0) return;
             var probe = new Image();
+            fogBackgroundSize = { width: 0, height: 0 };
             fogBackgroundProbe = probe;
             fogBackgroundUrl = url;
             probe.onload = function () {
@@ -413,10 +418,12 @@
                     width: Math.max(0, Math.round(probe.naturalWidth || probe.width || 0)),
                     height: Math.max(0, Math.round(probe.naturalHeight || probe.height || 0)),
                 };
+                if (journey) journey.backgroundReady(url, fogBackgroundSize);
                 scheduleDraw();
             };
             probe.onerror = function () {
                 // 图片加载失败：退回 background_meta 的尺寸，不阻塞迷雾。
+                if (!destroyed && journey && fogBackgroundProbe === probe) journey.backgroundReady(url, null);
             };
             probe.src = url;
         }
@@ -785,7 +792,8 @@
         }
 
         function activeTokens() {
-            return tokens();
+            var list = tokens();
+            return journey && journey.active() ? list.filter(function (t) { return !journey.hideToken(t); }) : list;
         }
 
         function resizeCanvas() {
@@ -829,6 +837,7 @@
         }
 
         function canMove(token) {
+            if (journey && journey.readOnly()) return false;
             if (canManage || serverCanManage) return true;
             if (playerMoveAllowed === false) return false;
             return String(token.owner_user_id || "") === String(ctx.user.id || "");
@@ -1171,6 +1180,7 @@
 
         function draw() {
             if (!context || destroyed) return;
+            if (journey) journey.position();
             var size = resizeCanvas();
             var camera = ctx.getCamera();
             var list = activeTokens();
@@ -1255,7 +1265,7 @@
                 }
             });
             // 坐标尺最后画：头像/棋子不会盖住坐标，标签只在视口边缘的窄条内。
-            drawCoordinates(camera);
+            if (!journey || !journey.active() || journey.manual()) drawCoordinates(camera);
         }
 
         // 棋子贴图：优先世界包导入的纹理（token.img），其次角色卡头像（token.avatar）。
@@ -1450,8 +1460,18 @@
             });
         }
 
-        function applyPayload(data) {
+        function applyPayload(data, full) {
             if (!data || !data.map) return;
+            if (data.room_id && String(data.room_id) !== String(ctx.room.id)) return;
+            if (journey && data.journey && String(data.journey.self) !== String(ctx.user.id)) {
+                hidePanel();
+                hideMenu();
+                journey.update(null, true);
+                mapState = null;
+                sceneBinding = null;
+                ctx.setBaseStage({background: ""});
+                return;
+            }
             // 拖拽期间不替换地图状态：松手后用写回执（成功或冲突）统一对齐，
             // 避免正在拖的棋子从列表里消失。
             if (dragging) return;
@@ -1467,6 +1487,13 @@
                 renderMarkerLegend();
             }
             if (data.fog && typeof data.fog === "object") applyFog(data.fog);
+            if (journey && (full || Object.prototype.hasOwnProperty.call(data, "journey"))) {
+                journey.update(data, combat.active);
+                if (journey.readOnly()) {
+                    hideMenu();
+                    hidePanel();
+                }
+            }
             if (!tokens().some(function (token) { return String(token.id) === selectedId; })) selectedId = "";
             probeFogBackground();
             // 我们只传底图地址字符串：宿主按「自然像素居中于世界原点」绘制，
@@ -1486,8 +1513,9 @@
         // 先触发一次，避免弹窗/poll 等待；服务端幂等，重复调用不会覆盖已绑定场景。
         var sceneBindingKey = "";
         function maybeSyncSceneBinding(binding) {
+            if (journey && journey.readOnly()) return;
             if (!binding || typeof binding !== "object" || binding.managed !== true) return;
-            if (binding.applied === true) return;
+            if (binding.applied === true) { sceneBindingKey = ""; return; }
             var key = String(binding.location_id || "") + "|" + String(binding.url || "") + "|" + String(binding.fingerprint || "");
             if (!binding.url || key === sceneBindingKey) return;
             sceneBindingKey = key;
@@ -1495,14 +1523,16 @@
         }
 
         function syncSceneMap() {
-            if (destroyed) return;
+            if (destroyed || (journey && journey.readOnly())) return;
+            var seq = loadSeq;
             apiRequest(
                 "POST",
                 "/rooms/" + encodeURIComponent(ctx.room.id) + "/map/sync-scene"
             ).then(function (response) {
-                if (destroyed || !response || response.success !== true || !response.data) return;
+                if (destroyed || seq !== loadSeq || !response || response.success !== true || !response.data) return;
                 applyPayload(response.data);
             }).catch(function (error) {
+                sceneBindingKey = "";
                 console.error("veil-map scene sync failed", error);
             });
         }
@@ -1515,7 +1545,7 @@
                     if (!silent) notify((response && response.message) || "地图加载失败。", "error");
                     return;
                 }
-                applyPayload(response.data);
+                applyPayload(response.data, true);
             }).catch(function (error) {
                 console.error("veil-map load failed", error);
                 if (!silent && !destroyed) notify("地图加载失败，请稍后重试。", "error");
@@ -1675,6 +1705,10 @@
         }
 
         function openPanel(mode) {
+            if (journey && journey.readOnly()) {
+                notify("分队地图仅供查看。", "info");
+                return;
+            }
             if (!canManage && !serverCanManage) {
                 notify("只有房主或房管可以编辑地图。", "info");
                 return;
@@ -2058,6 +2092,7 @@
 
         function onContextMenu(event) {
             event.preventDefault();
+            if (journey && journey.readOnly()) return;
             var point = localPoint(event);
             var token = hitToken(point.x, point.y);
             if (!token) {
@@ -2075,15 +2110,33 @@
 
         function onKeyDown(event) {
             if (event.key !== "Escape") return;
+            if (journey) journey.closePanel();
             hideMenu();
             hidePanel();
             selectedId = "";
             scheduleDraw();
         }
 
+        // 每位玩家的目击信息仅从自己的 HTTP 视图获取。房间广播只用来通知刷新。
+        function refreshJourney(payload) {
+            if (destroyed || !journey) return;
+            if (payload && payload.room_id && String(payload.room_id) !== String(ctx.room.id)) return;
+            if (payload && payload.message && payload.message.type === "player") return;
+            window.clearTimeout(journeyTimer);
+            journeyTimer = window.setTimeout(function () {
+                if (!destroyed) loadMap(true);
+            }, 160);
+        }
+
         function onSocketMapChanged(payload) {
-            if (destroyed || !payload || !payload.map) return;
+            if (destroyed || !payload) return;
             if (String(payload.room_id || "") !== String(ctx.room.id)) return;
+            if (journey && (payload.journey_refresh || journey.readOnly() ||
+                (journey.active() && !journey.manual()))) {
+                refreshJourney(payload);
+                return;
+            }
+            if (!payload.map) return;
             applyPayload({
                 map: payload.map,
                 fog: payload.fog,
@@ -2114,6 +2167,10 @@
             socketHandler = onSocketMapChanged;
             socket.on("room_map_changed", socketHandler);
             if (typeof socket.on === "function") {
+                if (journey) {
+                    socket.on("new_message", refreshJourney);
+                    socket.on("room_messages_changed", refreshJourney);
+                }
                 socket.on("connect", onSocketReconnect);
                 socket.on("reconnect", onSocketReconnect);
             }
@@ -2124,6 +2181,10 @@
                 socket.off("room_map_changed", socketHandler);
             }
             if (socket && typeof socket.off === "function") {
+                if (journey) {
+                    socket.off("new_message", refreshJourney);
+                    socket.off("room_messages_changed", refreshJourney);
+                }
                 socket.off("connect", onSocketReconnect);
                 socket.off("reconnect", onSocketReconnect);
             }
@@ -2218,6 +2279,7 @@
             scheduleDraw();
         }));
         unsubscribers.push(ctx.events.on("resize", function () {
+            if (journey) journey.resize();
             scheduleDraw();
         }));
         unsubscribers.push(ctx.events.on("grid", function () {
@@ -2225,6 +2287,10 @@
         }));
         unsubscribers.push(ctx.events.on("combat", function (state) {
             combat = state && state.active ? state : { active: false };
+            if (journey) {
+                if (combat.active) journey.update(null, true);
+                refreshJourney();
+            }
             renderTurnBar();
             scheduleDraw();
         }));
@@ -2238,6 +2304,7 @@
 
         if (typeof ResizeObserver !== "undefined") {
             var observer = new ResizeObserver(function () {
+                if (journey) journey.resize();
                 scheduleDraw();
             });
             observer.observe(host);
@@ -2262,7 +2329,9 @@
                 return;
             }
             // socket 存在但已断开时，轮询同样要重新拉取服务端状态。
-            if (!window.TrpgSocket || (socket && socket.connected === false)) loadMap(true);
+            // Story location changes can arrive without a map socket event.
+            if (!window.TrpgSocket || (socket && socket.connected === false) ||
+                (sceneBinding && String(sceneBinding.url || "").includes("/exploration/"))) loadMap(true);
         }, POLL_INTERVAL);
 
         return {
@@ -2271,6 +2340,8 @@
                 window.clearInterval(pollTimer);
                 window.clearTimeout(memberTimer);
                 window.clearTimeout(hintTimer);
+                window.clearTimeout(journeyTimer);
+                if (journey) journey.destroy();
                 detachSocket();
                 unsubscribers.forEach(function (unsubscribe) {
                     try {

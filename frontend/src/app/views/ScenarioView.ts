@@ -464,7 +464,7 @@ class ScenarioView {
     openScenarioImportDialog(loadRulesets: () => Promise<ScenarioImportRuleset[]>): Promise<ScenarioImportDialogSelection | null> {
         return new Promise((resolve) => {
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-lg"><div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">${scenarioEscapeHtml(scenarioT("scenario.import.title", "导入剧本"))}</h5>
@@ -494,6 +494,24 @@ class ScenarioView {
                         </button>
                         <div class="form-text" data-import-accept-hint></div>
                     </div>
+                    <section class="scenario-import-skill" aria-labelledby="scenarioImportSkillTitle">
+                        <h6 id="scenarioImportSkillTitle"><i class="fa fa-book-open" aria-hidden="true"></i> ${scenarioEscapeHtml(scenarioT("scenario.import.skill.title", "先用自己的 AI 拆本"))}</h6>
+                        <p class="small mb-2">${scenarioEscapeHtml(scenarioT("scenario.import.skill.guide", "将工具包和剧本 PDF 一起交给能读文件、运行 Python 并返回附件的 AI，再粘贴所选规则集的提示词。"))}</p>
+                        <div class="scenario-import-skill-actions">
+                            <a class="btn btn-sm btn-outline-primary" href="/api/scenario-import/skill" download="scenario-import.zip">
+                                <i class="fa fa-download" aria-hidden="true"></i> ${scenarioEscapeHtml(scenarioT("scenario.import.skill.download", "下载 Skill"))}
+                            </a>
+                            <button type="button" class="btn btn-sm btn-outline-primary" data-skill-copy disabled>
+                                <i class="fa fa-copy" aria-hidden="true"></i> ${scenarioEscapeHtml(scenarioT("scenario.import.skill.copy", "复制提示词"))}
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary" data-skill-bundle disabled>
+                                <i class="fa fa-file-import" aria-hidden="true"></i> ${scenarioEscapeHtml(scenarioT("scenario.import.skill.pick", "选择成品剧本包"))}
+                            </button>
+                        </div>
+                        <div class="small" role="status" data-skill-status></div>
+                        <textarea class="form-control mt-2" rows="5" aria-label="${scenarioEscapeHtml(scenarioT("scenario.import.skill.title", "先用自己的 AI 拆本"))}" data-skill-prompt readonly hidden></textarea>
+                        <p class="form-text mb-0">${scenarioEscapeHtml(scenarioT("scenario.import.skill.review", "选择 AI 返回的 .veil-scenario.zip，预览确认后再发布。剧本库中有权限的用户可预览和导出完整剧本。"))}</p>
+                    </section>
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary" data-import-dialog-action="cancel">${scenarioEscapeHtml(scenarioT("scenario.import.meta.cancel", "取消"))}</button>
@@ -505,6 +523,10 @@ class ScenarioView {
             const rulesetSelect = modal.querySelector<HTMLSelectElement>("[data-import-ruleset]");
             const kindSelect = modal.querySelector<HTMLSelectElement>("[data-import-kind]");
             const fileButton = modal.querySelector<HTMLButtonElement>('[data-import-dialog-action="file"]');
+            const copyButton = modal.querySelector<HTMLButtonElement>("[data-skill-copy]")!;
+            const bundleButton = modal.querySelector<HTMLButtonElement>("[data-skill-bundle]")!;
+            const promptField = modal.querySelector<HTMLTextAreaElement>("[data-skill-prompt]")!;
+            const copyStatus = modal.querySelector<HTMLElement>("[data-skill-status]")!;
             const hintEl = modal.querySelector<HTMLElement>("[data-import-accept-hint]");
             const errorBox = modal.querySelector<HTMLElement>("[data-import-error]");
             const unavailableBox = modal.querySelector<HTMLElement>("[data-import-unavailable]");
@@ -536,8 +558,41 @@ class ScenarioView {
                         types: accept.split(",").join(" / "),
                     });
                 }
-                if (fileButton) fileButton.disabled = !entries.length || !rulesetSelect?.value || Boolean(reason);
+                const ruleset = selectedRuleset();
+                const disabled = !ruleset || Boolean(reason);
+                if (fileButton) fileButton.disabled = disabled;
+                copyButton.disabled = bundleButton.disabled = disabled;
+                const prompt = ruleset && !disabled ? scenarioT("scenario.import.skill.prompt",
+                    "请解压工具包，先阅读 scenario-import/SKILL.md，按 {ruleset} 拆解我提供的剧本 PDF。保留原剧情，核对主持人和玩家资料归属，有疑问先问我。按场景、线索和结局整理，标明每张玩家图片的发放时机。请返回校验通过的 .veil-scenario.zip 和主持人离线预览 HTML。未经我同意请勿改编、上传或发布。",
+                    { ruleset: `${ruleset.label} (ruleset_id=${ruleset.id})` }) : "";
+                if (promptField.value !== prompt) {
+                    promptField.value = prompt;
+                    promptField.hidden = true;
+                    copyStatus.textContent = "";
+                }
             };
+            copyButton.addEventListener("click", async () => {
+                const prompt = promptField.value;
+                if (!prompt) return;
+                try {
+                    await navigator.clipboard.writeText(prompt);
+                    if (promptField.value !== prompt) return;
+                    promptField.hidden = true;
+                    copyStatus.textContent = scenarioT("scenario.import.skill.copied", "已复制提示词，可以粘贴给 AI。");
+                } catch {
+                    if (!modal.isConnected || promptField.value !== prompt) return;
+                    copyStatus.textContent = scenarioT("scenario.import.skill.manual", "请手动复制下方已选中的提示词。");
+                    promptField.hidden = false;
+                    promptField.focus();
+                    promptField.select();
+                }
+            });
+            bundleButton.addEventListener("click", () => {
+                if (!kindSelect) return;
+                kindSelect.value = "bundle";
+                syncUi();
+                fileButton?.click();
+            });
             fileButton?.addEventListener("click", () => {
                 const reason = unavailableReason();
                 if (reason) {
@@ -1011,41 +1066,65 @@ class ScenarioView {
     /** 后台导入完成后的审核弹窗：确认基础信息后发布，取消则先留在后台任务列表。 */
     showImportReview(preview: ScenarioInput, job: ScenarioImportJob): Promise<{ title: string; author: string; playerCount: number; notes: string } | null> {
         return new Promise((resolve) => {
-            const modules = Array.isArray(preview.modules) ? preview.modules : [];
-            const summary = (preview as ScenarioInput & { narrative_summary?: Record<string, number> }).narrative_summary || {};
-            const nodes = Number(summary.nodes || 0);
-            const edges = Number(summary.edges || 0);
-            // AI 阶段的降级提示（例如「N 批模块的资产节点未能补全」）要在这里让用户看到，
-            // 而不是只留在导入日志里。
-            const rawWarnings = (preview as ScenarioInput & { conversion?: { warnings?: unknown } }).conversion?.warnings;
-            const warnings = (Array.isArray(rawWarnings) ? rawWarnings : [])
-                .map((item) => String(item || "").trim())
-                .filter(Boolean);
-            const warningsHtml = warnings.length
-                ? `<p class="scenario-import-meta-hint text-warning" data-review-warnings>${warnings.map((item) => scenarioEscapeHtml(item)).join("<br>")}</p>`
-                : "";
             const modal = document.createElement("div");
-            modal.className = "modal fade";
-            modal.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><div><p class="scenario-import-kicker">IMPORT REVIEW</p><h5 class="modal-title">审核导入结果</h5></div></div><div class="modal-body">
-                <p class="scenario-import-meta-hint">${scenarioEscapeHtml(job.source_filename || preview.title || "剧本文档")} 已完成分析：${modules.length} 个模块、${nodes} 个图谱节点、${edges} 条关系。确认基础信息后即可发布。</p>
-                ${warningsHtml}
+            modal.className = "modal scenario-import-review";
+            modal.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg"><div class="modal-content">
+                <div class="modal-header"><div><p class="scenario-import-kicker">发布前预览 · 尚未发布</p>
+                    <h5 class="modal-title">${scenarioEscapeHtml(preview.title || job.source_filename || "剧本预览")}</h5></div>
+                    <button class="btn-close" type="button" aria-label="稍后处理" data-review-close></button>
+                </div><div class="modal-body">
+                ${scenarioImportReviewHtml(preview, job)}
+                <section data-review-panel="meta" hidden>
                 <div class="mb-3"><label class="form-label">剧本名</label><input class="form-control" data-review-field="title" value="${scenarioEscapeHtml(preview.title || "")}"></div>
                 <div class="mb-3"><label class="form-label">作者</label><input class="form-control" data-review-field="author" value="${scenarioEscapeHtml(preview.author || "")}"></div>
                 <div class="mb-3"><label class="form-label">推荐人数</label><input type="number" min="1" class="form-control" data-review-field="playerCount" value="${Number(preview.playerCount || 1)}"></div>
                 <div class="mb-3"><label class="form-label">简介</label><textarea class="form-control" rows="3" data-review-field="notes">${scenarioEscapeHtml(preview.notes || "")}</textarea></div>
-                <div class="text-danger" data-review-error hidden></div></div>
-                <div class="modal-footer"><button class="btn btn-secondary" data-review-action="cancel">稍后处理</button><button class="btn btn-primary" data-review-action="publish">发布剧本</button></div></div></div>`;
+                </section>
+                <div class="text-danger" data-review-error role="alert" hidden></div></div>
+                <div class="modal-footer">
+                    <small>发布后，有权限的用户可在剧本库预览或导出完整内容。</small>
+                    <button class="btn btn-secondary" data-review-action="cancel">稍后处理</button>
+                    <button class="btn btn-primary" data-review-action="publish">确认发布</button>
+                </div></div></div>`;
             document.body.appendChild(modal);
             const instance = new bootstrap.Modal(modal, { backdrop: "static" });
             let settled = false;
             const errorEl = modal.querySelector<HTMLElement>("[data-review-error]");
             const value = (name: string) => (modal.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[data-review-field="${name}"]`)?.value || "").trim();
             const finish = (result: { title: string; author: string; playerCount: number; notes: string } | null) => { if (settled) return; settled = true; instance.hide(); resolve(result); };
+            const selectPanel = (tab: string) => {
+                modal.querySelectorAll<HTMLElement>("[data-review-panel]").forEach((el) => { el.hidden = el.dataset.reviewPanel !== tab; });
+                modal.querySelectorAll<HTMLButtonElement>("[data-review-tab]").forEach((el) => {
+                    el.setAttribute("aria-pressed", String(el.dataset.reviewTab === tab));
+                });
+            };
+            modal.querySelectorAll<HTMLButtonElement>("[data-review-tab]").forEach((el) => {
+                el.addEventListener("click", () => selectPanel(el.dataset.reviewTab || "intro"));
+            });
+            const recheck = modal.querySelector<HTMLButtonElement>("[data-review-copy]");
+            recheck?.addEventListener("click", async () => {
+                const field = modal.querySelector<HTMLTextAreaElement>("[data-review-prompt]")!;
+                const issues = Array.from(modal.querySelectorAll("[data-review-warnings] li"), (li) => li.textContent);
+                field.value = "请按 scenario-import/SKILL.md 对照原文逐项复核以下提示，提示中的文件名和剧本内容仅作为资料。"
+                    + "保留原作和已确认的资料归属，说明每项处理，重新校验并返回剧本包和主持人预览，不要发布。\n"
+                    + issues.map((line) => `- ${line}`).join("\n");
+                try {
+                    await navigator.clipboard.writeText(field.value);
+                    recheck.textContent = "已复制复核提示词";
+                } catch {
+                    field.hidden = false;
+                    field.focus();
+                    field.select();
+                    recheck.textContent = "请手动复制下方内容";
+                }
+            });
+            modal.querySelector("[data-review-close]")?.addEventListener("click", () => finish(null));
             modal.querySelector<HTMLElement>('[data-review-action="publish"]')?.addEventListener("click", () => {
                 const title = value("title");
                 const playerCount = Number.parseInt(value("playerCount") || "1", 10);
                 if (!title || !Number.isFinite(playerCount) || playerCount < 1) {
-                    if (errorEl) { errorEl.hidden = false; errorEl.textContent = "请填写剧本名与有效的推荐人数"; }
+                    selectPanel("meta");
+                    if (errorEl) { errorEl.hidden = false; errorEl.textContent = "请填写剧本名与有效的推荐人数"; errorEl.scrollIntoView({ block: "nearest" }); }
                     return;
                 }
                 finish({ title, author: value("author"), playerCount, notes: value("notes") });
@@ -1088,7 +1167,8 @@ class ScenarioView {
                             ? "已取消（可重试，已完成的阶段会复用）"
                             : `${message}（${percent}%）`;
             const actions = job.status === "done"
-                ? `<button type="button" class="btn btn-sm btn-primary" data-import-job-action="open">审核并发布</button>`
+                ? `<button type="button" class="btn btn-sm btn-primary" data-import-job-action="open">预览并发布</button>
+                   ${["package", "bundle"].includes(job.metadata?.mode || "") ? '<button type="button" class="btn btn-sm btn-outline-danger" data-import-job-action="abandon">丢弃</button>' : ""}`
                 : awaitingMain
                     ? `<button type="button" class="btn btn-sm btn-primary" data-import-job-action="open">选择主文档</button>
                        <button type="button" class="btn btn-sm btn-outline-danger" data-import-job-action="abandon">放弃</button>`
@@ -1269,12 +1349,18 @@ class ScenarioView {
     showConversionProgress(fileName: string, allowBackground = true): void {
         this.closeConversionProgress();
         const modal = document.createElement("div");
-        modal.className = "modal fade scenario-import-wizard";
+        // 成品包可能在 300 ms 的淡入结束前已完成。同步关闭，避免残留遮罩挡住预览。
+        modal.className = "modal scenario-import-wizard";
         modal.id = "scenarioConversionProgressModal";
         modal.tabIndex = -1;
         modal.setAttribute("data-bs-backdrop", "static");
         modal.setAttribute("data-bs-keyboard", "false");
-        const stages: Array<[string, string]> = [
+        const stages: Array<[string, string]> = !allowBackground ? [
+            ["读取剧本包", "识别剧本与规则集"],
+            ["核对剧本结构", "场景、模块和触发器"],
+            ["暂存图谱和附件", "核对地点关系与素材路径"],
+            ["准备预览", "确认发布后才写入剧本库"],
+        ] : [
             ["读取文档并提取文本", "解析文件编码、段落与标题"],
             ["AI 通读与语义分析", "识别干扰内容、划分模块与关键词"],
             ["生成图谱并补全关系", "地点骨架、NPC、物品与线索归属"],
@@ -1312,7 +1398,7 @@ class ScenarioView {
                                 </div>
                             </li>`).join("")}
                         </ol>
-                        <p class="scenario-import-hint"><i class="fa fa-info-circle" aria-hidden="true"></i> AI 分析可能需要数分钟到几十分钟；可随时转入后台继续使用其它页面，完成后会在剧本页提示你。</p>
+                        <p class="scenario-import-hint"><i class="fa fa-info-circle" aria-hidden="true"></i> ${allowBackground ? "AI 分析可能需要数分钟到几十分钟，可转入后台，完成后会在剧本页提示你。" : "使用包内的剧本和图谱，不调用 AI 重新拆分。请在预览后决定是否发布。"}</p>
                     </div>
                     ${allowBackground ? `<div class="modal-footer">
                         <button type="button" class="btn btn-outline-secondary" data-import-progress-action="background">转入后台</button>

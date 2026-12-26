@@ -51,7 +51,8 @@ interface Window {
     marked?: MarkedParser;
     DOMPurify?: DomPurifySanitizer;
     katex?: KatexRenderer;
-    renderChatMessages?: (messages: ChatMessage[]) => void;
+    renderChatMessages?: (messages: ChatMessage[], before?: string | null, reconcile?: boolean) => void;
+    revealChatMessage?: (id: string) => Promise<HTMLElement | null>;
     getCurrentChatMessages?: () => ChatMessage[];
     persistLocalDiceMessage?: (content: string, metadata: Record<string, unknown>) => Promise<ChatMessage | null>;
     clearChatMessages?: () => void;
@@ -67,7 +68,7 @@ interface Window {
     triggerInterludeKpOpening?: (prompt: string) => void;
     refreshRoomNodes?: () => Promise<void>;
     refreshRoomUsage?: () => Promise<void>;
-    reloadRoomMessages?: () => Promise<void>;
+    reloadRoomMessages?: (reconnect?: boolean) => Promise<void>;
     joinSocketRoom?: (roomId: string) => void;
     leaveSocketRoom?: (roomId: string) => void;
     reconnectSocket?: () => void;

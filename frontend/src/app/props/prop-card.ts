@@ -26,7 +26,7 @@ interface Window {
 (function initializePropCard(global: Window): void {
     "use strict";
 
-    const specCache = new Map<string, PropSpec>();
+    const specCache = new WeakMap<HTMLElement, Pick<PropSpec, "title" | "template_id">>();
     let viewer: BootstrapModalInstance | null = null;
     let delegated = false;
     let activePropId = "";
@@ -99,8 +99,9 @@ interface Window {
         if (!runtime || !roomId) return;
         try {
             await runtime.templates(roomId).catch(() => [] as PropTemplate[]);
-            const spec = specCache.get(propId) || await runtime.get(roomId, propId);
-            specCache.set(propId, spec);
+            const spec = await runtime.get(roomId, propId);
+            if (global.currentRoom?.id !== roomId) return;
+            specCache.set(card, { title: spec.title, template_id: spec.template_id });
             const title = card.querySelector<HTMLElement>(".prop-card-title");
             if (title) title.textContent = resolveTitle(spec, title.textContent || "");
             const template = card.querySelector<HTMLElement>(".prop-card-template");
@@ -152,6 +153,37 @@ interface Window {
         return viewer;
     }
 
+    async function readableFallback(stage: HTMLElement, options: PropViewerOptions): Promise<void> {
+        const panel = document.createElement("div");
+        panel.className = "prop-reader";
+        panel.setAttribute("role", "status");
+        panel.textContent = "图片未能加载，正在获取可见文字…";
+        stage.append(panel);
+        const uid = global.currentUser?.user_id;
+        const runtime = api();
+        try {
+            // 重新取当前查看者的可见版本。不能从旧缓存取正文，也不重复请求生成图片。
+            const spec = await runtime?.get(options.roomId, options.propId);
+            if (!panel.isConnected || global.currentRoom?.id !== options.roomId || global.currentUser?.user_id !== uid) return;
+            if (!runtime || !spec) throw new Error("missing");
+            const template = runtime.findTemplate(options.roomId, spec.template_id)
+                || (await runtime.templates(options.roomId)).find(item => item.id === spec.template_id);
+            if (!panel.isConnected || global.currentRoom?.id !== options.roomId || global.currentUser?.user_id !== uid) return;
+            const lines = (template?.fields || []).map(field => {
+                const value = spec.fields?.[field.key];
+                return typeof value === "string" && value.trim() ? value.trim() : "";
+            }).filter(Boolean);
+            panel.textContent = lines.length ? "图片未能加载，已切换为文字版" : "图片未能加载，暂无可显示的文字。";
+            for (const line of lines) {
+                const paragraph = document.createElement("p");
+                paragraph.textContent = line;
+                panel.append(paragraph);
+            }
+        } catch {
+            panel.textContent = "暂时无法查看这条线索，请检查网络或向 KP 确认查看权限。";
+        }
+    }
+
     function openViewer(options: PropViewerOptions): void {
         const instance = ensureViewer();
         const element = document.getElementById("propViewerModal");
@@ -167,9 +199,17 @@ interface Window {
         }
         const stage = element.querySelector<HTMLElement>("#propViewerStage");
         stage?.classList.remove("is-zoomed");
-        const image = element.querySelector<HTMLImageElement>("#propViewerImage");
-        if (image) {
-            image.classList.remove("is-broken");
+        if (stage) {
+            const image = document.createElement("img");
+            image.id = "propViewerImage";
+            stage.replaceChildren(image);
+            stage.scrollTo(0, 0);
+            image.onclick = () => stage.classList.toggle("is-zoomed");
+            image.onerror = () => {
+                if (!image.isConnected || options.roomId !== global.currentRoom?.id) return;
+                image.classList.add("is-broken");
+                void readableFallback(stage, options);
+            };
             image.alt = options.title || "";
             image.src = runtime ? runtime.renderUrl(options.roomId, options.propId, "png", options.version ?? Date.now()) : "";
         }
@@ -194,7 +234,7 @@ interface Window {
                 return;
             }
             const propId = card.dataset.propCard || "";
-            const spec = specCache.get(propId);
+            const spec = specCache.get(card);
             const roomId = String(global.currentRoom?.id || "");
             if (!propId || !roomId) return;
             openViewer({
@@ -216,14 +256,10 @@ interface Window {
 
         const element = document.getElementById("propViewerModal");
         if (element) {
-            element.querySelector<HTMLImageElement>("#propViewerImage")?.addEventListener("click", () => {
-                element.querySelector<HTMLElement>("#propViewerStage")?.classList.toggle("is-zoomed");
+            element.addEventListener("hidden.bs.modal", () => {
+                element.querySelector("#propViewerStage")?.replaceChildren();
             });
-            element.querySelector<HTMLImageElement>("#propViewerImage")?.addEventListener("error", (event) => {
-                const image = event.target as HTMLImageElement;
-                image.classList.add("is-broken");
-                global.showNotification?.(t("prop.error.render_failed", "渲染失败，请稍后重试。"), "error");
-            });
+            global.addEventListener("trpg:room-changed", () => viewer?.hide());
             element.querySelector<HTMLButtonElement>("#propViewerAskKp")?.addEventListener("click", () => {
                 const propId = activePropId;
                 if (!propId) return;

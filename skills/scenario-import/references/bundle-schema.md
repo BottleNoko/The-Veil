@@ -11,7 +11,8 @@
     "title": "剧本名",
     "author": "作者",
     "playerCount": 2,
-    "notes": "给 KP 的说明",
+    "ruleset_id": "coc7",
+    "notes": "不含真相的公开简介",
     "global_summary": "一句话概要"
   },
   "modules": [],
@@ -34,8 +35,7 @@
 | `notes` | string | 否 | 导入页说明 |
 | `global_summary` | string | 否 | 全局概要（≤ 1000 字） |
 
-> **归属必须先确认**：每份素材（含地图）都要问用户「只给 KP」还是「可以给玩家」，
-> 只有文件名自带 `kponly` / `仅KP` / `带标注` / `答案` 这类明确字样时才可直接判定。
+> **归属必须先确认**：先采纳本次用户对归属的明确指示，归属不清的材料（含地图）集中询问后再分发。
 
 ## preset_characters[]
 
@@ -80,10 +80,10 @@
 | --- | --- | --- | --- |
 | `id` | string | 是 | 稳定唯一 id；建议英文/拼音；场景模块的 id 直接作为图谱地点 id |
 | `title` | string | 是 | 模块标题 |
-| `module_type` | string | 是 | `scene` / `ending` / `background` / `npc` / `item` / `clue` / `handout` / `custom` |
-| `content` | string | 是 | 原文正文（不要改写） |
+| `module_type` | string | 是 | `opening` / `scene` / `ending` / `background` / `npc` / `item` / `clue` / `handout` / `custom` |
+| `content` | string | 是 | 原文正文或明确获准的改编 |
 | `summary` | string | 是 | 30–120 字客观摘要 |
-| `visibility` | string | 否 | `public` / `hidden` / `kp_only`，默认 `public` |
+| `visibility` | string | 否 | 明确写 `kp` 或 `public`，未标记有公开风险 |
 | `keywords` | string[] | 是 | 2–8 个专名触发词 |
 | `secondary_keywords` | string[] | 否 | 需要同时命中的第二组词 |
 | `secondary_logic` | string | 否 | `and_any` / `and_all` / `not_any` / `not_all`，默认 `and_any` |
@@ -92,7 +92,7 @@
 | `probability` | number | 否 | 0–100，默认 100 |
 | `group` | string | 否 | 检索分组 |
 | `trigger_chunks` | boolean | 否 | 是否参与关键词触发，默认有 `keywords` 时为 `true` |
-| `source_ref` | object | 否 | `{"line_start": 12, "line_end": 30}` 便于回溯原文 |
+| `source_ref` | object | 否 | `{"pdf_pages":"12–13","line_start":12,"line_end":30}` 便于回溯原文 |
 | `triggers` | object[] | 否 | 场景模块上的触发器（运行时触发器目录读这里）。手写剧本包时**不要**填这个字段，写在顶层 `triggers[]` 里，由脚本投影 |
 
 `worldbook` 是 `modules` 的另一种写法，适合不属于任何场景的纯设定条目；
@@ -108,6 +108,12 @@
   "edges": [],
   "meta": {}
 }
+```
+
+固定开场需要独立的公开 `opening` 模块，带 `fixed_opening: true`，并使用下面的起点结构。公开台词应与模块正文一致。两个开关分别控制模型续写与入场触发。
+
+```json
+{"location_id":"101","opening_module_id":"intro","opening_mode":"fixed","public_intro":["原稿开场第一段。"],"allow_model_continuation":false,"allow_enter_triggers":false}
 ```
 
 ### nodes[]
@@ -133,11 +139,31 @@
 
 ### edges[]
 
+边 `type` 只能是：
+
+| 类型 | 语义 | 方向 |
+| --- | --- | --- |
+| `adjacent` | 地点之间物理连通（默认双向） | 地点 ↔ 地点 |
+| `portal` | 隐藏/条件通道，条件写 `condition` | 地点 → 地点 |
+| `leads_to` | 明确单向离开 | 地点 → 地点 |
+| `next` | 线性主链 | 地点 → 地点 |
+| `contains` | 地点包含子地点或物品 | 地点/区域 → 地点/物品 |
+| `inhabits` | NPC 常驻某地 | NPC → 地点 |
+| `knows` | NPC 知晓线索 | NPC → 线索 |
+| `uses` | 物品在何处被使用/开启 | 物品 → 地点 |
+| `requires` | 进入/使用需要某物或线索 | 物品/线索 → 地点 |
+| `reveals` | 线索揭示某处/某人 | 线索 → 地点/NPC |
+| `triggers` | 触发事件 | 任意 → 任意 |
+| `conflicts` | 敌对/冲突 | 任意 → 任意 |
+| `relationship` | NPC 与 NPC 的社会关系，`label` 写父子/敌对/雇佣/恋人 | NPC → NPC |
+
+
+
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `from` | string | 是 | 起点节点 id |
 | `to` | string | 是 | 终点节点 id |
-| `type` | string | 是 | 见 SKILL.md 边类型表 |
+| `type` | string | 是 | 见下表 |
 | `hard` | boolean | 否 | 是否强制移动/不可绕过 |
 | `condition` | object \| null | 否 | 与运行时条件表达式一致，如 `{"item": "key"}` |
 | `label` | string | 否 | 展示标签；`relationship` 写「父子/敌对/雇佣」 |
@@ -256,61 +282,16 @@
 | `category` | string | `author_note` / `play_experience` / `meta` / `toc` / `ad` / `duplicate` / `format` / `other` |
 | `reason` | string | 剔除理由 |
 
-## 最小可用示例
+## 可运行示例
 
-```json
-{
-  "format": "the-veil-scenario-bundle",
-  "format_version": 1,
-  "scenario": {"title": "旧宅", "playerCount": 2},
-  "modules": [
-    {
-      "id": "hall",
-      "title": "旧宅大厅",
-      "module_type": "scene",
-      "content": "调查员进入大厅，管家迎接，壁炉上放着黄铜钥匙。",
-      "summary": "大厅是旧宅的入口，管家在此迎接调查员。",
-      "visibility": "public",
-      "keywords": ["旧宅", "大厅", "管家", "黄铜钥匙"],
-      "tier": "background"
-    },
-    {
-      "id": "ending",
-      "title": "结局",
-      "module_type": "ending",
-      "content": "仪式被阻止，调查员离开旧宅。",
-      "summary": "调查员阻止仪式并离开。",
-      "visibility": "public",
-      "keywords": ["仪式", "结局"],
-      "tier": "core"
-    }
-  ],
-  "narrative": {
-    "topology": "hub",
-    "start": {"location_id": "hall"},
-    "nodes": [
-      {"id": "hall", "kind": "location", "title": "旧宅大厅", "summary": "旧宅入口"},
-      {"id": "ending", "kind": "ending", "title": "结局", "scene_role": "ending"},
-      {"id": "gm", "kind": "npc", "title": "管家", "parent": "hall"},
-      {"id": "key", "kind": "item", "title": "黄铜钥匙","parent": "hall"}
-    ],
-    "edges": [
-      {"from": "hall", "to": "gm", "type": "inhabits"},
-      {"from": "hall", "to": "key", "type": "contains"},
-      {"from": "hall", "to": "ending", "type": "adjacent"}
-    ]
-  },
-  "exclusions": [
-    {"prefix": "作者吐槽：这剧本", "line_start": 1, "line_end": 1, "category": "author_note", "reason": "作者个人吐槽，与剧情无关"}
-  ]
-}
+[雾港末班船](example-bundle-triggers.json) 包含固定开场、两处地点、NPC、线索和有条件的结局。随附的玩家票根放在 `references/example-assets/ticket.txt`。从技能根目录运行以下命令。
+
+```sh
+python3 scripts/validate_bundle.py references/example-bundle-triggers.json
+python3 scripts/build_package.py references/example-bundle-triggers.json --assets references/example-assets -o demo.veil-scenario.zip
+python3 scripts/validate_package.py demo.veil-scenario.zip
+python3 scripts/preview_package.py demo.veil-scenario.zip -o demo.html
 ```
-
-> 带触发器的可运行样例：同目录的 `example-bundle-triggers.json`（两个场景 + 结局 + KP 资料，
-> 一条 `enter`、一条 `item`、一条 `manual`），可以直接跑
-> `validate_bundle.py` 与 `build_package.py` 验证整条链路。
-
----
 
 ## 剧本包 zip 布局（最终交付物）
 

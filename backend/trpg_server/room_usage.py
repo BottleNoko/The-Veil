@@ -81,6 +81,8 @@ def _normalize(raw: Any, room_id: str = "") -> dict[str, Any]:
         data["models"] = {
             str(name): {
                 "requests": _as_int(item.get("requests")),
+                "elapsed_ms": _as_int(item.get("elapsed_ms")),
+                "timed_requests": _as_int(item.get("timed_requests")),
                 "prompt_tokens": _as_int(item.get("prompt_tokens")),
                 "completion_tokens": _as_int(item.get("completion_tokens")),
                 "total_tokens": _as_int(item.get("total_tokens")),
@@ -236,6 +238,10 @@ def record_room_usage(room_dir: Path, usage: dict[str, Any], *, config_dir: Path
             {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "costs": {}},
         )
         model_entry["requests"] += 1
+        elapsed = _as_int(usage.get("elapsed_ms"))
+        if elapsed > 0:
+            model_entry["elapsed_ms"] = model_entry.get("elapsed_ms", 0) + elapsed
+            model_entry["timed_requests"] = model_entry.get("timed_requests", 0) + 1
         model_entry["prompt_tokens"] += prompt_tokens
         model_entry["completion_tokens"] += completion_tokens
         model_entry["total_tokens"] += total_tokens

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -17,11 +18,18 @@ from trpg_server.settings import DATA_DIR
 logger = logging.getLogger(__name__)
 
 FONT_FAMILY = "VeilBody"
-# 常用探测顺序：黑体 → 微软雅黑 → 宋体；最后再找随包附带的 data/assets/fonts。
+# 只尝试已知系统路径；系统字体均不可用时再检查 data/assets/fonts。
 CANDIDATES: tuple[tuple[str, str], ...] = (
     ("SimHei", r"C:\Windows\Fonts\simhei.ttf"),
     ("MSYaHei", r"C:\Windows\Fonts\msyh.ttc"),
     ("SimSun", r"C:\Windows\Fonts\simsun.ttc"),
+    ("STHeiti", "/System/Library/Fonts/STHeiti Light.ttc"),
+    ("STHeiti", "/System/Library/Fonts/STHeiti Medium.ttc"),
+    ("PingFang", "/System/Library/Fonts/PingFang.ttc"),
+    ("WenQuanYi Zen Hei", "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+    ("Noto Sans CJK", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    ("Noto Sans CJK", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+    ("Droid Sans Fallback", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"),
 )
 # 用来验证字体确实覆盖汉字的最小集合。「中」「文」足以排除只有拉丁字形的字体。
 _PROBE_TEXT = "中文团录"
@@ -86,9 +94,11 @@ def _is_usable_font(path: Path) -> bool:
 
 def font_css(font_path: str | Path, family: str = FONT_FAMILY) -> str:
     """生成 Story 可用的 ``@font-face``；``url`` 只写文件名，由 Archive 解析。"""
+    filename = json.dumps(Path(font_path).name, ensure_ascii=False)
+    # 部分道具模板只指定字号，未指定字体。单独注册字体并不会让 Story 使用它。
     return (
         f"@font-face {{ font-family: {family}; "
-        f"src: url({Path(font_path).name}); }}"
+        f"src: url({filename}); }}\nbody {{ font-family: {family}; }}"
     )
 
 

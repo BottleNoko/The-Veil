@@ -65,3 +65,31 @@ def filter_payload_messages(
 
 
 __all__ = ["filter_payload_messages", "viewer_is_kp", "visible_messages"]
+
+
+def chat_page(messages, limit, before=None):
+    """Cursor is a visible message ID, never an offset into unfiltered room data."""
+    end = len(messages)
+    if before:
+        end = next((i for i in range(end - 1, -1, -1)
+                    if str(messages[i].get("id") or "") == before), -1)
+        if end < 0:
+            return None
+    start = max(0, end - max(1, min(limit, 100)))
+    # Legacy messages without stable IDs cannot serve as cursors.
+    while start and not messages[start].get("id"):
+        start -= 1
+    return {"messages": messages[start:end],
+            "messages_before": str(messages[start]["id"]) if start else None}
+
+
+def room_chat_payload(room_dir, info, uid):
+    """Old clients and exports retain the full history. Member refreshes need none."""
+    from flask import request
+    limit = request.args.get("message_limit", type=int)
+    if limit == 0:
+        return {}
+    messages = visible_messages(room_dir, info, uid)
+    if limit is None:
+        return {"messages": messages}
+    return chat_page(messages, limit)

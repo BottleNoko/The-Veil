@@ -256,6 +256,7 @@ def auto_profile_for(name: str, npc: dict[str, Any] | None = None) -> VoiceProfi
     gender = (
         detect_gender(structured_gender)
         or detect_gender(identity_text)
+        or detect_gender(data.get("dialogue_gender"))
         or detect_gender(free_text)
     )
 
@@ -284,7 +285,9 @@ def auto_profile_for(name: str, npc: dict[str, Any] | None = None) -> VoiceProfi
         aged = [item for item in candidates if item.age_group == age_group]
         if aged:
             return aged[_stable_index(name, aged)]
-    return candidates[_stable_index(name, candidates)]
+    # Never assign a child or elderly voice from an opaque name alone.
+    adults = [item for item in candidates if item.age_group in {"youth", "middle"}]
+    return adults[_stable_index(name, adults)]
 
 
 def get_profile(profile_id: str | None) -> VoiceProfile:

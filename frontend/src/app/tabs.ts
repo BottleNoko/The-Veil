@@ -1,4 +1,5 @@
 interface AdminUserRecord {
+    access?: string;
     id: number;
     username: string;
     email: string;
@@ -12,6 +13,8 @@ interface AdminUserRecord {
 
 // 用户组（角色）权限等级：管理员只能在自己的权限范围内调整用户组。
 const USER_ROLE_RANK: Record<string, number> = { USER: 1, ADMIN: 2, OWNER: 3 };
+const SITE_LABELS: Record<string,string> = {USER:"普通用户", ADMIN:"管理员", OWNER:"站主"};
+const PLAY_LABELS: Record<string,string> = {PLAYER:"玩家", HOST:"主持人", SPECTATOR:"旁观者"};
 const USER_ROLE_OPTIONS = ["USER", "ADMIN", "OWNER"];
 
 // 用户管理列表的完整数据缓存，过滤/搜索都基于它在前端进行。
@@ -200,6 +203,9 @@ function isSettingsTabUsable(name: string): boolean {
     return Boolean(tab && !tab.hidden && content && !content.hidden);
 }
 
+let modelSettingsStarted = false;
+let networkSettingsStarted = false;
+
 function switchSettingsTab(tabName: string): void {
     const settingsTabs = document.querySelectorAll<HTMLElement>(".settings-tab");
     const settingsContents = document.querySelectorAll<HTMLElement>(".settings-content");
@@ -233,10 +239,22 @@ function switchSettingsTab(tabName: string): void {
         void loadEmbeddingHealth();
     }
     if (normalized === "model") {
+        if (!modelSettingsStarted) {
+            modelSettingsStarted = true;
+            void initAIPlatforms();
+        }
+        void loadAITokenDashboard();
+        void loadAiUsageSummary();
         // 生图平台表已并入「模型设置」，AI 平台/模型/密钥统一在这里维护。
         window.TrpgImmersive?.renderModelSettings?.();
     }
+    if (normalized === "system" && !networkSettingsStarted) {
+        networkSettingsStarted = true;
+        void initNetworkConfig();
+    }
+    if (normalized === "play") window.TrpgAdminDiceTextures?.init();
     if (normalized === "immersive") {
+        initVoiceLocalPanel();
         window.TrpgImmersive?.renderSettings?.();
         // 音乐库已并入「实时沉浸」标签卡，切换到这里时按需加载列表。
         void window.TrpgBgm?.loadLibraryPanel();
@@ -247,8 +265,6 @@ function switchSettingsTab(tabName: string): void {
     if (normalized === "about") {
         window.TrpgAbout?.init?.();
     }
-    // 骰子贴图库按需初始化，避免非管理员页面加载时发出多余请求。
-    window.TrpgAdminDiceTextures?.init();
     if (targetTab) {
         targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
@@ -450,8 +466,6 @@ function initSettingsTabs(): void {
     bindGeneralNumberSetting("voiceDuckingLevel", "immersive", "voice_ducking_level", 0, 90);
     bindGeneralNumberSetting("voiceRoomHourlyCap", "immersive", "voice_room_hourly_cap", 0, 10000);
     bindGeneralCheckboxSetting("voiceAllowPersonal", "immersive", "voice_allow_personal");
-    bindGeneralTextSetting("voiceCloudBaseUrl", "immersive", "voice_cloud_base_url");
-    bindGeneralTextSetting("voiceCloudModel", "immersive", "voice_cloud_model");
     bindGeneralCheckboxSetting("voiceLocalEnabled", "immersive", "voice_local_enabled");
     bindGeneralTextSetting("voiceLocalBaseUrl", "immersive", "voice_local_base_url");
     bindGeneralTextSetting("voiceLocalModel", "immersive", "voice_local_model");
@@ -462,7 +476,6 @@ function initSettingsTabs(): void {
     bindGeneralNumberSetting("voiceCacheQuotaMb", "immersive", "voice_cache_quota_mb", 0, 1024);
     bindGeneralNumberSetting("voiceCacheMaxEntries", "immersive", "voice_cache_max_entries", 0, 10000);
     bindGeneralSelectSetting("voiceCacheOverflow", "immersive", "voice_cache_overflow");
-    initVoiceLocalPanel();
     document.getElementById("savePermissionConfig")?.addEventListener("click", () => {
         void savePermissionConfig();
     });
@@ -474,12 +487,8 @@ function initSettingsTabs(): void {
         void loadAITokenDashboard();
         void loadAiUsageSummary();
     });
-    void loadAITokenDashboard();
-    void loadAiUsageSummary();
     // 设置说明按需展开 + 设置搜索索引。
     window.TrpgSettingsAssistant?.init();
-    // 管理员骰子贴图库：默认停在常规设置页时也要渲染上传入口与皮肤编辑。
-    window.TrpgAdminDiceTextures?.init();
 }
 
 /** 分类轨方向键导航：↑↓/Home/End 在标签间移动焦点并直接切换。 */
@@ -1138,7 +1147,7 @@ async function loadUserManagement(forceReload = false): Promise<void> {
     if (!list) return;
     if (!forceReload && list.dataset.loaded === "true") return;
 
-    list.innerHTML = `<tr><td colspan="8" class="text-muted">正在加载用户信息...</td></tr>`;
+    list.innerHTML = `<tr><td colspan="9" class="text-muted">正在加载用户信息...</td></tr>`;
     if (message) {
         message.textContent = "";
         message.className = "settings-message";
@@ -1158,7 +1167,7 @@ async function loadUserManagement(forceReload = false): Promise<void> {
         }
     } catch (error) {
         allUserRecords = [];
-        list.innerHTML = `<tr><td colspan="8" class="text-muted">${settingsEscapeHtml(settingsErrorMessage(error))}</td></tr>`;
+        list.innerHTML = `<tr><td colspan="9" class="text-muted">${settingsEscapeHtml(settingsErrorMessage(error))}</td></tr>`;
         if (message) {
             message.textContent = settingsErrorMessage(error);
             message.className = "settings-message error";
@@ -1202,7 +1211,7 @@ function applyUserManagementFilter(): void {
         if (!isWithinDateRange(user.created_at, createdFrom, createdTo)) return false;
         if (!isWithinDateRange(user.last_login, lastLoginFrom, lastLoginTo)) return false;
         if (keyword) {
-            const haystack = [user.username, user.email, user.role, user.status]
+            const haystack = [user.username, user.email, user.role, SITE_LABELS[user.role], user.role==="USER" ? user.access : "", user.role==="USER" ? PLAY_LABELS[user.access || ""] : "", user.status]
                 .map((item) => String(item || "").toLowerCase())
                 .join(" ");
             if (!haystack.includes(keyword)) return false;
@@ -1259,13 +1268,36 @@ function renderUserManagementList(users: AdminUserRecord[]): void {
     if (!list) return;
     if (!users.length) {
         const emptyText = allUserRecords.length ? "没有符合筛选条件的用户" : "暂无用户";
-        list.innerHTML = `<tr><td colspan="8" class="text-muted">${emptyText}</td></tr>`;
+        list.innerHTML = `<tr><td colspan="9" class="text-muted">${emptyText}</td></tr>`;
         return;
     }
 
     list.innerHTML = users.map((user) => renderUserManagementRow(user)).join("");
     list.querySelectorAll<HTMLButtonElement>("[data-impersonate-user-id]").forEach((button) => {
         button.addEventListener("click", () => void startImpersonation(Number.parseInt(button.dataset.impersonateUserId || "", 10)));
+    });
+    list.querySelectorAll<HTMLElement>("[data-account-action]").forEach(control => {
+        control.addEventListener(control.tagName === "SELECT" ? "change" : "click", async () => {
+            const action = control.dataset.accountAction;
+            const base = "/api/users/" + control.dataset.uid + "/";
+            const name = control.closest("tr")?.cells[0]?.textContent || "";
+            try {
+                if (action === "reset") {
+                    if (!confirm("重置 " + name + " 的密码并让所有设备下线？")) return;
+                    const r = await TrpgApi.post<ApiResponse<{temporary_password:string}>>(base + "reset-password", {});
+                    if (!r.success || !r.data) throw new Error(r.message);
+                    window.prompt("仅显示一次，请私下交给 " + name + "。登录后需修改密码。", r.data.temporary_password);
+                } else {
+                    if (action === "inactive" && !confirm("停用 " + name + " 并让所有设备下线？")) return;
+                    const role = action === "access";
+                    const r = await TrpgApi.put<ApiResponse>(base + (role ? "access" : "status"),
+                        role ? {access: (control as HTMLSelectElement).value} : {status: action});
+                    if (!r.success) throw new Error(r.message);
+                    showNotification(role ? "身份已更新，请对方刷新页面" : "账号状态已更新", "success");
+                }
+            } catch (e) { showNotification(settingsErrorMessage(e), "error"); }
+            finally { await loadUserManagement(true); }
+        });
     });
     list.querySelectorAll<HTMLSelectElement>("[data-role-user-id]").forEach((select) => {
         select.addEventListener("change", () => {
@@ -1277,6 +1309,8 @@ function renderUserManagementList(users: AdminUserRecord[]): void {
 function renderUserManagementRow(user: AdminUserRecord): string {
     const currentUserId = window.currentUser?.user_id;
     const isCurrentUser = String(currentUserId) === String(user.id);
+    const manage = window.currentUser?.role === "OWNER" && user.role === "USER" && !!user.access;
+    const toggle = user.status === "active" ? "inactive" : "active";
     const canImpersonate = user.status === "active" && !isCurrentUser;
     // 是否在线不影响模拟：仅当账号非 active（停用/封禁）或目标是自己时才禁用。
     const impersonateTitle = canImpersonate
@@ -1289,12 +1323,17 @@ function renderUserManagementRow(user: AdminUserRecord): string {
             <td>${settingsEscapeHtml(user.username)}</td>
             <td>${settingsEscapeHtml(user.email)}</td>
             <td>${renderAdminUserRoleCell(user, isCurrentUser)}</td>
+            <td style="min-width:7.5rem">${manage ? `<select aria-label="跑团身份" class="form-select form-select-sm" data-account-action="access" data-uid="${user.id}">
+                ${Object.entries(PLAY_LABELS).map(([key,label])=>`<option value="${key}" ${key === user.access ? "selected":""}>${label}</option>`).join("")}
+            </select>` : user.role !== "USER" ? "不受限制" : PLAY_LABELS[user.access || ""] || "—"}</td>
             <td>${settingsEscapeHtml(user.status)}</td>
             <td>${settingsEscapeHtml(formatOnlineState(user.is_online))}</td>
             <td>${settingsEscapeHtml(formatTimestamp(user.created_at))}</td>
             <td>${settingsEscapeHtml(formatTimestamp(user.last_login))}</td>
             <td class="text-end">
                 <div class="user-management-actions">
+                    ${manage ? `<button class="btn btn-sm btn-outline-secondary" data-account-action="reset" data-uid="${user.id}">重置密码</button>
+                    <button class="btn btn-sm btn-outline-secondary" data-account-action="${toggle}" data-uid="${user.id}">${toggle === "active" ? "启用" : "停用"}</button>` : ""}
                     <button type="button" class="btn btn-sm btn-outline-primary" data-impersonate-user-id="${user.id}" title="${settingsEscapeHtml(impersonateTitle)}" ${canImpersonate ? "" : "disabled"}>
                         <i class="fa fa-user-secret" aria-hidden="true"></i> 模拟
                     </button>
@@ -1310,29 +1349,41 @@ function renderAdminUserRoleCell(user: AdminUserRecord, isCurrentUser: boolean):
     const targetRank = USER_ROLE_RANK[String(user.role).toUpperCase()] || 0;
     // 不允许调整自己的用户组（避免误操作失去权限），也不能操作权限高于自己的账号。
     if (isCurrentUser || targetRank > actorRank) {
-        return settingsEscapeHtml(user.role);
+        return settingsEscapeHtml(SITE_LABELS[user.role] || user.role);
     }
     // 可选角色仅限不高于自身权限的等级，普通管理员无法借此晋升为 OWNER。
     const options = USER_ROLE_OPTIONS
         .filter((role) => (USER_ROLE_RANK[role] || 0) <= actorRank)
-        .map((role) => `<option value="${role}" ${role === user.role ? "selected" : ""}>${role}</option>`)
+        .map((role) => `<option value="${role}" ${role === user.role ? "selected" : ""}>${SITE_LABELS[role]}</option>`)
         .join("");
-    return `<select class="form-select form-select-sm user-role-select" data-role-user-id="${user.id}" data-current-role="${settingsEscapeHtml(user.role)}" aria-label="用户组">${options}</select>`;
+    return `<select class="form-select form-select-sm user-role-select" data-role-user-id="${user.id}" data-current-role="${settingsEscapeHtml(user.role)}" style="min-width:7.5rem" aria-label="系统权限">${options}</select>`;
 }
 
 async function updateAdminUserRole(userId: number, role: string, select: HTMLSelectElement): Promise<void> {
     if (!Number.isFinite(userId) || !role) return;
     const message = document.getElementById("userManagementMessage");
     const previousRole = select.dataset.currentRole || "";
+    if (role === previousRole) return;
+    const name = select.closest("tr")?.cells[0]?.textContent || "";
+    const warning = role === "USER" ? "将恢复该账号原有的跑团身份，未设置时默认为玩家。" : "这会授予站点管理权限。若只需开房，请取消并在跑团身份中选择主持人。";
+    if (!confirm(`确定将 ${name} 的系统权限从「${SITE_LABELS[previousRole]}」改为「${SITE_LABELS[role]}」？\n${warning}`)) {
+        select.value = previousRole;
+        return;
+    }
     select.disabled = true;
     try {
         const response = await TrpgApi.put<ApiResponse<unknown>>(`/api/users/${userId}/role`, { role });
         if (!response.success) {
-            throw new Error(response.message || response.error || "用户组更新失败");
+            throw new Error(response.message || response.error || "系统权限更新失败");
         }
         select.dataset.currentRole = role;
+        const record = allUserRecords.find(item => item.id === userId);
+        if (record) record.role = role;
+        applyUserManagementFilter();
+        await loadUserManagement(true);
+        if (message?.classList.contains("error")) return;
         if (message) {
-            message.textContent = response.message || `已将用户组更新为 ${role}`;
+            message.textContent = response.message || `已将系统权限更新为 ${SITE_LABELS[role]}`;
             message.className = "settings-message success";
         }
     } catch (error) {

@@ -3,7 +3,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from flask import Blueprint, Response, current_app, request, session
+from flask import Blueprint, Response, current_app, request, send_file, session
 from trpg_server.logging_config import log_access_denied, log_user_action, user_action_text
 from trpg_server.responses import error_response, success_response
 from trpg_server.ruleset import RulesetSelectionError, builtin_registry
@@ -12,6 +12,7 @@ from trpg_server.scenario_import_jobs import AWAITING_MAIN_STATUS, public_job_pa
 from trpg_server.scenario_documents import validate_scenario_upload, ScenarioDocumentError
 from trpg_server.scenario_bundle import BundleError, build_narrative, normalize_bundle, scenario_from_result
 from trpg_server.scenario_import_publish import publish_import_job
+from trpg_server.scenario_import_review import review_details, review_image, skill_archive
 from trpg_server.scenario_package import (
     RULESET_MISMATCH_CODE,
     PackageError,
@@ -86,6 +87,17 @@ def _script_chunks(descriptor, record):
     version = record.get("scenario_version") or "1.0.0"
     chunks = load_knowledge_index(descriptor, version)
     return version, chunks or build_knowledge_chunks(record)
+
+
+@bp.get("/api/scenario-import/skill")
+def download_scenario_skill():
+    if (e := _login()): return e
+    try:
+        archive = skill_archive()
+    except OSError:
+        logger.exception("scenario_import.skill_unavailable")
+        return error_response("站点缺少完整的剧本拆分工具，请联系管理员", 503, "Skill unavailable")
+    return send_file(archive, mimetype="application/zip", as_attachment=True, download_name="scenario-import.zip")
 
 
 @bp.get("/api/scenario-import/rulesets")
@@ -302,6 +314,14 @@ def _import_scenario_package(raw: bytes, filename: str, selected_ruleset: str = 
         "ruleset_id": decision.ruleset_id,
     }
     job = store.create(owner_id=str(session["user_id"]), filename=filename, metadata=metadata)
+    # 预览就是发布时的输入；预设角色卡在 prepare_package_scenario 里已经过了与
+    # ``save_scenario_record → normalize_scenario_payload`` 同一套归一化，所以发布时
+    # 再归一化一次不会改 id，也不会掉卡。
+    store.save_intermediate(job["id"], "preview", scenario)
+    if narrative is not None:
+        store.save_intermediate(job["id"], "narrative", narrative)
+    stage_package_assets(store, job["id"], package.assets)
+    # 附件和图谱就绪后再通知轮询端可以审核。
     store.update(
         job["id"],
         script_id=script_id,
@@ -319,13 +339,6 @@ def _import_scenario_package(raw: bytes, filename: str, selected_ruleset: str = 
             "ruleset_source": decision.source,
         },
     )
-    # 预览就是发布时的输入；预设角色卡在 prepare_package_scenario 里已经过了与
-    # ``save_scenario_record → normalize_scenario_payload`` 同一套归一化，所以发布时
-    # 再归一化一次不会改 id，也不会掉卡。
-    store.save_intermediate(job["id"], "preview", scenario)
-    if narrative is not None:
-        store.save_intermediate(job["id"], "narrative", narrative)
-    stage_package_assets(store, job["id"], package.assets)
     log_user_action(
         logger,
         user_action_text(session.get("username"), "导入了剧本包 zip"),
@@ -386,6 +399,8 @@ def import_bundle():
         if len(raw) > int(current_app.config["SCENARIO_IMPORT_MAX_BYTES"]):
             return error_response("剧本包过大", 413, "Bundle too large")
         filename = Path(uploaded.filename or "scenario.veil-scenario.zip").name
+        if filename.lower() == "scenario-import.zip" and not is_scenario_package(raw):
+            return error_response("这是拆本工具包，请把它交给 AI，再选择 AI 返回的 .veil-scenario.zip 成品", 400, "Skill archive")
         # 剧本包 zip 走独立分支：包内已有完整剧本与图谱，再喂给 AI 分析纯属白烧 token。
         # 以 PK 魔数判断（而不是只看扩展名）：不是剧本包的 zip 也要给出「缺 manifest」
         # 这类可读错误，而不是含糊的 JSON 解析失败。
@@ -514,7 +529,31 @@ def import_bundle():
 def get_import(job_id):
     if (e := _login()): return e
     job = _job(job_id)
-    return success_response(public_job_payload(job)) if job else error_response("Import job not found", 404, "Not found")
+    if not job:
+        return error_response("Import job not found", 404, "Not found")
+    payload = public_job_payload(job)
+    if job.get("status") == "done":
+        # ZIP 导入和旧任务只保留中间结果，避免再往每四秒读取的 job.json 复制整本。
+        if not payload.get("preview"):
+            payload["preview"] = _store().load_intermediate(job_id, "preview")
+        payload["review"] = review_details(_store(), job)
+    return success_response(payload)
+
+
+@bp.get("/api/scripts/import/<job_id>/images/<int:index>")
+def get_review_image(job_id, index):
+    if (e := _login()): return e
+    job = _job(job_id)
+    image = review_image(_store(), job_id, index) if job and job.get("status") == "done" else None
+    if not image:
+        return error_response("未找到可预览的图片", 404, "Not found")
+    path, mime = image
+    response = send_file(path, mimetype=mime, conditional=False, etag=False)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return response
+
 
 @bp.get("/api/scripts/import/<job_id>/stream")
 def stream_import(job_id):
@@ -608,6 +647,10 @@ def delete_import_job(job_id):
             任务ID=job_id,
         )
         return error_response("只能删除自己的导入任务", 403, "Forbidden")
+    if job.get("status") == "done" and (job.get("metadata") or {}).get("mode") in ("package", "bundle"):
+        # 审核时放弃成品包，仅移除当前用户的暂存目录，绝不按剧本 id 清正式记录。
+        _store().discard(job_id)
+        return success_response({"jobId": job_id}, "Draft discarded")
     if job.get("status") not in DELETABLE_JOB_STATUSES:
         return error_response(
             "这个导入任务正在进行，不能直接删除；请先取消，或等它结束",
@@ -658,6 +701,8 @@ def publish_import(script_id):
     if (e := _login()): return e
     payload = request.get_json(silent=True) or {}; job = _job(str(payload.get("jobId", "")))
     if not job or int(job.get("script_id", 0)) != script_id: return error_response("Import job not found", 404, "Not found")
+    if job.get("status") == "published":
+        return error_response("这个剧本已发布，请刷新剧本库", 409, "Already published")
     stored = publish_import_job(
         _store(),
         current_app.config,

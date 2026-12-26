@@ -247,6 +247,22 @@ class Coc7Sanity:
             parts.append(segment)
         return "/".join(parts)
 
+    def normalize_ai_change(self, value: Any) -> str:
+        """在弹出投骰窗口前，按控制台约定解释损失并检查两个分支。"""
+        text = str(value).strip().lower().replace("／", "/").replace("−", "-")
+        if len(text) > 80:
+            raise ValueError("理智检定表达式过长")
+        # KP 常用单值 -1 或 1d4 表示失败损失。恢复必须显式给出成功/失败。
+        if re.fullmatch(r"-?(?:\d+|\d+d\d+)", text):
+            text = "0/" + text
+        parts = text.split("/")
+        if len(parts) != 2 or not all(part.strip() for part in parts):
+            raise ValueError("请填写理智检定的成功/失败损失，例如 0/1 或 1/1d4")
+        normalized = self.normalize_change(text)
+        for expr in normalized.split("/"):
+            _roll_value(expr, lambda sides: 1)  # 复用结算器的格式和范围校验，不掷真实骰
+        return normalized
+
     def max_loss(self, expression: Any) -> int:
         """一次 SAN 变化的最大损失；用于「掷出 100 取最大值」。"""
         return coc7_rules.max_of_expression(expression)

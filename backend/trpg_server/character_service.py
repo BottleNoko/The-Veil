@@ -901,7 +901,9 @@ def _apply_item_change(payload: dict[str, Any], existing: dict[str, Any], change
         None,
     )
     if row is None:
-        equipment.append({"name": name, "quantity": amount, "weight": "", "volume": "", "notes": note})
+        fields = change.get("fields") if isinstance(change.get("fields"), dict) else {}
+        equipment.append({"name": name, "quantity": amount, "weight": fields.get("weight", ""),
+                          "volume": fields.get("volume", ""), "notes": note})
     else:
         row["quantity"] = max(1, min(999, _bounded_int(row.get("quantity"), 1, 999, 1) + amount))
         if note and not str(row.get("notes") or "").strip():

@@ -153,12 +153,13 @@ def chat():
     message_data = request.get_json(silent=True)
     if not message_data:
         return error_response("Please provide message data", 400, "No data")
-    return run_turn(
+    from trpg_server.turn_resume import run_once
+    return run_once(message_data, lambda: run_turn(
         message_data,
         prefix_cache=_PREFIX_CACHE,
         exact_cache=_EXACT_CACHE,
         semantic_cache=_SEMANTIC_CACHE,
-    )
+    ))
 
 
 @bp.route("/api/messages", methods=["POST"])

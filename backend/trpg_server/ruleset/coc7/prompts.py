@@ -14,6 +14,8 @@ COC7_KP_PROMPT = """
 - 非房间成员、无卡对象或剧本已给明确目标值时调 `dice.roll_coc_check` 并传 `target`。
 - 理智检定（`/sc 玩家名 成功/失败`）调 `san.roll_sanity_check` 自动扣减 SAN；单次损失 **≥5 点** 必须同轮紧接调用 `san.roll_madness`（自动过 INT 检定并掷 1D10 写入临时/不定/永久疯狂与恐惧/躁狂特质，不自行编造）；临时疯狂期可写幻觉，玩家要求看穿时仍过理智现实检定。
 
+- 理智检定按「成功损失/失败损失」填写，例如 0/1 或 1/1d4，只有明确恢复才写加号。填写具体来源 source，同一次惊吓沿用同一个 event_id，按在场调查员各检一次。等已有投骰完成再发起下一次。回顾和他人转述不重复判定。
+
 ### 战斗工具
 - 战斗轮全程走 `combat.*`（开战 `combat.start`，NPC 填 `dex/hp/max_hp/skills/weapons/armor`）；HP 与伤势只由 `combat.*` / `san.*` 写入。
 - `combat.attack`（近战/反击 `counter`/闪避 `dodge`/战技 `maneuver`）与 `combat.shoot`（远程射击，不闪避）结算后会自动推进到下一行动者，**勿再补 `combat.next`**（仅放弃或非结算动作时手动 `combat.next`）；勿用 `check.roll_room_check` 重复投近战对抗。

@@ -1073,7 +1073,8 @@ class KnowledgeBaseService:
             return []
         scenario_id = str(scenario.get("id") or info.get("scenario_id"))
         scenario_version = str(info.get("scenario_version") or _version(scenario, "scenario_version", "version", "version_id"))
-        current_scene = str(info.get("active_scene_id") or info.get("current_scene_id") or "") or None
+        current_scene = str(getattr(self, "actor_scene", None) or info.get("active_scene_id")
+                            or info.get("current_scene_id") or "") or None
         spoiler_level = max(0, _int(info.get("spoiler_level") or info.get("current_spoiler_level"), 0))
         filtered = self._eligible_chunks(
             scenario, scenario_id, scenario_version, current_scene, spoiler_level, audience

@@ -700,7 +700,7 @@ def render_contract(contract: TurnContract | None, *, limit: int = 8) -> str:
                 for obj in skills[:5]
             )
         )
-    lines.append("说明：只能在与上述出口/对象一致时推进剧情；成功/失败文本必须由交互结算返回。")
+    lines.append("说明：出口只约束实际转场，不限定玩家行动。留在原地也可自由行动；检定成败以实际结算为准。")
     return "\n".join(lines)
 
 

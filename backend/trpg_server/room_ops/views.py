@@ -16,7 +16,7 @@ from trpg_server.room_ops.access import (
     _is_active_member,
     _is_elevated,
     _is_member_online,
-    _live_member_role,
+    _member_identity,
     _normalize_members,
     _room_permission_label,
 )
@@ -280,8 +280,7 @@ def _room_summary(info):
 
     def _member_view(member):
         # 角色以账号数据库为准，避免降级后成员仍显示为管理员配色/标签。
-        role = _live_member_role(member)
-        view = {**member, "role": role}
+        view = {**member, **_member_identity(member)}
         view["is_active"] = _is_active_member(member)
         view["is_online"] = _is_member_online(member, info.get("id"))
         view["permission_label"] = _room_permission_label(view, info)

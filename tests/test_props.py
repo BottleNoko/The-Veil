@@ -21,6 +21,7 @@ from trpg_server.app_factory import create_app
 from trpg_server.agents.context import AgentRequestContext
 from trpg_server.agents.tools.props import (
     execute_create_prop,
+    execute_publish_prop,
     execute_reveal_prop,
     execute_update_prop,
 )
@@ -727,11 +728,48 @@ def test_tool_reveal_partial_recipients(tmp_path):
         context,
     )
     assert result["ok"] is True
+    assert result["skipped_recipients"] == [99]
+    assert "未收到" in result["summary"] and "99" in result["summary"]
     spec = store.read_prop(context.room_dir, created["prop_id"])
     assert spec["visibility"] == {"mode": "partial", "revealed_to": [2]}
     messages = json.loads((context.room_dir / "messages.json").read_text(encoding="utf-8"))
     assert messages[-1]["content"] == "他递来一封信。"
     assert messages[-1]["metadata"]["revealed_to"] == [2]
+
+
+@pytest.mark.parametrize("tool, field", [(execute_create_prop, "reveal_to"), (execute_publish_prop, "to")])
+def test_mixed_prop_recipients_private_receipt(tmp_path, monkeypatch, tool, field):
+    context = _tool_context(tmp_path)
+    info = context.room_info()
+    info["members"].extend([
+        {"user_id": 3, "room_role": "admin", "is_active": True, "status": "removed"},
+        {"user_id": 4, "room_role": "member", "is_active": False},
+    ])
+    (context.room_dir / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    captured = []
+    monkeypatch.setattr(
+        "trpg_server.immersive.broadcast.emit",
+        lambda event, payload, audience: captured.append((payload, audience)),
+    )
+    result = tool(_tool_create_args(**{field: [2, "2", 3, 4, 99, 99]}), context)
+    assert result["ok"] and result["visibility"] == "partial"
+    assert result["skipped_recipients"] == [3, 4, 99]
+    assert "3、4、99" in result["summary"] and "未收到" in result["summary"]
+    assert len(captured) == 1
+    payload, audience = captured[0]
+    assert set(audience) == {1, 2}
+    assert payload["metadata"]["revealed_to"] == [2]
+    assert "skipped_recipients" not in payload and "skipped_recipients" not in payload["metadata"]
+    assert len(context.room_messages()) == 1
+    assert context.room_messages()[0]["content"] == payload["content"] == "递来一件道具：一封密信"
+
+    # 空名单、错误格式或全员失效，均不能改变已有可见范围。
+    for invalid in ([99, 3, 4], [], [2, "all"], [2, False], [2, 3.5]):
+        failed = execute_reveal_prop({"prop_id": result["prop_id"], "to": invalid}, context)
+        assert not failed["ok"]
+    assert len(captured) == len(context.room_messages()) == 1
+    spec = store.read_prop(context.room_dir, result["prop_id"])
+    assert spec["visibility"] == {"mode": "partial", "revealed_to": [2]}
 
 
 def test_prompt_directive_only_revealed_and_redacted(tmp_path):
@@ -1681,6 +1719,28 @@ def test_render_failure_does_not_leak_internal_error(tmp_path, monkeypatch):
     assert payload["error"] == "prop.render_failed"
     assert payload.get("trace_id")
     assert "secret" not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_manual_reveal_reports_stale_selection_only_to_kp(tmp_path):
+    room_id = _api_room(tmp_path)
+    client = _api_app(tmp_path).test_client()
+    _login(client)
+    created = _create(client, room_id)
+    url = f"/api/rooms/{room_id}/props/{created['id']}/reveal"
+    response = client.post(url, json={"to": [2, "2", 99]}, headers=_headers())
+    assert response.status_code == 200
+    data = response.get_json()["data"]
+    assert data["skipped_recipients"] == [99]
+    assert data["prop"]["visibility"] == {"mode": "partial", "revealed_to": [2]}
+    assert data["message"]["metadata"]["revealed_to"] == [2]
+    assert "skipped_recipients" not in json.dumps(data["message"])
+    failure = client.post(url, json={"to": [99]}, headers=_headers())
+    assert failure.status_code == 400 and failure.get_json()["skipped_recipients"] == [99]
+    invalid = client.post(url, json={"to": [True, 2]}, headers=_headers())
+    assert invalid.status_code == 400
+    room = tmp_path / "rooms" / room_id
+    assert store.read_prop(room, created["id"])["visibility"] == data["prop"]["visibility"]
+    assert len(json.loads((room / "messages.json").read_text(encoding="utf-8"))) == 1
 
 
 def test_partial_reveal_socket_audience_limited(tmp_path, monkeypatch):

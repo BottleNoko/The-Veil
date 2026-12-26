@@ -1132,3 +1132,78 @@ body:has(.home-chat-body[data-room-layout="canvas"][data-ws-size="narrow"]) {
         transition: none;
     }
 }
+
+/* COC7 floating stage. In normal canvas mode the stage remains a grid item. */
+#wsMapBox { display: contents; }
+#wsMiniBar, #wsMiniGrip { display: none; }
+.home-chat-body[data-mini-map] { position: relative; }
+[data-mini-map] #wsMapBox {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    z-index: 19;
+    border: 1px solid #a68b5b;
+    border-radius: 12px;
+    background: #192324;
+    box-shadow: 0 8px 26px #0004;
+    overflow: hidden;
+}
+[data-mini-map] #wsMiniBar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px 0 10px;
+    flex: 0 0 36px;
+    background: #192324;
+    color: #ebd4ac;
+    font-size: 13px;
+    white-space: nowrap;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+}
+[data-mini-map] #wsMiniBar button {
+    color: inherit;
+    font: inherit;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    border-radius: 6px;
+    width: 30px;
+    height: 30px;
+}
+#wsMiniTools { margin-left: auto; }
+[data-mini-map] #wsMiniBar button:hover { background: #ffffff20; }
+#wsMapBox.is-large #wsMiniExpand i::before { content: "\f066"; }
+[data-mini-map] #wsMapBox #wsStageHost { display: block !important; flex: 1; }
+[data-mini-map] .ws-stage-controls,
+[data-mini-map] #wsMapBox:not(.is-large) :is(.vmap-turnbar,.vmap-hint,.vmap-fog-toggle) { display: none !important; }
+[data-mini-map] #wsMapBox:not(.is-large) #wsMiniGrip {
+    display: block;
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    width: 23px;
+    height: 23px;
+    background: repeating-linear-gradient(45deg,#d8bc88 0 2px,#302e29 2px 5px);
+    clip-path: polygon(0 0,100% 100%,0 100%);
+    cursor: nesw-resize;
+    touch-action: none;
+    z-index: 8;
+}
+@media (min-width: 1000px) {
+    [data-mini-map] .home-room-members:not(.is-collapsed) {
+        --home-sidebar-width: var(--mini-width,260px);
+        margin-top: var(--mini-space,0);
+    }
+}
+@media (min-width: 1000px) {
+    [data-mini-available] #wsLayoutFloat { bottom: 82px; right: 18px; }
+}
+/* Keep the off-screen members drawer from scrolling the entire chat sideways
+   on the transition from desktop to phone width. */
+@media (max-width: 800px) {
+    #mainContent:has(#home.active [data-mini-available][data-room-layout="conversation"]) {
+        overflow: clip !important;
+    }
+}

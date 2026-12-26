@@ -2,9 +2,9 @@
 """把剧本包 JSON（``.veil-scenario.json``）打包成《帷幕》可直接导入的 zip。
 
 用法：
-    python build_package.py bundle.json -o 剧本名.veil-scenario.zip
-    python build_package.py bundle.json -o out.zip --assets ./assets --cover cover.png
-    python build_package.py scenario.json --narrative narrative.json -o out.zip
+    python3 build_package.py bundle.json -o 剧本名.veil-scenario.zip
+    python3 build_package.py bundle.json -o out.zip --assets ./assets --cover cover.png
+    python3 build_package.py scenario.json --narrative narrative.json -o out.zip
 
 产出结构（与站内「导出剧本包」完全一致）::
 
@@ -30,6 +30,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import validate_bundle as vb  # noqa: E402  （同目录脚本，复用同一套归一化/校验规则）
+import validate_package as vp  # noqa: E402
 
 PACKAGE_FORMAT = "veil-scenario-package"
 PACKAGE_VERSION = 1
@@ -47,12 +48,10 @@ def _text(value: Any) -> str:
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except OSError as exc:
-        raise SystemExit(f"读取失败：{exc}")
     except json.JSONDecodeError as exc:
-        raise SystemExit(f"JSON 解析失败：第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}")
+        raise ValueError(f"JSON 解析失败：第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}") from exc
     if not isinstance(payload, dict):
-        raise SystemExit("输入必须是一个 JSON 对象")
+        raise ValueError("输入必须是一个 JSON 对象")
     return payload
 
 
@@ -103,7 +102,7 @@ def ensure_graph(narrative: dict[str, Any], modules: list[dict[str, Any]]) -> di
     locations = [node for node in tree if node.get("kind") in {"act", "area", "location"}]
     start = narrative.get("start") if isinstance(narrative.get("start"), dict) else {}
     if _text(start.get("location_id")) not in {node["id"] for node in nodes} and locations:
-        narrative["start"] = {"location_id": locations[0]["id"]}
+        narrative["start"] = {**start, "location_id": locations[0]["id"]}
     return narrative
 
 
@@ -138,19 +137,39 @@ def prefix_trigger_assets(modules: list[dict[str, Any]]) -> int:
     return changed
 
 
-def collect_assets(assets_dir: Path | None, cover: Path | None) -> dict[str, bytes]:
-    """收集包内资源：``--assets`` 目录整体进包，``--cover`` 额外放进 assets/ 根。"""
+def collect_assets(
+    assets_dir: Path | None, cover: Path | None, scenario: dict, narrative: dict, include_unreferenced: bool
+) -> dict[str, bytes]:
+    """默认只带明确引用的素材。保留正文内嵌的资源链接，不追踪目录中的符号链接。"""
     files: dict[str, bytes] = {}
     if assets_dir is not None:
         if not assets_dir.is_dir():
-            raise SystemExit(f"--assets 不是目录：{assets_dir}")
+            vb.issue("error", "--assets", f"不是目录：{assets_dir}")
+            return files
+        required = vp.required_assets(scenario, narrative)
+        document = json.dumps([scenario, narrative], ensure_ascii=False)
         for path in sorted(assets_dir.rglob("*")):
-            if path.is_file():
-                files[f"{ASSET_ROOT}/{path.relative_to(assets_dir).as_posix()}"] = path.read_bytes()
+            name = f"{ASSET_ROOT}/{path.relative_to(assets_dir).as_posix()}"
+            if path.is_symlink():
+                vb.issue("warn", name, "跳过符号链接")
+                continue
+            if not path.is_file():
+                continue
+            if not include_unreferenced and name not in required:
+                # 与站点 rewrite_inbound_assets 一样按完整路径匹配，避免 a.jpg 和 a.jpg.bak 混淆。
+                if not re.search(r"(?<![A-Za-z0-9_.\-/])" + re.escape(name) + r"(?![A-Za-z0-9_.\-])", document):
+                    vb.issue("warn", name, "没有引用，未打入剧本包；如需保留请登记到 scenario.assets")
+                    continue
+            files[name] = path.read_bytes()
     if cover is not None:
         if not cover.is_file():
-            raise SystemExit(f"--cover 文件不存在：{cover}")
-        files[f"{ASSET_ROOT}/{cover.name}"] = cover.read_bytes()
+            vb.issue("error", "--cover", f"封面文件不存在：{cover}")
+        else:
+            name = f"{ASSET_ROOT}/{cover.name}"
+            data = cover.read_bytes()
+            if name in files and data != files[name]:
+                vb.issue("error", name, "封面和同名素材内容不同，请改名")
+            files[name] = data
     return files
 
 
@@ -199,7 +218,7 @@ def readme_text(scenario: dict[str, Any], manifest: dict[str, Any], asset_count:
     lines = [
         f"# {scenario.get('title') or '未命名剧本'}",
         "",
-        "这是《帷幕》剧本包，可在站内「剧本 → 导入 → 导入剧本包」直接导回。",
+        "这是《帷幕》剧本包，可在站内「探索发现 → 剧本 → 导入剧本 → 剧本包」直接导回。",
         "",
         "| 文件 | 说明 |",
         "| --- | --- |",
@@ -227,22 +246,34 @@ def main() -> int:
     parser.add_argument("bundle", help="剧本包 JSON（.veil-scenario.json）或 scenario.json")
     parser.add_argument("--narrative", help="配合 scenario.json 使用的 narrative.json")
     parser.add_argument("-o", "--output", help="输出 zip 路径（默认与输入同名 .veil-scenario.zip）")
-    parser.add_argument("--assets", help="资源目录，整体复制进包内 assets/")
+    parser.add_argument("--assets", help="资源目录，默认复制剧本中引用的文件")
+    parser.add_argument("--include-unreferenced", action="store_true", help="一并打包未引用文件，仅用于已核清权限的资源目录")
     parser.add_argument("--cover", help="封面图片，复制进包内 assets/")
     parser.add_argument("--id", dest="scenario_id", default="", help="写进 scenario.json 的剧本 id（导入时会重新分配）")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出打包摘要")
     args = parser.parse_args()
+    try:
+        return build(args)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            errors = [{"level": "error", "where": args.bundle, "message": str(exc)}]
+            print(json.dumps({"output": None, "errors": errors, "warnings": []}, ensure_ascii=False))
+        else:
+            print(f"读写失败：{exc}", file=sys.stderr)
+        return 2
 
+
+def build(args: argparse.Namespace) -> int:
     source = Path(args.bundle)
     payload = _read_json(source)
     vb.issues.clear()
 
-    if _text(payload.get("format")) == vb.FORMAT or isinstance(payload.get("scenario"), dict):
-        bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
+    bundle = payload.get("bundle") if isinstance(payload.get("bundle"), dict) else payload
+    if _text(bundle.get("format")) == vb.FORMAT or isinstance(bundle.get("scenario"), dict):
         narrative_raw = bundle.get("narrative")
     else:
         # 也接受「scenario.json + --narrative narrative.json」这种已被站内解析过的输入。
-        bundle = {"scenario": payload}
+        bundle = {"scenario": payload, "modules": payload.get("modules")}
         narrative_raw = _read_json(Path(args.narrative)) if args.narrative else None
 
     modules = vb.normalize_modules(bundle)
@@ -250,18 +281,15 @@ def main() -> int:
     ensure_graph(narrative, modules)
     # 顶层 triggers[] 必须投影进场景模块再写包：包里的 scenario.json 只带模块，
     # 站内 zip 导入不读顶层 triggers，漏了这一步整份触发器的线索全部丢失。
-    triggers = vb.apply_triggers(bundle, modules, narrative)
+    vb.apply_triggers(bundle, modules, narrative)
     # 预设角色卡（Excel 人物卡 → 站内角色卡）：归一化（补稳定 id、丢无名坏卡）后
     # 原样写进 scenario.json，站内包导入即恢复成剧本的 preset_characters。
     preset_characters = vb.normalize_preset_characters(bundle)
     prefix_trigger_assets(modules)
     vb.quality_checks({"modules": modules, "narrative": narrative})
 
-    errors = [item for item in vb.issues if item["level"] == "error"]
-    warns = [item for item in vb.issues if item["level"] == "warn"]
-
-    assets = collect_assets(Path(args.assets) if args.assets else None, Path(args.cover) if args.cover else None)
-    cover_rel = f"{ASSET_ROOT}/{Path(args.cover).name}" if args.cover else ""
+    raw = bundle.get("scenario") if isinstance(bundle.get("scenario"), dict) else {}
+    cover_rel = f"{ASSET_ROOT}/{Path(args.cover).name}" if args.cover else _text(raw.get("cover"))
     scenario_id = _text(args.scenario_id) or f"skill-{int(time.time() * 1000)}"
     scenario = build_scenario(
         bundle,
@@ -279,6 +307,13 @@ def main() -> int:
         "generator": "scenario-import-skill",
     }
 
+    assets = collect_assets(
+        Path(args.assets) if args.assets else None, Path(args.cover) if args.cover else None,
+        scenario, narrative, args.include_unreferenced,
+    )
+    vp.check_assets(scenario, narrative, set(assets), vb.issue)
+    errors = [item for item in vb.issues if item["level"] == "error"]
+    warns = [item for item in vb.issues if item["level"] == "warn"]
     manifest = {
         "format": PACKAGE_FORMAT,
         "version": PACKAGE_VERSION,
@@ -296,23 +331,25 @@ def main() -> int:
         "preset_character_count": len(preset_characters),
     }
 
-    output = Path(args.output) if args.output else source.with_name(f"{source.stem}.veil-scenario.zip")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2))
-        archive.writestr(SCENARIO_NAME, json.dumps(scenario, ensure_ascii=False, indent=2))
-        archive.writestr(NARRATIVE_NAME, json.dumps(narrative, ensure_ascii=False, indent=2))
-        for name, data in assets.items():
-            archive.writestr(name, data)
-        archive.writestr(README_NAME, readme_text(scenario, manifest, len(assets), narrative))
+    stem = source.stem.removesuffix(".veil-scenario")
+    output = Path(args.output) if args.output else source.with_name(f"{stem}.veil-scenario.zip")
+    if not errors:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(MANIFEST_NAME, json.dumps(manifest, ensure_ascii=False, indent=2))
+            archive.writestr(SCENARIO_NAME, json.dumps(scenario, ensure_ascii=False, indent=2))
+            archive.writestr(NARRATIVE_NAME, json.dumps(narrative, ensure_ascii=False, indent=2))
+            for name, data in assets.items():
+                archive.writestr(name, data)
+            archive.writestr(README_NAME, readme_text(scenario, manifest, len(assets), narrative))
 
     summary = {
-        "output": str(output),
+        "output": str(output) if not errors else None,
         "modules": len(modules),
         "nodes": len(narrative["nodes"]),
         "edges": len(narrative["edges"]),
         "assets": len(assets),
-        "triggers": len(triggers),
+        "triggers": manifest["trigger_count"],
         "preset_characters": len(preset_characters),
         "errors": errors,
         "warnings": warns,
@@ -320,16 +357,17 @@ def main() -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print(f"已写出：{output}")
+        print(f"未写出：{output}" if errors else f"已写出：{output}")
         print(
             f"模块 {len(modules)}，节点 {len(narrative['nodes'])}，"
-            f"边 {len(narrative['edges'])}，触发器 {len(triggers)}，"
+            f"边 {len(narrative['edges'])}，触发器 {manifest['trigger_count']}，"
             f"预设角色卡 {len(preset_characters)}，资源 {len(assets)}"
         )
         for item in errors + warns:
             print(f"[{item['level'].upper():5}] {item['where']}: {item['message']}")
         print(f"ERROR {len(errors)} / WARN {len(warns)}")
-        print(f"自检：python validate_package.py \"{output}\"")
+        if not errors:
+            print(f"自检：python3 validate_package.py \"{output}\"")
     return 1 if errors else 0
 
 

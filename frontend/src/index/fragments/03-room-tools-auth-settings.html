@@ -1355,7 +1355,7 @@
                                 <div class="permission-settings-header">
                                     <div>
                                         <h4>用户管理</h4>
-                                        <p class="text-muted">查看全站用户、在线状态与登录信息，并可直接模拟登录到指定账号。</p>
+                                        <p class="text-muted">只想让朋友开房时，保留「普通用户」，把跑团身份改为「主持人」即可。站主和管理员不受跑团身份限制。</p>
                                         <p class="text-muted user-management-legend mb-0">
                                             「状态」表示账号是否可用：<strong>active</strong> 正常、<strong>inactive</strong> 停用、<strong>banned</strong> 封禁；
                                             「在线情况」表示该用户当前是否有活跃连接（在线 / 离线）。二者相互独立，<strong>离线用户同样可以模拟登录</strong>。
@@ -1372,12 +1372,12 @@
                                         </button>
                                         <div class="user-management-filter-panel" id="userFilterPanel" hidden>
                                             <label class="user-filter-field">
-                                                <span>用户组</span>
+                                                <span>系统权限</span>
                                                 <select id="userFilterRole" class="form-select form-select-sm">
-                                                    <option value="">全部用户组</option>
-                                                    <option value="USER">USER</option>
-                                                    <option value="ADMIN">ADMIN</option>
-                                                    <option value="OWNER">OWNER</option>
+                                                    <option value="">全部系统权限</option>
+                                                    <option value="USER">普通用户</option>
+                                                    <option value="ADMIN">管理员</option>
+                                                    <option value="OWNER">站主</option>
                                                 </select>
                                             </label>
                                             <div class="user-filter-field">
@@ -1402,7 +1402,7 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <input type="search" class="form-control user-management-search" id="userManagementSearch" placeholder="搜索用户名 / 邮箱 / 用户组 / 状态">
+                                    <input type="search" class="form-control user-management-search" id="userManagementSearch" placeholder="搜索用户名 / 邮箱 / 系统权限 / 跑团身份 / 状态">
                                     <div class="settings-message" id="userFilterSummary" aria-live="polite"></div>
                                 </div>
                                 <div class="table-responsive">
@@ -1411,7 +1411,8 @@
                                             <tr>
                                                 <th>用户名</th>
                                                 <th>邮箱</th>
-                                                <th>角色</th>
+                                                <th>系统权限</th>
+                                                <th>跑团身份</th>
                                                 <th>状态</th>
                                                 <th>在线情况</th>
                                                 <th>注册时间</th>
@@ -1420,7 +1421,7 @@
                                             </tr>
                                         </thead>
                                         <tbody id="userManagementList">
-                                            <tr><td colspan="8" class="text-muted">正在加载用户信息...</td></tr>
+                                            <tr><td colspan="9" class="text-muted">正在加载用户信息...</td></tr>
                                         </tbody>
                                     </table>
                                 </div>
@@ -1774,7 +1775,7 @@
                                         <select class="form-select" id="voiceEngine">
                                             <option value="system">system（浏览器系统音色，内置 9 种音色配置）</option>
                                             <option value="local">local（本地 Kokoro 多音色引擎）</option>
-                                            <option value="cloud">cloud（云端占位，未实现）</option>
+                                            <option value="cloud">cloud（CosyVoice 3.5 Plus 旁白，本地 NPC）</option>
                                         </select>
                                     </div>
                                     <div class="col-md-4">
@@ -1823,16 +1824,7 @@
                                         </label>
                                     </div>
                                     <div class="col-md-4">
-                                        <label for="voiceCloudBaseUrl">云端占位：Base URL</label>
-                                        <input type="text" class="form-control" id="voiceCloudBaseUrl" maxlength="500" placeholder="本阶段不调用">
-                                    </div>
-                                    <div class="col-md-4">
-                                        <label for="voiceCloudModel">云端占位：模型</label>
-                                        <input type="text" class="form-control" id="voiceCloudModel" maxlength="120" placeholder="本阶段不调用">
-                                    </div>
-                                    <div class="col-md-4">
-                                        <label>云端占位：凭据</label>
-                                        <input type="text" class="form-control" value="统一使用「模型设置」中的 AI 平台" disabled>
+                                        <small>仅本机播放时将旁白发给百炼北京区。运行「配置帷幕Plus.command」设置密钥。缺少配置或合成失败时优先使用本地音色。切回 local 可停止云端合成。</small>
                                     </div>
                                 </div>
                                 <small class="form-text text-muted d-block mt-2">房间只能收紧：开关只关不开、字符/小时上限只降、ducking 级别只升。修改后按现有设置页保存确认流程生效。</small>
@@ -2616,8 +2608,12 @@
                             <label class="auth-floating-label" for="registerUsername" data-i18n="auth.label.username">用户名</label>
                         </div>
                         <div class="auth-floating-field">
+                            <input type="text" class="auth-floating-input" id="registerNickname" maxlength="32" autocomplete="nickname">
+                            <label class="auth-floating-label" for="registerNickname">昵称（选填，默认用账号名）</label>
+                        </div>
+                        <div class="auth-floating-field">
                             <input type="email" class="auth-floating-input" id="registerEmail" name="email" autocomplete="email">
-                            <label class="auth-floating-label" for="registerEmail" data-i18n="auth.label.email">电子邮件</label>
+                            <label class="auth-floating-label" for="registerEmail">电子邮件（选填）</label>
                         </div>
                         <div class="auth-floating-field">
                             <input type="password" class="auth-floating-input" id="registerPassword" name="new-password" autocomplete="new-password">

@@ -129,9 +129,9 @@ class ScenarioController {
     /**
      * 统一导入入口：规则集与导入类型在同一个弹窗里选，选完就按类型走既有流程。
      *
-     * 取消弹窗即什么都不发生（不弹文件框、不碰草稿）。三条流程的行为一字未改：
+     * 取消弹窗不会打开文件框或改动草稿。
      * 文档仍有草稿前置检查与补充材料 / 识图开关，素材包仍是「解压选主文档 → 补充
-     * 材料」两阶段，剧本包仍是校验后直接发布——这里只是把规则集**带过去**。
+     * 材料」两阶段，剧本包校验后进入发布前预览。
      */
     private async onImportScenarioEntryClick(): Promise<void> {
         // 上一次弹了文件框却没选文件时，这里的残留值不该影响这一次导入。
@@ -440,7 +440,7 @@ class ScenarioController {
         await this.refreshImportJobs();
     }
 
-    /** 导入剧本包（zip 或 JSON）：不调用 AI，校验、还原后直接发布。 */
+    /** 导入剧本包（zip 或 JSON）：不调用 AI，暂存后进入与后台任务相同的审核入口。 */
     private async onImportScenarioBundle(file: File): Promise<void> {
         // 规则集只对紧接着的这一次上传生效；从「导入剧本文档」入口拖进来的 .zip/.json
         // 没走过入口弹窗，这里补一次选择——取消即中止，不让它悄悄落到默认规则集。
@@ -451,20 +451,17 @@ class ScenarioController {
             if (!selection) return;
             ruleset = selection.ruleset;
         }
-        if (file.name.toLowerCase().endsWith(".zip")) {
-            this.view.showMessage("已识别为剧本包，直接导入（不经过 AI 分析）");
-        }
         this.view.showConversionProgress(file.name, false);
         this.view.setImportProgressHandlers(null);
         this.view.updateConversionProgress(0, "active", "正在校验剧本包");
         try {
             const started = await this.model.importBundle(file, ruleset);
             const finished = await this.model.waitForImportJob(started.jobId, (progress) => this.view.updateImportJobProgress(progress));
-            const scenario = await this.model.publishImport(started.scriptId || finished.script_id, started.jobId);
-            this.view.updateConversionProgress(3, "complete", "剧本包已导入并发布");
             this.view.closeConversionProgress();
-            this.renderScenarioList();
-            this.view.showMessage(`剧本包已导入并发布：${scenario.title}`);
+            await this.refreshImportJobs();
+            if (finished.status === "done") {
+                await this.reviewImportJob({ ...finished, preview: finished.preview || started.preview });
+            }
         } catch (error) {
             this.view.updateConversionProgress(0, "error", scenarioErrorMessage(error));
             await new Promise((resolve) => window.setTimeout(resolve, 500));
@@ -660,9 +657,10 @@ class ScenarioController {
      */
     private async onImportJobAbandon(job: ScenarioImportJob): Promise<void> {
         const awaitingMain = job.status === "needs_main";
+        const staged = job.status === "done" && ["package", "bundle"].includes(job.metadata?.mode || "");
         const confirmed = await window.TrpgDialog?.confirm({
-            title: awaitingMain ? "放弃这次素材包导入" : "放弃这次导入",
-            message: awaitingMain
+            title: staged ? "丢弃未发布的剧本包" : awaitingMain ? "放弃这次素材包导入" : "放弃这次导入",
+            message: staged ? "将删除本次暂存的剧本和附件，已有剧本和房间不会受到影响。确定丢弃吗？" : awaitingMain
                 ? "将删除这个素材包已经解压出来的临时文件（还没开始导入，不会有任何剧本内容落盘）。确定放弃吗？"
                 : "将删除这次导入的临时文件、已生成的向量与知识索引，之后无法恢复。确定放弃吗？",
             confirmText: "放弃",
@@ -670,11 +668,11 @@ class ScenarioController {
         });
         if (!confirmed) return;
         try {
-            if (awaitingMain) await this.model.deleteImportJob(job.id);
+            if (awaitingMain || staged) await this.model.deleteImportJob(job.id);
             else await this.model.abandonImportJob(job.id);
             this.importJobStates.delete(job.id);
             await this.refreshImportJobs();
-            this.view.showMessage(awaitingMain ? "已放弃这次素材包导入，解压出的临时文件已清理" : "已放弃本次导入，已导入的临时内容与向量已清理");
+            this.view.showMessage(staged ? "已丢弃未发布的剧本包" : awaitingMain ? "已放弃这次素材包导入，解压出的临时文件已清理" : "已放弃本次导入，已导入的临时内容与向量已清理");
         } catch (error) {
             this.view.showMessage(`放弃导入失败：${scenarioErrorMessage(error)}`, true);
         }
@@ -683,27 +681,25 @@ class ScenarioController {
     /** 后台导入完成后的审核与发布：用户可修改基础信息，确认后落盘。 */
     private async reviewImportJob(job: ScenarioImportJob): Promise<void> {
         if (this.reviewingJobs.has(job.id)) return;
-        let current = job;
-        if (!current.preview) {
-            try { current = await this.model.getImportJob(job.id); } catch { /* 下面统一提示 */ }
-        }
-        if (!current.preview) {
-            this.view.showMessage("导入已完成，但预览数据缺失；请在任务卡片上点击「重试」重新生成", true);
-            return;
-        }
-        const preview = current.preview;
         this.reviewingJobs.add(job.id);
         try {
+            const current = job.preview ? job : await this.model.getImportJob(job.id);
+            if (current.status !== "done" || !current.preview) {
+                this.view.showMessage(current.status === "published" ? "该剧本已发布" : "暂时无法读取预览，请刷新任务后再试", true);
+                await this.refreshImportJobs();
+                return;
+            }
+            const preview = current.preview;
             const edited = await this.view.showImportReview(preview, current);
             if (!edited) return;
             await this.model.saveImportPreview(current.id, { ...preview, ...edited });
             const scenario = await this.model.publishImport(current.script_id, current.id);
-            await this.model.loadScenarios();
+            this.importJobStates.set(current.id, "published");
             this.renderScenarioList();
             await this.refreshImportJobs();
             this.view.showMessage(`剧本已发布：${scenario.title}`);
         } catch (error) {
-            this.view.showMessage(`发布失败：${scenarioErrorMessage(error)}`, true);
+            this.view.showMessage(`审核或发布失败：${scenarioErrorMessage(error)}`, true);
         } finally {
             this.reviewingJobs.delete(job.id);
         }

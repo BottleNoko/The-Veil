@@ -5,6 +5,7 @@ import uuid
 import secrets
 from datetime import timedelta
 
+from trpg_server import invitations
 from flask import Blueprint, current_app, request, session
 
 from trpg_server.logging_config import log_user_action, user_action_text
@@ -70,6 +71,7 @@ def _user_payload(user):
         "two_factor_enabled": user.get("two_factor_enabled", False),
         "must_change_password": bool(user.get("must_change_password")),
         "csrf_token": session.get(CSRF_SESSION_KEY),
+        "access": invitations.access(user.get("id")),
     }
 
 
@@ -102,11 +104,11 @@ def register():
         username = user_data.get("username")
         password = user_data.get("password")
         confirm_password = user_data.get("confirm_password")
-        email = user_data.get("email")
+        email = user_data.get("email") or ""
         terms_accepted = user_data.get("terms_accepted") is True
-        if not username or not password or not email:
+        if not username or not password or not all(isinstance(v, str) for v in (username, password, email)):
             return error_response(
-                "Please provide username, password, and email",
+                "Please provide username and password",
                 400,
                 "Incomplete data",
             )
@@ -115,6 +117,8 @@ def register():
         if password != confirm_password:
             return error_response("Passwords do not match", 400, "Passwords do not match")
 
+        if invitations.enabled():
+            return invitations.register(_get_user_manager(), username, password, email, ip_address, user_data)
         result = _register_user(
             _get_user_manager(),
             username,
@@ -193,6 +197,9 @@ def login():
             用户ID=user["id"],
             IP=ip_address,
         )
+        if invitations.enabled():
+            user = manager.get_user_by_id(user["id"])
+            session["must_change_password"] = bool(user.get("must_change_password"))
         return success_response(_user_payload(user), message)
     except Exception as exc:
         logger.exception("Failed to login user")
@@ -484,9 +491,11 @@ def change_password():
                 user_id,
                 current_password,
                 new_password,
+                **({"keep_token": session.get(SESSION_TOKEN_KEY)} if "keep_token" in inspect.signature(manager.change_password).parameters else {}),
             )
             if not success:
                 return error_response(message, 400, message)
+            session.pop("must_change_password", None)
             log_user_action(
                 logger,
                 user_action_text(session.get("username"), "更改了登录密码"),

@@ -49,7 +49,22 @@
                             <i class="fa fa-copy" aria-hidden="true"></i> 复制
                         </button>
                     </div>
-                    <p class="mt-2 mb-0 text-muted small">若链接被滥用，可刷新生成新链接，旧链接将立即失效。</p>
+                    <p id="inviteStatus" role="status" class="mt-2 mb-2 small text-muted"></p>
+                    <div id="inviteSettings" hidden>
+                        <div class="text-start mb-2">
+                            <label class="small"><input type="checkbox" id="inviteNumberEnabled"> 同时开放六位房间号</label>
+                            <strong id="inviteNumberStatus" class="ms-2"></strong>
+                            <input hidden id="invitePassword" type="password" autocomplete="new-password" maxlength="64" class="form-control form-control-sm" placeholder="新房间号密码（可选，4 至 64 个字符）">
+                            <small class="text-muted d-block">仅已登录玩家可用，和链接共享名额。刷新会更换房间号，密码留空即免密。链接仍可直接加入。</small>
+                        </div>
+                        <div class="d-flex align-items-center gap-2 text-start">
+                            <label class="small flex-fill">新链接有效期<select id="inviteDays" class="form-select form-select-sm">
+                                <option value="1">24 小时</option><option value="7" selected>7 天</option><option value="30">30 天</option><option value="0">长期有效</option>
+                            </select></label>
+                            <label class="small flex-fill">加入人数（0 不限）<input class="form-control form-control-sm" type="number" min="0" max="1000" value="5" id="inviteLimit"></label>
+                        </div>
+                        <small class="text-muted">刷新后应用新设置，旧链接和二维码立即失效。</small>
+                    </div>
                 </div>
                 <div class="modal-footer justify-content-between">
                     <button type="button" class="btn btn-outline-warning btn-sm" id="roomInviteRotateBtn">
@@ -249,14 +264,14 @@
     </div>
 
     <script src="/assets/vendor/bootstrap/bootstrap.bundle.min.js"></script>
-    <!-- 运行时前端库全部随包本地分发，内网/离线时不再依赖外部 CDN：
-         Bootstrap → Socket.IO → marked → DOMPurify → KaTeX 同步加载，
-         保证 js/latex.js、js/chat.js 以及 socket 初始化执行时依赖都已就绪。 -->
-    <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
+    <!-- 公式引擎仍由站点本地提供，仅首条包含公式的消息触发。 -->
+    <template id="veil-katex">
+        <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
+        <script src="/assets/vendor/katex/katex.min.js"></script>
+    </template>
     <script src="/assets/vendor/socket.io/socket.io.min.js"></script>
     <script src="/assets/vendor/marked/marked.min.js"></script>
     <script src="/assets/vendor/dompurify/purify.min.js"></script>
-    <script src="/assets/vendor/katex/katex.min.js"></script>
     <!-- 骰具三件：DiceTool → 检定分派注册表 → /check 通用壳 → 命令总入口。
          规则集检定模块（rulesets/coc7/checkTool.js 等）稍后随规则集脚本加载并登记，
          分派发生在每次用户输入时，晚于全部脚本加载。 -->

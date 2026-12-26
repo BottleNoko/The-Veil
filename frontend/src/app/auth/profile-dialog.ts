@@ -64,8 +64,8 @@ namespace AuthModule {
         const email = (document.getElementById("editEmail") as HTMLInputElement | null)?.value.trim() || "";
         const nickname = (document.getElementById("editNickname") as HTMLInputElement | null)?.value.trim() || "";
         const avatarFile = (document.getElementById("avatarUpload") as HTMLInputElement | null)?.files?.[0];
-        if (!username || !email) {
-            showMessage("settingsMessage", authText("profile.error.username_email_required", "请输入用户名和电子邮件"), true);
+        if (!username) {
+            showMessage("settingsMessage", "请输入用户名", true);
             return;
         }
         try {

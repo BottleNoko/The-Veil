@@ -1,7 +1,6 @@
 # 分阶段提示词
 
-以下提示词与站内 AI 全链路导入保持一致。直接复制给任意 AI 助手使用；
-每完成一个阶段，保存该阶段 JSON，再进入下一阶段。
+这些是分阶段处理长文档时的内部提示。资料归属、改编范围、最终交付以 SKILL.md 为准。
 
 ---
 
@@ -47,9 +46,9 @@
 标题不清晰时，按地点、场景切换、时间线或叙事单元划分。
 规则：
 1. 行号使用下面给出的绝对行号；start_line 到 end_line 必须覆盖该模块正文，模块之间不要重叠。
-2. module_type：场景/地点用 scene，包含结局的模块用 ending，纯设定/背景/组织介绍用 background。
+2. module_type：固定开场用 opening，场景/地点用 scene，包含结局的模块用 ending，纯设定/背景/组织介绍用 background。
 3. 每个模块都要有 id、title、summary（30-120 字，客观描述），不要复制整段正文。
-4. visibility：玩家可直接感知用 public；仅 KP 可见（真相/秘密/幕后）用 kp_only；需要条件揭示用 hidden。
+4. visibility：仅开局即可公开的内容用 public，含真相、检定、幕后或后续线索的模块用 kp。
 只输出 JSON：
 {"modules":[{"id":"hall","title":"旧宅大厅","module_type":"scene","start_line":3,"end_line":28,
 "summary":"...","visibility":"public"}]}
@@ -112,9 +111,9 @@
 - NPC 与 NPC 的社会关系用 relationship，并在 label 写「父子/敌对/雇佣/恋人」等，evidence 写原文依据。
 - 所有 from/to 必须是 nodes 里出现过的 id；没有把握的边不要写，但场景里明显的 NPC/物品不能漏。
 
-开场 start 指向第一个玩家可进入的地点 id。topology 用 linear/hub/sandbox/hybrid。
+开场 start.location_id 指向第一个玩家可进入的地点 id。topology 用 linear/hub/sandbox/hybrid。
 只输出 JSON：
-{"topology":"hybrid","start":"...","nodes":[{"id":"...","kind":"location","title":"...",
+{"topology":"hybrid","start":{"location_id":"..."},"nodes":[{"id":"...","kind":"location","title":"...",
 "summary":"...","parent":null,"keywords":["..."]}],"edges":[{"from":"...","to":"...",
 "type":"adjacent","hard":false,"label":"","evidence":{"quote":"..."}}]}
 
@@ -154,9 +153,9 @@
    - `content_mode`：图片后缀 → `image`，其余 → `file`；
    - `asset`：包内相对路径（如 `assets/材料1.png`）；
    - `audience`：`player`；`once`：`true`；
-   - `condition`：`{"kind":"manual","note":"当玩家获得或查看这份材料时交给他们"}`；
-   - `scene_id`：素材所在场景，匹配不到就写第一个场景；
-3. **KP 侧素材（标注地图、真相笔记）不生成触发器**，它们只作为 `visibility: kp_only` 的模块存在；
+   - `condition`：`{"kind":"manual","note":"调查员在售票室核对交班簿后，交付票根"}`；
+   - `scene_id`：素材所在场景，匹配不到时先标待核，切勿默认挂在开场；
+3. **KP 侧素材（标注地图、真相笔记）不生成触发器**，相关判定写进 `visibility: kp` 模块；
 4. 纯文本内容一律不生成触发器；
 5. 一个素材都没有 → `triggers` 就是空数组，这是正常结果，不要硬凑。
 
@@ -171,7 +170,7 @@
 2. 每条边的 from/to 是否都在 nodes 中；relationship 是否两个端点都是 npc。
 3. contains 是否从地点/区域指向子地点或物品；inhabits 是否 npc → 地点。
 4. 地点之间是否存在孤岛（没有任何相邻/传送/单向边）；结局节点是否可达。
-5. 每个场景模块是否列出了正文出现的 NPC、物品、线索；若整份剧本一个 npc/item/clue 节点都没有，判定为不合格。
+5. 每个场景模块是否列出了正文出现的 NPC、物品、线索；检查有无遗漏原作中的 npc/item/clue。
 6. keywords 是否包含通用词或整句；summary 是否只是复制正文。
 7. exclusions 的行号是否落在原文范围。
 8. 每条触发器的 scene_id 是否为真实的场景模块 id；content_mode=text 是否有 content、

@@ -374,16 +374,12 @@ def register_socket_events(socketio):
             _notify_room_presence(room_id)
 
     def _session_is_current():
-        return session_is_current()
+        return not session.get("must_change_password") and session_is_current()
 
-    def _replace_active_socket():
+    def _track_active_socket():
         active_sockets = current_app.config.setdefault("ACTIVE_SOCKET_SESSIONS", {})
         user_key = str(session["user_id"])
-        previous_sid = active_sockets.get(user_key)
-        # flask_socketio 握手时把 sid 注入 flask.request，但 Flask 的类型声明里没有该属性。
-        if previous_sid and previous_sid != cast(Any, request).sid:
-            socketio.emit("session_expired", room=f"user:{user_key}", namespace="/")
-        active_sockets[user_key] = cast(Any, request).sid
+        active_sockets.setdefault(user_key, set()).add(cast(Any, request).sid)
 
     @socketio.on("connect")
     def handle_connect():
@@ -391,7 +387,7 @@ def register_socket_events(socketio):
             emit("session_expired")
             disconnect()
             return False
-        _replace_active_socket()
+        _track_active_socket()
         join_room(f"user:{session['user_id']}")
         logger.debug("WebSocket client connected user_id=%s", session.get("user_id"))
 
@@ -401,7 +397,9 @@ def register_socket_events(socketio):
             user_key = str(session["user_id"])
             sid = cast(Any, request).sid
             active_sockets = current_app.config.setdefault("ACTIVE_SOCKET_SESSIONS", {})
-            was_active = active_sockets.get(user_key) == sid
+            devices = active_sockets.get(user_key, set())
+            devices.discard(sid)
+            was_active = not devices
             if was_active:
                 active_sockets.pop(user_key, None)
             # 只清理这个连接加入的房间；同一用户的其他标签页仍在线时，
@@ -486,10 +484,22 @@ def register_socket_events(socketio):
             disconnect()
             return
 
+        from trpg_server.invitations import spectator
+        if spectator():
+            return
         payload = data if isinstance(data, dict) else {}
         room_id = str(payload.get("room_id") or "").strip()
         # 只允许在当前已加入的房间内发言；缺省不再广播到所有在线用户。
         if room_id and is_user_in_room(session.get("user_id"), room_id):
+            message = payload.get("message", payload)
+            meta = message.get("metadata") if isinstance(message, dict) else None
+            if isinstance(meta, dict) and ("reply_quotes" in meta or "reply_to_name" in meta):
+                from trpg_server.turn_resume import reply_sources
+                sources = reply_sources(room_id, message)
+                meta.pop("reply_quotes", None)
+                meta.pop("reply_to_name", None)
+                if sources and message.get("type") == "kp":
+                    meta.update(sources.published.get(str(message.get("id")), {}))
             socketio.emit("new_message", payload, room=room_id, include_self=False)
 
     @socketio.on("typing")
@@ -499,6 +509,9 @@ def register_socket_events(socketio):
             disconnect()
             return
 
+        from trpg_server.invitations import spectator
+        if spectator():
+            return
         payload = data if isinstance(data, dict) else {}
         room_id = str(payload.get("room_id") or "").strip()
         if room_id and is_user_in_room(session.get("user_id"), room_id):
@@ -512,6 +525,9 @@ def register_socket_events(socketio):
             disconnect()
             return
 
+        from trpg_server.invitations import spectator
+        if spectator():
+            return
         payload = data if isinstance(data, dict) else {}
         room_id = str(payload.get("room_id") or "").strip()
         if not room_id or not is_user_in_room(session.get("user_id"), room_id):

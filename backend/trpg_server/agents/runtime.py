@@ -21,6 +21,7 @@ ROOM_MEMBERS_MUTATING_TOOLS = frozenset(
         "character.set_attribute",
         "character.set_skill",
         "character.add_item",
+        "character.resolve_inventory",
         "coc7.social_check",
         "coc7.combined_check",
         "coc7.group_luck",
@@ -336,9 +337,23 @@ def _embedded_tool_calls(
     return calls
 
 
+# Some providers paste XML instead of calling an advertised function. Never
+# execute this text. Retry via the native channel and redact even a truncated tag.
+_TOOL_XML = re.compile(r"<\s*/?\s*(?:tool_calls?|function|parameter)(?:\s|=|>|$)", re.I)
+
+
+def strip_tool_markup(content: str) -> str:
+    if not _TOOL_XML.search(content):
+        return content
+    text = re.sub(r"<\s*tool_calls?\s*>.*?</\s*tool_calls?\s*>", "", content, flags=re.I | re.S)
+    return _TOOL_XML.split(text, 1)[0].strip().strip("`").strip()
+
+
 def _embeds_unexecuted_tool_call(message: dict[str, Any]) -> bool:
     """正文里贴了调用 JSON，但没有任何一次能对应到已下发工具。"""
     content = message.get("content")
+    if isinstance(content, str) and _TOOL_XML.search(content):
+        return True
     if not isinstance(content, str) or "{" not in content:
         return False
     data = _extract_json_dict(content)
@@ -351,9 +366,25 @@ def _embeds_unexecuted_tool_call(message: dict[str, Any]) -> bool:
     return bool(listed_root) and any(_is_call_blob(item) for item in listed_root)
 
 
+_PRIVATE_INTEL_NAMES = ("investigator_private_intel", "investigator.private_intel")
+
+
+def _private_batch(message: dict[str, Any]) -> bool:
+    # Check the whole response before executing even the first call. A provider
+    # may copy private arguments into another tool or paste a truncated JSON call.
+    content = str(message.get("content") or "")
+    if any(name in content for name in _PRIVATE_INTEL_NAMES):
+        return True
+    functions = [c.get("function") for c in _tool_calls(message) if isinstance(c, dict)]
+    return any(isinstance(f, dict) and f.get("name") in _PRIVATE_INTEL_NAMES
+               for f in [*functions, message.get("function_call")])
+
+
 def _strip_tool_call_blob(content: str) -> str:
     """把正文里那段没能执行的调用 JSON 剪掉，只保留叙述文字。"""
-    text = str(content or "")
+    if any(name in content for name in _PRIVATE_INTEL_NAMES):
+        return ""
+    text = strip_tool_markup(str(content or ""))
     if "{" not in text:
         return text
     start, end = text.find("{"), text.rfind("}")
@@ -381,7 +412,7 @@ def _resolve_tool(tool_name: str, enabled_by_name: dict[str, Any]) -> tuple[str,
     return None, None
 
 
-def _api_safe_tool_call(call: Any) -> Any:
+def _api_safe_tool_call(call: Any, *, sealed: bool = False) -> Any:
     """把回传给厂商的工具调用名改成合法形式。
 
     模型有时会照抄提示词里的 ``room.activate_scenario_scene``，若原样回传到
@@ -394,19 +425,28 @@ def _api_safe_tool_call(call: Any) -> Any:
     if not isinstance(function, dict):
         return call
     name = function.get("name")
+    if sealed or name in _PRIVATE_INTEL_NAMES:
+        # The original call is consumed once by the server. Never feed its private
+        # observation back to another request (including a provider fallback).
+        return {"id": call.get("id"), "type": "function",
+                "function": {"name": to_api_tool_name(str(name)), "arguments": "{}"}}
     if not isinstance(name, str) or "." not in name:
         return call
     return {**call, "function": {**function, "name": to_api_tool_name(name)}}
 
 
 def _assistant_tool_call_message(message: dict[str, Any]) -> dict[str, Any]:
+    sealed = _private_batch(message)
     clean_message = {
         "role": "assistant",
         "content": "",
-        "tool_calls": [_api_safe_tool_call(call) for call in message.get("tool_calls", [])],
+        "tool_calls": [_api_safe_tool_call(call, sealed=sealed) for call in message.get("tool_calls", [])],
     }
     if "function_call" in message:
-        clean_message["function_call"] = message["function_call"]
+        function = message["function_call"]
+        if sealed:
+            function = {"name": "investigator_private_intel", "arguments": "{}"}
+        clean_message["function_call"] = function
     return clean_message
 
 
@@ -455,6 +495,63 @@ def _canonical_call_signature(tool_name: str, arguments: Any) -> str:
 
 
 _CHECK_TOOL_NAMES = frozenset({"check.roll_room_check", "dice.roll_coc_check"})
+
+_SCENARIO_READS = frozenset({"room.get_scenario_context", "room.get_scenario_module"})
+_LOOP_SENSITIVE = _SCENARIO_READS | {
+    "narrative.move_to_location", "narrative.travel_to", "narrative.update_npc_state", "trigger.request",
+}
+_READ_ONLY = STATEFUL_REFETCH_TOOL_NAMES | {
+    "narrative.get_current_location", "narrative.list_exits", "narrative.get_area",
+    "narrative.get_poi", "narrative.lookup_location", "knowledge.search_ruleset", "trigger.list_available",
+}
+
+
+def _read_revision(context):
+    """A turn can span another player's move. Invalidate even if our own tools did not move."""
+    state = getattr(context, "tool_state", {}) or {}
+    keys = [state.get("scene_actor"), state.get("active_scene_id")]
+    room_dir = getattr(context, "room_dir", None)
+    if room_dir:
+        for name in ("info.json", "state.json"):
+            try:
+                stat = (room_dir / name).stat()
+                keys.append((stat.st_ino, stat.st_mtime_ns))
+            except OSError:
+                keys.append(None)
+    return tuple(keys)
+
+
+class _TurnReads:
+    """Reuse scene data until a write. A fresh page or a different result is progress."""
+    def __init__(self):
+        self.revision = None
+        self.payloads = {}
+        self.outputs = set()
+        self.failures = {}
+
+    def refresh(self, context):
+        revision = _read_revision(context)
+        if revision != self.revision:
+            self.revision = revision
+            self.payloads.clear()
+            self.outputs.clear()
+            self.failures.clear()
+
+    def observe(self, name, signature, result, payload):
+        if isinstance(result, dict) and result.get("error"):
+            self.failures[signature] = self.failures.get(signature, 0) + 1
+            return False
+        if isinstance(result, dict) and result.get("already_here") and result.get("moved") is False:
+            return False
+        if name not in _READ_ONLY:
+            self.revision = None
+        if name not in _SCENARIO_READS:
+            return True
+        self.payloads[signature] = payload
+        fresh = payload not in self.outputs
+        self.outputs.add(payload)
+        return fresh and not (name == "room.get_scenario_context" and isinstance(result, dict)
+                              and result.get("matches") == [] and not result.get("triggers"))
 
 
 def _check_label(arguments: Any) -> str:
@@ -549,6 +646,8 @@ def run_agent_completion(
     _state = getattr(context, "tool_state", None)
     if isinstance(_state, dict):
         _state["rolled_checks"] = []
+        _state["tool_reuse_count"] = 0
+        _state["agent_request_rounds"] = 0
     excluded = {str(name) for name in (excluded_tools or set())}
     enabled_tools = [tool for tool in registry.select(profile.tool_names) if tool.name not in excluded]
     exposed_tools = [tool for tool in enabled_tools if not getattr(tool, "hidden_alias", False)]
@@ -588,6 +687,9 @@ def run_agent_completion(
     # 读取类工具」在场景推进后仍能被重新调用、拿到最新数据。
     executed_calls: dict[str, str] = {}
     round_signatures: set[str] = set()
+    reads = _TurnReads()
+    stagnant_rounds = 0
+    early_wrap = False
 
     def _record_usage(response_data: dict[str, Any] | None) -> None:
         """累计单次请求的 token 用量（含最终的无工具收尾请求）。"""
@@ -645,13 +747,19 @@ def run_agent_completion(
         _record_usage(response_data)
         message = _extract_message(response_data)
         calls = _tool_calls(message)
-        if not calls:
+        if not calls and not _TOOL_XML.search(str(message.get("content") or "")):
             embedded_calls = _embedded_tool_calls(message, enabled_by_name)
             if embedded_calls:
                 # 部分厂商在强制 JSON 输出时会把工具调用写进正文 JSON。这里把它还原成
                 # 原生调用继续执行，避免工具被静默丢弃、原始 JSON 被当成 KP 回复展示。
                 calls = embedded_calls
                 message = {**message, "tool_calls": embedded_calls}
+        sealed = _private_batch(message)
+        if sealed:
+            # Do not preserve raw function arguments as a wrap-up fallback.
+            last_response = None
+            if isinstance(tool_state, dict):
+                tool_state["private_used"] = True
         if not calls and _embeds_unexecuted_tool_call(message) and blob_retries < 2:
             # 正文里贴了调用 JSON，但一次都没能落到已下发工具上（名字拼错/工具本轮被禁用）。
             # 这种回复一旦当成正文展示，玩家就只看到一段假动作：骰子没投、状态没推进，
@@ -663,7 +771,7 @@ def run_agent_completion(
                 {
                     "role": "system",
                     "content": (
-                        "你上一条回复把工具调用写成了正文 JSON，系统没有执行它（工具名必须与下发的一致，"
+                        "你上一条回复把工具调用写成了正文 JSON 或 XML，系统没有执行它（工具名必须与下发的一致，"
                         "且要用接口原生的 function call 字段发送）。请重新发起这次调用，"
                         "不要描述「即将调用」，也不要把调用 JSON 粘在正文里；拿到工具结果后再叙事。"
                     ),
@@ -693,7 +801,7 @@ def run_agent_completion(
             return AgentCompletionResult(
                 content=content,
                 token_count=total_token_count if has_token_count else None,
-                response_data=response_data,
+                response_data=None if sealed else response_data,
                 tool_messages=tool_messages,
                 direct_messages=direct_messages,
                 prompt_token_count=prompt_token_count if has_prompt_count else None,
@@ -704,25 +812,21 @@ def run_agent_completion(
 
         messages.append(_assistant_tool_call_message(message))
         members_changed = False
+        completed_tools = set()
+        progress = False
+        limited_round = True
         for call in calls:
             function = call.get("function") or {}
             tool_name = str(function.get("name") or "")
             resolved_name, tool = _resolve_tool(tool_name, enabled_by_name)
+            if sealed and (not tool or resolved_name != "investigator.private_intel"):
+                messages.append({"role": "tool", "tool_call_id": call.get("id") or tool_name,
+                                 "name": to_api_tool_name(tool_name),
+                                 "content": '{"error":"本批仅处理密函，此工具未执行。公开操作需另批调用，严禁包含密函内容。"}'})
+                limited_round = False
+                continue
             if not tool:
                 return AgentCompletionResult(error=f"Tool {tool_name} is not enabled for agent {profile.id}")
-            if callable(stage_callback):
-                stage_callback("tool_call", f"正在执行工具：{resolved_name}")
-            if isinstance(tool_state, dict):
-                trace = tool_state.setdefault("tool_call_trace", [])
-                if isinstance(trace, list):
-                    trace.append(resolved_name)
-            # 重复调用（同工具同参数）短路：不再执行，只回一条说明让模型继续用上次结果。
-            # 随状态变化的读取类工具只在同一轮内去重，跨轮允许重新取最新数据。
-            signature = _canonical_call_signature(resolved_name, function.get("arguments"))
-            refetchable = resolved_name in STATEFUL_REFETCH_TOOL_NAMES
-            already_called = signature in round_signatures or (
-                not refetchable and signature in executed_calls
-            )
             related = tool_state.get("no_dedupe_tools") if isinstance(tool_state, dict) else None
             no_dedupe = {str(name) for name in related} if isinstance(related, (list, tuple, set)) else set()
 
@@ -733,6 +837,32 @@ def run_agent_completion(
                 preview_arguments = _parse_arguments(function.get("arguments"))
             except Exception:  # noqa: BLE001 - 参数坏掉交给下面的执行路径报错
                 preview_arguments = None
+            signature = _canonical_call_signature(
+                resolved_name, preview_arguments if preview_arguments is not None else function.get("arguments"))
+            refetchable = resolved_name in STATEFUL_REFETCH_TOOL_NAMES
+            guard = dedupe_tool_calls and profile.id == "kp" and resolved_name not in no_dedupe
+            if not guard or resolved_name not in _LOOP_SENSITIVE:
+                limited_round = False
+            else:
+                reads.refresh(context)
+                if signature in reads.payloads or reads.failures.get(signature, 0) >= 2:
+                    prior = reads.payloads.get(signature)
+                    if prior is None:
+                        reuse = '{"error":"相同参数已失败两次，状态没有改变。请停止重试并说明仍未确认的部分。"}'
+                    else:
+                        # Put the only full copy at the tail so folding old reads cannot lose this page.
+                        for old in reversed(messages):
+                            if old.get("role") == "tool" and old.get("name") == to_api_tool_name(resolved_name) and old.get("content") == prior:
+                                old["content"] = '{"reused":true,"note":"相同结果已保留在后面的工具回复中。"}'
+                                break
+                        reuse = prior
+                    messages.append({"role": "tool", "tool_call_id": call.get("id") or tool_name,
+                                     "name": to_api_tool_name(resolved_name), "content": reuse})
+                    if isinstance(tool_state, dict):
+                        tool_state["tool_reuse_count"] = tool_state.get("tool_reuse_count", 0) + 1
+                    continue
+            already_called = (not refetchable and signature in executed_calls) or (
+                signature in round_signatures and resolved_name not in _SCENARIO_READS)
             if (
                 dedupe_tool_calls
                 and isinstance(tool_state, dict)
@@ -764,11 +894,18 @@ def run_agent_completion(
                     }
                 )
                 continue
+            private_call = resolved_name == "investigator.private_intel"
+            if callable(stage_callback) and not private_call:
+                stage_callback("tool_call", f"正在执行工具：{resolved_name}")
+            if isinstance(tool_state, dict) and not private_call:
+                trace = tool_state.setdefault("tool_call_trace", [])
+                if isinstance(trace, list):
+                    trace.append(resolved_name)
             try:
                 arguments = _parse_arguments(function.get("arguments"))
                 result = tool.handler(arguments, context)
             except Exception as exc:
-                result = {"error": str(exc)}
+                result = {"error": "密函未确认，请勿在公开回复中补述。" if private_call else str(exc)}
             if isinstance(result, dict) and result.get("error"):
                 import logging
                 logging.getLogger(__name__).warning("Agent tool %s failed: %s", resolved_name, result.get("error"))
@@ -786,7 +923,8 @@ def run_agent_completion(
                         knowledge_usage[key] = list(dict.fromkeys([*knowledge_usage[key], *[str(value) for value in values if value]]))
 
             if isinstance(tool_state, dict) and isinstance(result, dict):
-                tool_state["last_tool"] = resolved_name
+                if not private_call:
+                    tool_state["last_tool"] = resolved_name
                 if resolved_name in _CHECK_TOOL_NAMES:
                     tool_state["last_check"] = result
                     # 只登记真正掷出的结果；pending 状态还没掷，留给后续完成。
@@ -834,6 +972,10 @@ def run_agent_completion(
                     key: value for key, value in result.items() if key not in UI_ONLY_TOOL_RESULT_KEYS
                 }
             result_payload, _ = _truncate_tool_result(model_result, max_tool_result_chars)
+            if guard and resolved_name in _LOOP_SENSITIVE:
+                progress = reads.observe(resolved_name, signature, result, result_payload) or progress
+            elif resolved_name not in _READ_ONLY:
+                reads.revision = None
             messages.append(
                 {
                     "role": "tool",
@@ -845,11 +987,35 @@ def run_agent_completion(
             # 只登记成功结果：工具报错时允许模型用相同参数重试，避免把失败固定下来。
             if not (isinstance(result, dict) and result.get("error")):
                 round_signatures.add(signature)
+                if isinstance(result, dict) and not result.get("pending") and not result.get("cancelled"):
+                    completed_tools.add(resolved_name)
                 if not refetchable:
                     executed_calls[signature] = result_payload
 
         if members_changed:
             _broadcast_room_members_changed(context)
+        # All tool replies must precede the next system message. Never repeat a roll on lookup failure.
+        after_scene = tool_state.get("after_scene_tools") if isinstance(tool_state, dict) else None
+        if completed_tools and callable(after_scene):
+            scene_update = after_scene(completed_tools)
+            if scene_update:
+                messages.append(scene_update)
+        after_tools = tool_state.get("rules_after_tools") if isinstance(tool_state, dict) else None
+        if completed_tools and callable(after_tools) and "knowledge.search_ruleset" in enabled_by_name:
+            try:
+                reference = after_tools(completed_tools)
+                if reference:
+                    messages.append(reference)
+            except Exception:
+                logger.warning("Rules unavailable after tool round", exc_info=True)
+
+        # Give an unsuccessful lookup one corrected attempt. Never cut off checks, writes
+        # or paging that produced new information. No fabricated success on rejection.
+        stagnant_rounds = stagnant_rounds + 1 if limited_round and not progress else 0
+        if stagnant_rounds >= 2 and _round < max_tool_rounds:
+            early_wrap = True
+            logger.info("KP stopped repeated scene lookups or rejected actions after %s rounds", _round + 1)
+            break
 
     # 工具轮次用尽：先移除工具、强制模型给出最终叙事；若仍无内容，则用工具结果兜底，
     # 保证玩家一定能收到一条回复，而不是空响应或 500 错误。
@@ -860,7 +1026,8 @@ def run_agent_completion(
         *messages,
         {
             "role": "system",
-            "content": (
+            "content": ("连续两轮没有新增信息。请根据已有结果直接回应，未确认的内容留待核实，"
+                        "没有成功的移动或状态变更不得写成已发生。") if early_wrap else (
                 "已达到工具调用上限。请不要再调用任何工具，直接根据以上工具结果生成简洁、"
                 "连贯的 KP 叙事回复；若确实没有可叙述的内容，就用一句话说明当前状态。"
             ),
@@ -870,12 +1037,20 @@ def run_agent_completion(
     if callable(stage_callback):
         stage_callback("ai_request", "正在请求 AI")
     try:
+        if isinstance(tool_state, dict):
+            tool_state["agent_request_rounds"] += 1
         final_response = requester(final_payload)
     except Exception as exc:
         logger.warning("Agent wrap-up request failed: %s", exc)
         final_response = None
     _record_usage(final_response)
-    final_content = str(_extract_message(final_response).get("content") or "").strip()
+    final_message = _extract_message(final_response)
+    if _private_batch(final_message):
+        # A model may ignore tool removal and echo a partial call during wrap-up.
+        if isinstance(tool_state, dict):
+            tool_state["private_used"] = True
+        final_message, final_response, last_response = {}, None, None
+    final_content = _strip_tool_call_blob(str(final_message.get("content") or "")).strip()
     if not final_content:
         final_content = _fallback_tool_summary(tool_messages, direct_messages)
     return AgentCompletionResult(
@@ -888,8 +1063,8 @@ def run_agent_completion(
         completion_token_count=completion_token_count if has_completion_count else None,
         cached_token_count=cached_token_count if has_cached_count else None,
         knowledge_usage=knowledge_usage if knowledge_usage["tool_calls"] else None,
-        rounds_exhausted=True,
-        notice=(
+        rounds_exhausted=not early_wrap,
+        notice=None if early_wrap else (
             f"（本次回复已达到最大工具调用轮数 {max_tool_rounds}，KP 已停止继续调用工具并收尾。"
             "如需继续，请再发送一条消息。）"
         ),

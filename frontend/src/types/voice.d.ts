@@ -3,6 +3,7 @@
  * 服务端下发的 voice 载荷与播放器状态都从这里统一约束。
  */
 interface VoiceSegmentPayload {
+    narration_ticket?: string;
     speaker_id: string;
     display_name: string;
     kind: "narrator" | "npc";
@@ -95,7 +96,7 @@ interface VoiceMessageLike {
 
 interface TrpgVoiceApi {
     init: () => void;
-    playPayload: (payload: VoicePayload | null | undefined, options?: { force?: boolean; messageId?: string }) => void;
+    playPayload: (payload: VoicePayload | null | undefined, options?: { force?: boolean; messageId?: string; preview?: boolean }) => void;
     attachMessageButton: (element: HTMLElement, message: VoiceMessageLike, animate?: boolean) => void;
     attachToMessage: (messageId: string, payload: VoicePayload | null | undefined, animate?: boolean) => void;
     stop: () => void;

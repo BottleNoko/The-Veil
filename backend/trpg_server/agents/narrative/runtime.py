@@ -158,6 +158,10 @@ class NarrativeRuntime:
         if bundle is None:
             raise NarrativeRuntimeError("剧本尚未生成 narrative.json，图谱模式不可用")
         narrative = load_narrative_state(Path(room_dir))
+        actor = getattr(context, "tool_state", {}).get("scene_actor")
+        if actor:
+            from trpg_server.agents.scene_travel import focus
+            focus(narrative, actor)
         return cls(
             bundle=bundle,
             narrative=narrative,
@@ -912,7 +916,8 @@ class NarrativeRuntime:
         result.setdefault("direct_messages", [])
         return result
 
-    def move(self, target_ref: Any, *, actor: str | None = None) -> dict[str, Any]:
+    def move(self, target_ref: Any, *, actor: str | None = None, named_trip=False,
+             actors=(), roster=()) -> dict[str, Any]:
         origin = self.location_id
         turn = self._turn()
 
@@ -963,7 +968,11 @@ class NarrativeRuntime:
             (edge, condition)
             for edge, condition in ((edge, self._edge_condition(edge, self.narrative)) for edge, target_id in self._movement_edges_from(self.location_id or "") if target_id == target.id)
         ]
-        if not adjacent:
+        via = ()
+        if not adjacent and named_trip:
+            from trpg_server.agents.scene_travel import public_path
+            via = public_path(self, target)[:-1]
+        if not adjacent and not via:
             _deny("not_adjacent", to=target.id)
             raise NarrativeRuntimeError(f"从当前位置无法直接到达 {target.title or target.id}")
         revealed = self.revealed_ids()
@@ -973,11 +982,11 @@ class NarrativeRuntime:
             for edge, condition in adjacent
             if _edge_visible(edge, revealed, self.narrative)
         ]
-        if not edges:
+        if not edges and not via:
             _deny("hidden_edge", to=target.id)
             raise NarrativeRuntimeError(f"通往 {target.title or target.id} 的路线尚未揭示")
         usable = [edge for edge, condition in edges if condition.ok]
-        if not usable:
+        if not usable and not via:
             missing = edges[0][1].missing
             _deny("condition", to=target.id, missing=list(missing))
             raise NarrativeRuntimeError(
@@ -997,7 +1006,8 @@ class NarrativeRuntime:
         # 结局标题是 kp_only；账本摘要不能直接写入该专名，否则会被可见性闸门拒绝。
         summary_text = "进入结局" if target.kind == "ending" else f"移动到 {target.title or target.id}"
         event = self.record(
-            {"kind": "move", "to": target.id, "from": self.location_id, "actor": _text(actor) or None},
+            {"kind": "move", "to": target.id, "from": self.location_id, "actor": _text(actor) or None,
+             "actors": list(actors), "roster": list(roster), **({"via": list(via)} if via else {})},
             summary=summary_text,
         )
         route: dict[str, Any] = {"from": origin or "", "to": target.id}
@@ -1005,7 +1015,7 @@ class NarrativeRuntime:
             "narrative.move.free",
             room_id=self.room_id or "",
             turn=turn,
-            reason="revisit" if visited_before else "adjacent",
+            reason="named_trip" if via else "revisit" if visited_before else "adjacent",
             **route,
         )
         trigger_result = self._auto_triggers(
@@ -1020,6 +1030,7 @@ class NarrativeRuntime:
             "location_id": target.id,
             "title": target.title or target.id,
             "visited_before": visited_before,
+            **({"via": list(via)} if via else {}),
             "event_id": event["id"],
             **trigger_result,
         }
@@ -1263,6 +1274,10 @@ class NarrativeRuntime:
             payload["visible"] = _as_bool(arguments.get("visible"))
         if "known_clues" in arguments:
             payload["known_clues"] = _str_list(arguments.get("known_clues"))
+        if "following" in arguments:
+            payload["following"] = arguments["following"]
+        elif "location" in payload or payload.get("visible") is False:
+            payload["following"] = None
         self.record(payload, summary=f"更新 NPC {npc.title or npc.id}")
         entry = (self.narrative.get("npc_state") or {}).get(npc.id) or {}
         change = "attitude" if ("value" in arguments or "delta" in arguments) else "state"

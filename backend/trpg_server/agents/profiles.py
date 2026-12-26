@@ -44,6 +44,8 @@ CORE_KP_TOOL_NAMES = [
     "knowledge.search_ruleset",
     "room.suggest_actions",
     "music.request_track",
+    "props.publish",
+    "props.reveal",
     "character.add_item",
     "character.set_skill",
     "character.set_attribute",

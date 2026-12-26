@@ -20,7 +20,7 @@ from trpg_server.voice.config import (
     resolve_room_voice,
     save_room_voice,
 )
-from trpg_server.voice.markup import build_npc_roster, parse_narration
+from trpg_server.voice.markup import NpcEntry, build_npc_roster, parse_narration
 from trpg_server.voice.profiles import PROFILE_MAP, normalize_speaker_name
 
 
@@ -34,6 +34,23 @@ def _npc_entry_index(roster: list[Any]) -> dict[str, Any]:
     return index
 
 
+def _include_dialogue_speakers(roster: list[NpcEntry], people: list[dict]) -> None:
+    """Reuse verified on-scene speakers, without exposing the dialogue checkpoint."""
+    names = _npc_entry_index(roster)
+    for person in people:
+        name = str(person.get("name") or "").strip()
+        key = normalize_speaker_name(name)
+        if not key or person.get("gone"):
+            continue
+        entry = names.get(key)
+        if not entry:
+            entry = names[key] = NpcEntry(name=name)
+            roster.append(entry)
+        if person.get("sex") in ("男", "女"):
+            # Entries are per-turn copies. Explicit character data still takes precedence.
+            entry.data["dialogue_gender"] = person["sex"]
+
+
 def prepare_voice(
     raw_text: str,
     *,
@@ -45,6 +62,9 @@ def prepare_voice(
     message_id: str = "",
     turn: int = 0,
     config_dir: Any = None,
+    live: dict | None = None,
+    preview: bool = False,
+    dialogue_people: list[dict] | None = None,
 ) -> dict[str, Any]:
     """返回 ``{"content": 无标记正文, "voice": 播放载荷或 None}``。"""
     started = time.monotonic()
@@ -52,6 +72,8 @@ def prepare_voice(
         settings = load_voice_settings(config_dir)
         effective = resolve_room_voice(settings, house_rules)
         roster = build_npc_roster(scenario, scene)
+        if dialogue_people and effective["engine"] == "cloud":
+            _include_dialogue_speakers(roster, dialogue_people)
         parsed = parse_narration(
             raw_text,
             roster=roster,
@@ -66,6 +88,18 @@ def prepare_voice(
     if not room_id or not room_dir or not effective["enabled"]:
         return {"content": clean_text, "voice": None}
     if not parsed.segments:
+        return {"content": clean_text, "voice": None}
+
+    # Keep the first audio boundary stable without changing displayed text.
+    prefix = (live or {}).get("prefix")
+    if prefix and raw_text.startswith(prefix) and len(raw_text) > len(prefix):
+        parsed = parse_narration(
+            prefix + "\n" + raw_text[len(prefix):], roster=roster,
+            max_segment_chars=int(effective["max_segment_chars"]),
+            max_turn_chars=int(effective["max_turn_chars"]), max_segments=int(effective["max_segments"]),
+        )
+    if preview and (live is None or not effective["autoplay"] or effective["engine"] != "cloud"
+                    or len(parsed.segments) != 1 or parsed.segments[0].get("kind") != "narrator"):
         return {"content": clean_text, "voice": None}
 
     base = {
@@ -106,7 +140,8 @@ def prepare_voice(
         }
 
     cap = int(effective["room_hourly_cap"])
-    allowed, usage = consume_room_quota(room_voice, cap)
+    reserved = bool(live and live.get("reserved"))
+    allowed, usage = (True, None) if reserved else consume_room_quota(room_voice, cap)
     if not allowed:
         events.emit(
             "degraded", **base, degraded=True, reason="room_hourly_cap", latency_ms=latency_ms
@@ -120,9 +155,10 @@ def prepare_voice(
             ),
         }
 
-    voice_room = dict(room_voice)
-    voice_room["usage"] = usage
-    save_room_voice(room_dir, voice_room)
+    if not reserved:
+        save_room_voice(room_dir, {**room_voice, "usage": usage})
+        if preview:
+            live.update(reserved=True, prefix=raw_text)
 
     payload = _payload(
         effective, parsed, room_id=str(room_id), message_id=message_id, turn=turn,
@@ -130,6 +166,8 @@ def prepare_voice(
         roster=roster, room_voice=room_voice,
     )
     latency_ms = (time.monotonic() - started) * 1000
+    if preview:
+        return {"content": clean_text, "voice": payload}
     if not payload["segments"]:
         payload["playable"] = False
         payload["reason"] = "all_muted"
@@ -243,12 +281,23 @@ def _payload(
             "allow_personal": bool(effective.get("allow_personal")),
         },
     }
-    if engine == voice_engine.ENGINE_LOCAL:
+    if engine in (voice_engine.ENGINE_LOCAL, voice_engine.ENGINE_CLOUD):
+        from trpg_server.voice import bailian
+        cloud_model = ""
+        if engine == "cloud":
+            from flask import has_app_context
+            cloud_model = (bailian.credentials() or {}).get("model", bailian.MODEL)
+            if payload["playable"] and has_app_context():
+                for segment in segments:
+                    if bailian.supports_profile(cloud_model, segment["profile_id"]):
+                        segment["narration_ticket"] = bailian.ticket(
+                            str(room_id), segment["text"], segment["profile_id"]
+                        )
         payload["audio"] = {
             "endpoint": "/api/voice/synthesize",
-            "format": "wav",
+            "format": bailian.audio_format() if engine == "cloud" else "wav",
             "sample_rate": 24000,
-            "model": str(effective.get("local_model") or ""),
+            "model": cloud_model if engine == "cloud" else str(effective.get("local_model") or ""),
         }
     return payload
 

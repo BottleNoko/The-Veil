@@ -20,7 +20,8 @@ from trpg_server.config import update_sections
 from trpg_server.config.paths import general_config_path, resolve_config_dir
 from trpg_server.responses import error_response, success_response
 from trpg_server.security import safe_join
-from trpg_server.voice import events, local_cache, local_models, local_service
+from trpg_server.room_access import rooms_dir
+from trpg_server.voice import bailian, events, local_cache, local_models, local_service
 from trpg_server.voice.config import load_voice_settings, load_room_voice, resolve_room_voice
 from trpg_server.voice.director import log_playback
 from trpg_server.voice.profiles import PROFILE_MAP, PROFILES
@@ -60,7 +61,7 @@ def _config_dir():
 
 
 def _rooms_dir() -> Path:
-    return Path(current_app.config.get("ROOMS_DIR") or (Path(current_app.root_path).parent / "runtime" / "rooms"))
+    return Path(rooms_dir())
 
 
 def _room_dir(room_id: str) -> Path | None:
@@ -131,7 +132,7 @@ def get_voice_config():
                 "engine": {
                     "system": True,
                     "local": bool(settings.get("local_enabled") and model_status["installed"]),
-                    "cloud": False,
+                    "cloud": bool(bailian.credentials()),
                 },
                 "local": {
                     "installed": model_status["installed"],
@@ -184,8 +185,8 @@ def _room_member(room_id: str, user_id: int) -> bool:
     for member in members:
         if not isinstance(member, dict):
             continue
-        if int(member.get("user_id") or 0) == int(user_id):
-            return True
+        if str(member.get("user_id")) == str(user_id):
+            return member.get("is_active") is not False and member.get("status", "active") == "active"
     return False
 
 
@@ -274,9 +275,13 @@ def synthesize_segment():
     if len(text) > 240:
         return error_response("text too long", 413, "text_too_long")
     effective, room_dir = _effective_for_room(room_id)
-    if not effective.get("enabled") or not effective.get("local_enabled") or effective.get("engine") != "local":
+    allowed = effective["engine_allowed"]
+    engine = effective["engine"]
+    if not effective["enabled"] or engine not in allowed or engine not in ("local", "cloud"):
         return error_response("Local engine is not active", 409, "local_not_active")
     profile_id = str(payload.get("profile_id") or "narrator")
+    if engine == "cloud" and profile_id not in PROFILE_MAP:
+        return error_response("Invalid voice profile", 403, "invalid_narration")
     profile = PROFILE_MAP.get(profile_id) or PROFILE_MAP["narrator"]
     room_voice = load_room_voice(room_dir)
     binding = local_service.speaker_binding(profile.id, effective, room_voice)
@@ -294,7 +299,28 @@ def synthesize_segment():
     except (TypeError, ValueError):
         speed = 1.0
     speed = max(0.5, min(2.0, speed * float(profile.rate) * int(effective.get("rate") or 100) / 100))
-    result = local_service.synthesize(
+    result = None
+    token = payload.get("narration_ticket")
+    if engine == "cloud" and (profile_id == "narrator" or token is not None):
+        # The same signed line should cost only one synthesis across listeners.
+        # Personal speed is applied by the browser after receiving the audio.
+        if bailian.authorized(room_id, text, token, profile_id):
+            speed = max(0.5, min(2.0, float(profile.rate) * int(effective.get("rate") or 100) / 100))
+        elif (token is not None or payload.get("profile_id") != "narrator"
+              or request.remote_addr not in ("127.0.0.1", "::1")):
+            return error_response("Invalid narration ticket", 403, "invalid_narration")
+        cache_only = payload.get("cache_only") is True
+        result = bailian.synthesize(room_dir, text, speed, effective, profile_id=profile_id, cache_only=cache_only)
+        if cache_only and not result:
+            return error_response("Audio not cached", 404, "cache_miss")
+    elif engine == "cloud" and (not effective["local_enabled"] or "local" not in allowed):
+        # Pre-Flash NPC messages were never signed. Do not regenerate these at the owner's expense.
+        return error_response("Missing NPC ticket", 403, "invalid_narration")
+    elif payload.get("cache_only") is True:
+        return error_response("Audio not cached", 404, "cache_miss")
+    if not result and (not effective["local_enabled"] or "local" not in allowed):
+        return error_response("Voice unavailable", 503, "engine_unavailable")
+    result = result or local_service.synthesize(
         room_dir,
         text=text,
         voice_id=sid,
@@ -310,12 +336,12 @@ def synthesize_segment():
         return error_response(
             "Synthesis failed", 503, str(result.get("reason") or local_service.REASON_LOCAL_ERROR)
         )
-    response = Response(result["audio"], mimetype="audio/wav")
+    response = Response(result["audio"], mimetype="audio/mpeg" if result.get("format") == "mp3" else "audio/wav")
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Voice-Cache"] = "hit" if result.get("cache_hit") else "miss"
-    response.headers["X-Voice-Id"] = str(sid)
+    response.headers["X-Voice-Id"] = profile.id if result.get("model") in (bailian.MODEL, bailian.FLASH) else str(sid)
     response.headers["X-Voice-Profile"] = profile.id
-    response.headers["X-Voice-Model"] = str(effective.get("local_model") or "")
+    response.headers["X-Voice-Model"] = str(result.get("model") or effective.get("local_model") or "")
     response.headers["X-Audio-Ms"] = str(round(float(result.get("audio_ms") or 0), 1))
     response.headers["X-Rtf"] = str(round(float(result.get("rtf") or 0), 3))
     response.headers["X-Latency-Ms"] = str(round(float(result.get("latency_ms") or 0), 1))

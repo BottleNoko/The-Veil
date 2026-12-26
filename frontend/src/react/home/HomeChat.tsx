@@ -160,7 +160,7 @@ export function HomeChat() {
                         >
                             <i className="fa fa-bars" aria-hidden="true" />
                         </button>
-                        <button type="button" className="ws-topbar-icon" id="wsSceneButton" title="场景（DM）" aria-label="场景" data-ws-dm-only="true">
+                        <button type="button" className="ws-topbar-icon" id="wsSceneButton" title="地图设置与导入（房主）" aria-label="场景" data-ws-dm-only="true">
                             <i className="fa fa-map-o" aria-hidden="true" />
                         </button>
                         <strong className="ws-topbar-title" id="wsSceneName">未加入房间</strong>
@@ -207,19 +207,29 @@ export function HomeChat() {
                     </button>
                 </nav>
 
-                <section className="ws-chrome ws-stage" id="wsStageHost" aria-label="地图舞台">
-                    <div className="ws-stage-empty" id="wsStageEmpty" hidden>
-                        <i className="fa fa-map" aria-hidden="true" />
-                        <span>等待场景载入</span>
+                <div id="wsMapBox">
+                    <div id="wsMiniBar">
+                        <i className="fa fa-ellipsis-v" aria-hidden="true" /> 调查地图
+                        <button type="button" id="wsMiniTools" title="打开原画布与地图工具" aria-label="地图工具"><i className="fa fa-sliders" /></button>
+                        <button type="button" id="wsMiniFit" title="适应窗口" aria-label="适应窗口"><i className="fa fa-crosshairs" /></button>
+                        <button type="button" id="wsMiniExpand" title="放大地图" aria-label="放大地图"><i className="fa fa-expand" /></button>
+                        <button type="button" id="wsMiniClose" title="收起地图" aria-label="收起地图"><i className="fa fa-minus" /></button>
                     </div>
-                    <div className="ws-stage-controls" aria-label="地图缩放">
-                        <button type="button" id="wsZoomOut" title="缩小">−</button>
-                        <span id="wsZoomLabel">100%</span>
-                        <button type="button" id="wsZoomIn" title="放大">＋</button>
-                        <button type="button" id="wsZoomFit" title="适应窗口">适应</button>
-                        <button type="button" id="wsStageFullscreen" title="全屏">全屏</button>
-                    </div>
-                </section>
+                    <section className="ws-chrome ws-stage" id="wsStageHost" aria-label="地图舞台">
+                        <div className="ws-stage-empty" id="wsStageEmpty" hidden>
+                            <i className="fa fa-map" aria-hidden="true" />
+                            <span>等待场景载入</span>
+                        </div>
+                        <div className="ws-stage-controls" aria-label="地图缩放">
+                            <button type="button" id="wsZoomOut" title="缩小">−</button>
+                            <span id="wsZoomLabel">100%</span>
+                            <button type="button" id="wsZoomIn" title="放大">＋</button>
+                            <button type="button" id="wsZoomFit" title="适应窗口">适应</button>
+                            <button type="button" id="wsStageFullscreen" title="全屏">全屏</button>
+                        </div>
+                    </section>
+                    <span id="wsMiniGrip" title="拖动调整大小" />
+                </div>
 
                 <div className="ws-chrome ws-sidebar-tabs" id="wsSidebarTabs" role="tablist" aria-label="工具侧栏">
                     <button type="button" role="tab" className="ws-sidebar-tab is-active" data-ws-panel="chat" aria-selected="true">
@@ -269,9 +279,9 @@ export function HomeChat() {
                 </div>
 
                 <div className="ws-chrome ws-sidebar-resizer" id="wsSidebarResizer" title="拖动调整侧栏宽度" aria-hidden="true" />
-                <button type="button" className="ws-chrome ws-layout-float" id="wsLayoutFloat" title="切换回画布布局">
-                    <i className="fa fa-columns" aria-hidden="true" />
-                    <span>画布</span>
+                <button type="button" className="ws-chrome ws-layout-float" id="wsLayoutFloat" title="打开地图">
+                    <i className="fa fa-map-o" aria-hidden="true" />
+                    <span>地图</span>
                 </button>
                 <div className="ws-chrome ws-chat-backdrop" id="wsChatBackdrop" aria-hidden="true" />
                 <div

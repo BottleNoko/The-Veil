@@ -1,4 +1,5 @@
 interface RoomMember {
+    nickname?: string;
     user_id?: string | number;
     username?: string;
     avatar?: string;
@@ -59,6 +60,7 @@ interface CharacterRuntimeState {
 }
 
 interface RoomUsage {
+    models?: Record<string, { requests: number; total_tokens: number; costs: Record<string, number>; elapsed_ms?: number; timed_requests?: number }>;
     room_id?: string;
     requests: number;
     prompt_tokens: number;
@@ -153,6 +155,7 @@ interface Room {
     ai_player_count?: number;
     ai_hosted_count?: number;
     messages?: ChatMessage[];
+    messages_before?: string | null;
     ai_history?: ChatMessage[];
     house_rules?: RoomHouseRules;
     // 全房间统一的骰娘大成功/大失败阈值（房规优先，其次管理员默认值）。
@@ -317,6 +320,7 @@ interface RoomConsoleOpenOptions {
 }
 
 interface ChatMessage {
+    joint_window?: {id: string; ms: number};
     id?: string;
     role?: string;
     type?: string;

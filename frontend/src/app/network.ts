@@ -12,6 +12,12 @@ interface ShareAddressResponse {
 }
 
 let networkShareBaseUrl = "";
+let networkConfigReady: Promise<void> | undefined;
+
+// 邀请链接也依赖站点对外地址。没有打开过设置时，由首次分享触发读取。
+function ensureNetworkConfig(): Promise<void> {
+    return networkConfigReady ??= loadNetworkConfig();
+}
 
 /** 供其它模块（房间分享）读取管理员配置的邀请地址；未配置时返回空串，由调用方回退到当前 origin。 */
 function getShareBaseUrl(): string {
@@ -38,8 +44,7 @@ interface NetworkTestResult {
 }
 
 async function initNetworkConfig(): Promise<void> {
-    await loadNetworkConfig();
-    await loadShareAddressOptions();
+    await Promise.all([ensureNetworkConfig(), loadShareAddressOptions(), loadPenetrationConfig(), updateNetworkStatus()]);
 
     const shareBaseUrlSelect = document.getElementById("shareBaseUrlSelect") as HTMLSelectElement | null;
     const shareBaseUrlInput = document.getElementById("shareBaseUrlInput") as HTMLInputElement | null;
@@ -71,7 +76,9 @@ async function initNetworkConfig(): Promise<void> {
 
     // 网络状态面板每 5 秒静默刷新一次，失败只在控制台记录，不打扰用户。
     setInterval(() => {
-        void updateNetworkStatus();
+        if (!document.hidden && document.querySelector("#settings.active #system-settings-content.active")) {
+            void updateNetworkStatus();
+        }
     }, 5000);
     console.log("网络配置初始化成功");
 }
@@ -94,9 +101,11 @@ async function loadNetworkConfig(): Promise<void> {
 
             networkShareBaseUrl = (config.share_base_url || "").trim();
 
-            await loadPenetrationConfig();
+        } else {
+            networkConfigReady = undefined;
         }
     } catch (error) {
+        networkConfigReady = undefined;
         console.error("加载网络配置失败:", error);
     }
 }

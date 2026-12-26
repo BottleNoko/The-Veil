@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-veil-boot>
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -11,19 +11,132 @@
     <link rel="icon" type="image/svg+xml" href="/assets/brand/icon-simple.svg">
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     <meta name="theme-color" content="#071613">
-    <!-- Bootstrap 5.3.0 随包本地分发：离线/内网部署时不再依赖 jsDelivr，
-         否则 CSS 加载失败会让弹窗塌进文档流、整页布局错乱。 -->
-    <link href="/assets/vendor/bootstrap/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="/assets/vendor/font-awesome/css/font-awesome.min.css">
+    <!-- 首屏独立于主题、字体与应用包。三个本地样式并行加载，就绪后再揭幕。 -->
+    <style id="veil-boot-style">
+        html[data-veil-boot] { overflow: hidden; background: #061411 }
+        #veil-boot {
+            position: fixed; inset: 0; z-index: 2147483647;
+            display: grid; place-items: center; text-align: center; overflow: auto;
+            color: #eddbb7; font: 14px/1.5 system-ui, sans-serif; -webkit-font-smoothing: antialiased;
+            background: radial-gradient(ellipse at 50% 42%, #18352d, #091f1b 45%, #040f0e 92%);
+        }
+        #veil-boot > div { padding: 16px; position: relative }
+        #veil-boot svg { display: block; margin: auto; width: clamp(150px, 44vmin, 236px) }
+        #veil-boot .vb-name { font: 38px/1.35 "Songti SC", STSong, SimSun, serif; letter-spacing: .32em; padding-left: .32em }
+        #veil-boot .vb-en { font: 12px/2 Georgia, serif; letter-spacing: .38em; padding-left: .38em; color: #d1af75 }
+        #veil-boot [role=status] { margin-top: clamp(16px, 5vmin, 32px); color: #b7c9c0; letter-spacing: .12em }
+        #veil-boot button { margin-top: 14px; background: transparent; border: 1px solid #ac915f; color: #eddbb7; border-radius: 6px; font: inherit; padding: 9px 24px; cursor: pointer }
+        #veil-boot button:hover, #veil-boot button:focus-visible { background: #eddbb71a }
+        @media (max-height: 360px) {
+            #veil-boot svg { width: 126px }
+            #veil-boot .vb-name { font-size: 30px }
+        }
+        @media (prefers-reduced-motion: no-preference) {
+            #veil-boot { transition: opacity .16s ease-out }
+            #veil-boot .vb-glow { animation: vb-breathe 2.4s ease-in-out infinite alternate }
+            @keyframes vb-breathe { from { opacity: .5 } to { opacity: 1 } }
+        }
+    </style>
+    <link href="/assets/vendor/bootstrap/bootstrap.min.css" rel="stylesheet" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
+    <link rel="stylesheet" href="/assets/vendor/font-awesome/css/font-awesome.min.css" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
     <!-- 主题字体：Cinzel 提供石刻式展示标题，EB Garamond 负责拉丁正文，Noto Serif SC 负责中文，
          经字体镜像以 unicode-range 子集按需加载 -->
     <link rel="preconnect" href="https://fonts.font.im" crossorigin>
     <link rel="preconnect" href="https://fonts.gstatic.font.im" crossorigin>
     <!-- 「赛博档案」主题追加 Rajdhani（展示标题）与 Share Tech Mono（编号/数据标签） -->
-    <link rel="stylesheet" href="https://fonts.font.im/css2?family=Cinzel:wght@400;600;700&family=EB+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Noto+Serif+SC:wght@400;600&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap">
-    <link rel="stylesheet" href="js/react/main.css">
+    <link rel="stylesheet" media="print" fetchpriority="low" onload="this.media='all'" href="https://fonts.font.im/css2?family=Cinzel:wght@400;600;700&family=EB+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Noto+Serif+SC:wght@400;600&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap">
+    <link rel="stylesheet" href="js/react/main.css" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
 </head>
 <body>
+    <div id="veil-boot">
+        <div>
+            <svg viewBox="-120 -98 240 196" aria-hidden="true">
+                <defs>
+                    <radialGradient id="vb-light">
+                        <stop stop-color="#ffd077" stop-opacity=".65"/>
+                        <stop offset=".42" stop-color="#e59a39" stop-opacity=".17"/>
+                        <stop offset="1" stop-color="#efb458" stop-opacity="0"/>
+                    </radialGradient>
+                </defs>
+                <circle class="vb-glow" r="98" fill="url(#vb-light)"/>
+                <g stroke="#cfa664" fill="none" stroke-width=".8">
+                    <circle r="66" opacity=".42"/>
+                    <circle r="72" stroke-dasharray="1 6.07" opacity=".65"/>
+                    <path d="M-110 0H-47M47 0H110M0-86V-50M0 50V86" opacity=".65"/>
+                    <path d="M-66-5l5 5-5 5-5-5zM66-5l5 5-5 5-5-5zM0-72l4 6-4 6-4-6zM0 60l4 6-4 6-4-6z" fill="#1a3027"/>
+                </g>
+                <!-- 品牌提灯的三格玻璃、提梁与双脚，随首包绘制。 -->
+                <path fill="#dba555" d="M-11-30v-8h22v8H7v-4H-7v4zM-15 34h5v4h-5zM10 34h5v4h-5z"/>
+                <path fill="#f1d298" d="M-12-31h24v5h6v6h-36v-6h6zM-15-20h30v46h-30zM-17 26h34v8h-34z"/>
+                <path fill="#81511c" d="M-12-17h4v40h-4zM-5-17H5v40H-5zM8-17h4v40H8z"/>
+                <ellipse class="vb-glow" cy="4" rx="34" ry="40" fill="url(#vb-light)"/>
+                <path fill="#fff0bc" d="M0-9Q-8 8-2 11H2Q8 8 0-9"/>
+            </svg>
+            <div class="vb-name">帷幕</div>
+            <div class="vb-en" aria-hidden="true">THE VEIL</div>
+            <div role="status"><noscript>请启用 JavaScript 后重新加载</noscript></div>
+            <button type="button" hidden>重新加载</button>
+        </div>
+    </div>
+    <script>
+        (() => {
+            const screen = document.getElementById('veil-boot');
+            const status = screen.querySelector('[role=status]');
+            const retry = screen.querySelector('button');
+            const styles = Array.from(document.querySelectorAll('link[data-veil-css]'));
+            let ready = false, leaving = false, failed = false;
+            status.textContent = '正在点亮提灯…';
+            retry.onclick = () => location.reload();
+            const timer = setTimeout(() => {
+                status.textContent = '连接较慢，仍在加载…';
+                retry.hidden = false;
+            }, 12000);
+            function fail() {
+                if (leaving) return;
+                failed = true;
+                clearTimeout(timer);
+                status.textContent = '加载失败，请检查网络后重试';
+                retry.hidden = false;
+            }
+            function onScriptError(event) {
+                if (event.target instanceof HTMLScriptElement && !event.target.async && !event.target.dataset.pluginAsset) fail();
+            }
+            document.addEventListener('error', onScriptError, true);
+            function reveal() {
+                if (!ready || failed || leaving || styles.some(link => link.media !== 'all')) return;
+                leaving = true;
+                clearTimeout(timer);
+                document.removeEventListener('error', onScriptError, true);
+                document.documentElement.removeAttribute('data-veil-boot');
+                screen.style.opacity = '0';
+                screen.style.pointerEvents = 'none';
+                const remove = () => {
+                    screen.remove();
+                    document.getElementById('veil-boot-style').remove();
+                    delete window.VeilBoot;
+                };
+                if (matchMedia('(prefers-reduced-motion: reduce)').matches) remove();
+                else setTimeout(remove, 170);
+            }
+            window.VeilBoot = {
+                stage(text) { if (retry.hidden && !leaving) status.textContent = text; },
+                finish() { ready = true; reveal(); },
+                fail
+            };
+            for (const link of styles) {
+                if (link.dataset.failed) fail();
+                else if (link.sheet) link.media = 'all';
+                else {
+                    link.onerror = fail;
+                    link.onload = () => {
+                        link.onload = link.onerror = null;
+                        link.media = 'all';
+                        reveal();
+                    };
+                }
+            }
+        })();
+    </script>
     <div id="react-runtime-root"></div>
     <!-- 网站 Agent：悬浮球与可拖拽窗口由 React 挂载在此，渲染到 body 末尾 -->
     <div id="react-agent-portalroot"></div>

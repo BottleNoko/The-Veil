@@ -256,3 +256,121 @@ def test_console_local_install_and_cache_clear_are_dry_run(tmp_path):
     assert local_cache.stats(tmp_path / "rooms" / "r-1")["files"] == 1
     stats = execute_console_command("voice cache stats --room r-1", app=app, rooms_dir=tmp_path / "rooms")
     assert stats.ok and "语音缓存" in stats.message
+
+
+def test_plus_narrator_route(tmp_path, monkeypatch):
+    from trpg_server.voice import bailian
+    from unittest.mock import MagicMock
+
+    cfg = tmp_path / "private.json"
+    monkeypatch.setattr(bailian, "CONFIG", cfg)
+    app = _app(tmp_path)
+    _write_room(tmp_path)
+    _write_site_config(tmp_path, voice_enabled=True, voice_engine="cloud",
+                       voice_engine_allowed="system,local,cloud", voice_local_enabled=True)
+    client = app.test_client()
+    _login(client)
+    local = MagicMock(return_value={"ok": True, "audio": b"local"})
+    monkeypatch.setattr(local_service, "synthesize", local)
+    def play(profile="narrator", text="雨停了。", addr="127.0.0.1"):
+        return client.post("/api/voice/synthesize",
+                           json={"room_id": "r-1", "text": text, "profile_id": profile},
+                           headers={"X-CSRF-Token": "csrf"}, environ_base={"REMOTE_ADDR": addr})
+
+    mock = MagicMock()
+    monkeypatch.setattr(bailian.requests, "post", mock)
+    assert play().data == b"local"
+    cfg.write_text(json.dumps(dict(key="fake", workspace="test", voice=bailian.MODEL+"-vd-test")))
+    cfg.chmod(0o600)
+    assert play("npc_male_youth").data == b"local"
+    assert play(addr="192.168.1.4").status_code == 403
+    mock.assert_not_called()
+    mock.return_value.status_code = 200
+    chunks = mock.return_value.__enter__.return_value.iter_lines
+    chunks.return_value = [b'data:{"output":{"audio":{"data":"AQACAA=="}}}',
+                           b'data:{"output":{"finish_reason":"stop"}}']
+    result = play()
+    assert result.data.startswith(b"RIFF") and result.headers["X-Voice-Model"] == bailian.MODEL
+    assert mock.call_args.kwargs["json"]["model"] == bailian.MODEL
+    assert play().headers["X-Voice-Cache"] == "hit"
+    assert mock.call_count == 1
+    cfg.write_text(json.dumps(dict(key="fake", workspace="test", model=bailian.FLASH,
+                                   voice=bailian.FLASH_VOICE)))
+    flash = play()
+    assert flash.headers["X-Voice-Model"] == "qwen-audio-3.1-tts-flash"
+    assert flash.headers["X-Voice-Id"] == "narrator"
+    assert flash.headers["X-Voice-Cache"] == "miss"
+    request = mock.call_args.kwargs["json"]
+    assert request["input"]["voice"] == "longsanshu_v3.1"
+    assert request["input"]["instruction"] == bailian.FLASH_STYLE
+    assert play().headers["X-Voice-Cache"] == "hit"
+    assert mock.call_count == 2
+    chunks.return_value = chunks.return_value[:1]
+    assert play(text="不完整").data == b"local"
+    mock.side_effect = TimeoutError
+    assert play(text="超时").data == b"local"
+
+
+def test_plus_setup(tmp_path, monkeypatch):
+    from trpg_server.voice import bailian
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(bailian, "CONFIG", tmp_path / "private.json")
+    monkeypatch.setattr("builtins.input", lambda _: "workspace")
+    monkeypatch.setattr("getpass.getpass", lambda _: "fake")
+    mock = MagicMock()
+    monkeypatch.setattr(bailian, "_post", mock)
+    mock.return_value.__enter__.return_value.json.return_value = {"output": {"voice_list": [
+        {"voice_id": bailian.MODEL + "-vd-test", "preview_text": bailian.PREVIEW,
+         "voice_prompt": "三十五岁左右的男性"}
+    ]}}
+    monkeypatch.setattr("subprocess.run", MagicMock())
+    monkeypatch.setattr(bailian, "render", MagicMock(side_effect=[TimeoutError(), b"audio"]))
+    site = tmp_path / "general.toml"
+    site.write_text('[immersive]\nvoice_engine = "local"\n')
+    with pytest.raises(TimeoutError):
+        bailian.configure(site)
+    assert "cloud" not in site.read_text()
+    assert not bailian.CONFIG.exists()
+    bailian.configure(site)
+    assert "system,local,cloud" in site.read_text()
+    assert bailian.credentials()["voice"] == bailian.MODEL + "-vd-test"
+    assert bailian.CONFIG.stat().st_mode & 0o077 == 0
+
+
+def test_public_flash_room_ticket(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import MagicMock
+    from trpg_server.voice import bailian
+    app = _app(tmp_path)
+    room = _write_room(tmp_path)
+    _write_room(tmp_path, "r-2")
+    _write_site_config(tmp_path, voice_enabled=True, voice_engine="cloud",
+                       voice_engine_allowed="system,cloud", voice_local_enabled=False)
+    monkeypatch.setattr(bailian, "credentials", lambda: dict(model=bailian.FLASH, voice=bailian.FLASH_VOICE))
+    render = MagicMock(return_value=b"RIFF"+bytes(80))
+    monkeypatch.setattr(bailian, "render", render)
+    with app.app_context():
+        voice = prepare_voice("雨停了。", room_id="r-1", room_dir=room,
+                              config_dir=tmp_path/"config")["voice"]
+    assert voice["audio"]["model"] == bailian.FLASH
+    segment = voice["segments"][0]
+    body = dict(room_id="r-1", text=segment["text"], profile_id="narrator",
+                narration_ticket=segment["narration_ticket"])
+    def play(**changes):
+        client = app.test_client()
+        _login(client)
+        return client.post("/api/voice/synthesize", json={**body, **changes},
+                           headers={"X-CSRF-Token":"csrf"}, environ_base={"REMOTE_ADDR":"192.0.2.1"})
+    assert play(text="替换文字").status_code == 403
+    assert play(text="替换文字", cache_only=True).status_code == 403
+    assert play(cache_only=True).status_code == 404
+    assert play(room_id="r-2").status_code == 403
+    assert play(narration_ticket=None).status_code == 403
+    assert play(room_id="r-3").status_code == 403
+    render.assert_not_called()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda n: play(speed=n), [0.8,1,1.5]))
+    assert play(cache_only=True).headers["X-Voice-Cache"] == "hit"
+    assert sorted(r.headers["X-Voice-Cache"] for r in results) == ["hit","hit","miss"]
+    assert render.call_count == 1

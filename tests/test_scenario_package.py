@@ -441,3 +441,73 @@ def _zip_bytes(entries: dict[str, str | bytes]) -> bytes:
         for name, payload in entries.items():
             archive.writestr(name, payload)
     return buffer.getvalue()
+
+
+def test_import_skill_download_is_self_contained(tmp_path):
+    client = _create_app(tmp_path, tmp_path / "scenarios").test_client()
+    assert client.get("/api/scenario-import/skill").status_code == 401
+    _login(client)
+    response = client.get("/api/scenario-import/skill")
+    assert response.status_code == 200
+    assert "scenario-import.zip" in response.headers["Content-Disposition"]
+    with zipfile.ZipFile(BytesIO(response.data)) as skill:
+        files = set(skill.namelist())
+        assert "scenario-import/SKILL.md" in files
+        assert "scenario-import/references/example-assets/ticket.txt" in files
+        assert "scenario-import/scripts/preview_package.py" in files
+        assert all(name.startswith("scenario-import/") and not name.endswith((".pdf", ".pyc")) for name in files)
+    result = client.post("/api/scripts/import/bundle", headers={"X-CSRF-Token": "csrf"},
+                         data={"file": (BytesIO(response.data), "scenario-import.zip")})
+    assert result.status_code == 400
+    assert "拆本工具" in result.get_data(as_text=True) or "拆本工具" in str(result.get_json())
+
+
+def test_review_package_is_private_resumable_and_unpublished(tmp_path):
+    root = tmp_path / "scenarios"
+    raw = build_scenario_package(_write_sample_scenario(root), root)
+    app = _create_app(tmp_path, root)
+    client = app.test_client()
+    _login(client)
+    headers = {"X-CSRF-Token": "csrf"}
+    started = client.post("/api/scripts/import/bundle", headers=headers,
+                          data={"file": (BytesIO(raw), "demo.veil-scenario.zip")}).get_json()["data"]
+    job_id = started["jobId"]
+    script_id = started["scriptId"]
+    job_url = f"/api/scripts/import/{job_id}"
+    assert not (root / f"scenario-{script_id}").exists()
+    item = client.get("/api/scripts/import/jobs").get_json()["data"][0]
+    assert item["status"] == "done" and "preview" not in item and "review" not in item
+    # ZIP 旧任务只在 intermediate 里有 preview，新版也要能打开。
+    app.extensions["scenario_import_store"].update(job_id, preview=None)
+    job = client.get(job_url).get_json()["data"]
+    assert job["preview"] == started["preview"]
+    assert job["review"]["routes"][0]["from"] == "hall"
+    graph = app.extensions["scenario_import_store"].load_intermediate(job_id, "narrative")
+    assert all(node["layout"] for node in graph["nodes"])
+    image_url = f"{job_url}/images/" + str(job["review"]["assets"].index("assets/cover.png"))
+    response = client.get(image_url)
+    assert response.data == PNG_BYTES and response.mimetype == "image/png"
+    assert "no-store" in response.headers["Cache-Control"]
+    assert client.get(job_url + "/images/99").status_code == 404
+    with client.session_transaction() as session:
+        session.update(user_id=2)
+    assert client.get(job_url).status_code == 404
+    assert client.get(image_url).status_code == 404
+    assert client.delete(f"/api/scripts/import/jobs/{job_id}", headers=headers).status_code == 403
+    _login(client)
+    saved = dict(job["preview"], title="审核后标题")
+    assert client.put(job_url + "/preview", json=saved, headers=headers).status_code == 200
+    assert not (root / f"scenario-{script_id}").exists()
+    url = f"/api/scripts/{script_id}/publish"
+    published = client.post(url, json={"jobId": job_id}, headers=headers)
+    assert published.status_code == 201 and published.get_json()["data"]["title"] == "审核后标题"
+    assert client.get(image_url).status_code == 404
+    assert client.post(url, json={"jobId": job_id}, headers=headers).status_code == 409
+    assert client.delete(f"/api/scripts/import/jobs/{job_id}", headers=headers).status_code == 409
+    # 丢弃另一份未发布的包，不碰任何已有记录。
+    second = client.post("/api/scripts/import/bundle", headers=headers,
+                         data={"file": (BytesIO(raw), "demo.zip")}).get_json()["data"]
+    assert client.delete(f"/api/scripts/import/jobs/{second['jobId']}", headers=headers).status_code == 200
+    assert client.get(f"/api/scripts/import/{second['jobId']}").status_code == 404
+    assert (root / f"scenario-{script_id}" / "scenario.json").exists()
+    assert (root / f"scenario-{SCENARIO_ID}" / "scenario.json").exists()

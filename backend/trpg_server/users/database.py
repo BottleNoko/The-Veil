@@ -52,7 +52,12 @@ CREATE TABLE IF NOT EXISTS user_sessions (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_user_sessions_active_user
+CREATE TABLE IF NOT EXISTS table_access (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    access TEXT NOT NULL CHECK(access IN ('PLAYER','HOST','SPECTATOR'))
+);
+DROP INDEX IF EXISTS idx_user_sessions_active_user;
+CREATE INDEX IF NOT EXISTS idx_active_devices
 ON user_sessions(user_id)
 WHERE revoked_at IS NULL;
 

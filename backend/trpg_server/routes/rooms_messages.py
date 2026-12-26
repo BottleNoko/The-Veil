@@ -2,6 +2,8 @@
 from flask import request
 from flask import session
 from trpg_server import room_interlude
+from trpg_server.room_ops import joint_turns, reply_quotes
+from trpg_server.turn_resume import reply_sources
 from trpg_server.agents.trigger_system import find_trigger_definition
 from trpg_server.agents.trigger_system import record_trigger
 from trpg_server.agents.trigger_system import validate_trigger
@@ -48,7 +50,7 @@ from trpg_server.room_ops.storage import (
     _write_room,
 )
 from trpg_server.room_ops.views import _room_summary
-from trpg_server.room_ops.visibility import filter_payload_messages, visible_messages
+from trpg_server.room_ops.visibility import chat_page, filter_payload_messages, visible_messages
 from trpg_server.scenario_store import load_scenario_by_id
 from trpg_server.security import safe_join
 from uuid import uuid4
@@ -69,6 +71,12 @@ def get_room_messages(room_id):
     member = _find_member(info, user_id=session.get("user_id"), active_only=True)
     is_kp = _is_elevated() or str((member or {}).get("room_role") or "") in {"owner", "admin"}
     messages = visible_messages(room_dir, info, session.get("user_id"), is_kp=is_kp)
+    limit = request.args.get("message_limit", type=int)
+    if limit is not None:
+        page = chat_page(messages, limit, request.args.get("before_message"))
+        if page is None:
+            return error_response("消息记录已改变，请刷新房间", 409, "stale_cursor")
+        return success_response(page, "Room messages loaded successfully")
     return success_response(messages, "Room messages loaded successfully")
 
 @bp.route("/api/rooms/<room_id>/messages", methods=["POST"])
@@ -102,6 +110,15 @@ def create_room_message(room_id):
             409,
             "ai_controlled",
         )
+    metadata = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
+    metadata.pop("reply_quotes", None)
+    if message_type == "kp":
+        metadata.pop("reply_to_name", None)
+    metadata.pop("speaker_character", None)
+    if message_type == "player" and metadata.get("chat_target") == "kp":
+        character = (member.get("character_card") or {}).get("name")
+        if character:
+            metadata["speaker_character"] = str(character).strip()[:64]
     message = {
         "id": uuid4().hex,
         "type": message_type,
@@ -111,7 +128,7 @@ def create_room_message(room_id):
         "content": content,
         "time": data.get("time") or time.strftime("%H:%M"),
         "created_at": _timestamp(),
-        "metadata": data.get("metadata", {}),
+        "metadata": metadata,
     }
     if message["type"] == "kp":
         role = _configured_role((message.get("metadata") or {}).get("roleId") or data.get("role_id") or "kp")
@@ -131,7 +148,11 @@ def create_room_message(room_id):
         message["sender_name"] = data.get("sender_name") or "触发器"
         message["avatar"] = normalize_avatar(data.get("avatar"))
 
-    append_message(room_dir, message)
+    sources = reply_sources(room_id, message) if message_type == "kp" else None
+    if sources:
+        reply_quotes.save_reply(room_dir, message, sources)
+    else:
+        append_message(room_dir, message)
     _write_room(room_dir, info)
 
     log_room_event(
@@ -144,7 +165,29 @@ def create_room_message(room_id):
         类型=message["type"],
         内容长度=len(content),
     )
+    if data.get("collect_actions") is True:
+        window = joint_turns.enroll(room_id, info, member, message)
+        if window:
+            message = {**message, "joint_window": window}
     return success_response(message, "Room message saved successfully", 201)
+
+
+@bp.route("/api/rooms/<room_id>/joint-turns/<batch_id>/<message_id>", methods=["POST"])
+def poll_joint_turn(room_id, batch_id, message_id):
+    login_error = _require_login()
+    if login_error:
+        return login_error
+    directory, info = _find_room(room_id)
+    uid = session.get("user_id")
+    if (not directory or not _can_access(info) or info.get("archived")
+            or not _find_member(info, user_id=uid, active_only=True)):
+        return _denied(room_id)
+    result = joint_turns.poll(room_id, info, uid, batch_id, message_id,
+                              (request.get_json(silent=True) or {}).get("advance") is True)
+    if result is None:
+        return error_response("Action window unavailable", 404, "行动等待已过期")
+    return success_response(result, "Action status")
+
 
 @bp.route("/api/rooms/<room_id>/messages/<message_id>/feedback", methods=["GET"])
 def get_message_feedback(room_id, message_id):
@@ -557,6 +600,8 @@ def restore_room_node(room_id, node_filename):
 
     node = read_json(node_file, default={"messages": []})
     _write_messages(room_dir, node.get("messages", []))
+    # Saved nodes restore messages independently of the KP's rolling history.
+    info["dialogue_epoch"] = uuid4().hex
     _write_room(room_dir, info)
     log_room_event(
         room_dir,

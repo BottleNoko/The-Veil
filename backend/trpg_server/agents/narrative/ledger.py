@@ -33,7 +33,7 @@ LEDGER_SEGMENT_BYTES = 4 * 1024 * 1024
 
 EVENT_KINDS = (
     "action", "dialogue", "discovery", "state_change", "check",
-    "interaction", "move", "clock", "trigger",
+    "interaction", "move", "clock", "trigger", "world_plan",
 )
 EVENT_SOURCES = ("player", "kp", "system", "script")
 FACT_STATUSES = ("canon", "learned", "rumor", "provisional", "retracted")
