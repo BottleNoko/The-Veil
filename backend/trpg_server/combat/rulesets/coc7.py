@@ -234,6 +234,9 @@ class Coc7Ruleset:
         defense_rank = LEVEL_RANK.get(defense_level, 0)
         if defense_kind == "none":
             return "hit" if attack_rank > 0 else "miss"
+        # Both rolls failed. A tie only awards a hit on a successful roll.
+        if attack_rank <= 0 and defense_rank <= 0:
+            return "miss"
         if attack_rank > defense_rank:
             return "hit"
         if attack_rank < defense_rank:

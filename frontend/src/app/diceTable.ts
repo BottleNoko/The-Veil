@@ -83,11 +83,12 @@ const DiceTable = (() => {
     }
 
     function canManage(): boolean {
+        const room = window.currentRoom;
+        if (!room || room.archived) return false;
+        const self = (room.members || []).find((member) => String(member.user_id) === String(window.currentUser?.user_id));
+        if (room.kp_control === "human_assisted") return Boolean(self?.kp_seat && self.is_active !== false && self.status !== "removed");
         const role = String(window.currentUser?.role || "");
         if (role === "ADMIN" || role === "OWNER") return true;
-        const room = window.currentRoom;
-        if (!room) return false;
-        const self = (room.members || []).find((member) => String(member.user_id) === String(window.currentUser?.user_id));
         return Boolean(self && (self.room_role === "owner" || self.room_role === "admin"));
     }
 
@@ -150,6 +151,8 @@ const DiceTable = (() => {
             selected: meta.selected ?? null,
             check: {
                 name: meta.check_name || "",
+                reason: meta.check_reason ?? null,
+                adjustment: meta.check_adjustment ?? null,
                 difficulty: meta.difficulty || null,
                 target: meta.target ?? null,
             },
@@ -169,6 +172,8 @@ const DiceTable = (() => {
             success_level: meta.success_level ?? null,
             summary: "",
             check_name: meta.check_name ?? null,
+            check_reason: meta.check_reason ?? null,
+            check_adjustment: meta.check_adjustment ?? null,
             difficulty: meta.difficulty ?? null,
             target: meta.target ?? null,
             roller: meta.roller ?? null,
@@ -198,6 +203,8 @@ const DiceTable = (() => {
             selected: snapshot.selected ?? null,
             check: {
                 name: snapshot.check_name || "",
+                reason: snapshot.check_reason ?? null,
+                adjustment: snapshot.check_adjustment ?? null,
                 difficulty: snapshot.difficulty || null,
                 target: snapshot.target ?? null,
             },
@@ -229,6 +236,14 @@ const DiceTable = (() => {
     }
 
     function updateInputButton(): void {
+        const explanation = document.getElementById("pendingDiceReason");
+        if (explanation) {
+            const plan = pending?.plan;
+            const reason = plan?.check?.reason;
+            const show = Boolean(reason && effectiveLevel() === "text" && String(pending?.room_id) === roomId());
+            explanation.textContent = show ? `${dicePlanLabel(plan)}\n判定理由：${reason}` : "";
+            explanation.hidden = !show;
+        }
         const button = document.getElementById("diceRollButton") as HTMLButtonElement | null;
         if (!button) return;
         const visible = Boolean(pending) && isTarget(pending);
@@ -542,6 +557,8 @@ const DiceTable = (() => {
             success_level: null,
             summary: "",
             check_name: plan.check?.name ?? null,
+            check_reason: plan.check?.reason ?? null,
+            check_adjustment: plan.check?.adjustment ?? null,
             difficulty: plan.check?.difficulty ?? null,
             target: plan.check?.target ?? null,
             roller: null,
@@ -560,6 +577,7 @@ const DiceTable = (() => {
             const response = await TrpgApi.post<ApiResponse<DiceRequestPayload>>(
                 `/api/rooms/${encodeURIComponent(roomId())}/dice-requests/${encodeURIComponent(requestId)}/begin`,
                 reroll ? { reroll: true } : {},
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
             if (!response?.success || !response.data || typeof response.data.seed !== "number") {
                 if (response && !response.success) {
@@ -588,6 +606,7 @@ const DiceTable = (() => {
             const response = await TrpgApi.post<ApiResponse<{ options?: DiceBonusOption[] }>>(
                 `/api/rooms/${encodeURIComponent(roomId())}/dice-requests/${encodeURIComponent(requestId)}/options`,
                 { options: ids },
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
             if (!response?.success) {
                 showNotification(response?.message || response?.error || "可选加值提交失败", "error");
@@ -606,8 +625,9 @@ const DiceTable = (() => {
             const response = await TrpgApi.post<ApiResponse<unknown>>(
                 `/api/rooms/${encodeURIComponent(roomId())}/dice-requests/${encodeURIComponent(requestId)}/faces`,
                 { faces, fallback },
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
-            if (!response?.success) {
+            if (!response?.success && !settlementFailed(requestId, response)) {
                 showNotification(response?.message || response?.error || "骰面结算失败", "error");
             }
         } catch (error) {
@@ -1037,15 +1057,27 @@ const DiceTable = (() => {
         }
     }
 
-    function handleCancelled(payload: DiceRolledPayload): void {
+    function settlementFailed(requestId: string, response?: ApiResponse): boolean {
+        if (response?.error !== "resolve_failed") return false;
+        // Socket delivery can race with the HTTP response. Either path closes the table.
+        handleCancelled({ room_id: roomId(), request_id: requestId, reason: response.error, summary: response.message || "" });
+        window.TrpgCombat?.onDiceResolved?.();
+        return true;
+    }
+
+    function handleCancelled(payload: Partial<DiceRolledPayload>): void {
         if (String(payload.room_id || "") !== roomId()) return;
         const requestId = String(payload.request_id || "");
-        const reason = payload.reason === "cancelled" ? `${payload.operator || "管理员"} 取消了投掷` : "投掷已取消";
+        const failed = payload.reason === "resolve_failed";
+        if (failed && handledRequests.has(requestId)) return;
+        if (failed && requestId) handledRequests.add(requestId);
+        const reason = failed ? payload.summary || "本次投掷未能结算"
+            : payload.reason === "cancelled" ? `${payload.operator || "管理员"} 取消了投掷` : "投掷已取消";
         if (active && active.requestId === requestId) {
             active.overlay.setStatus(reason, "cancelled");
-            window.setTimeout(() => finishActive(false), 900);
+            window.setTimeout(() => { if (active?.requestId === requestId) finishActive(false); }, 900);
         }
-        showNotification(reason, "warning");
+        showNotification(reason, failed ? "error" : "warning");
         if (pending?.request_id === requestId) pending = null;
         updateInputButton();
     }
@@ -1165,7 +1197,7 @@ const DiceTable = (() => {
             {},
         );
         if (!response?.success || !response.data) {
-            showNotification(response?.message || response?.error || "投掷失败", "error");
+            if (!settlementFailed(requestId, response)) showNotification(response?.message || response?.error || "投掷失败", "error");
             return null;
         }
         const data = response.data;
@@ -1188,6 +1220,10 @@ const DiceTable = (() => {
             const current = active && active.requestId === requestId ? active : null;
             const usePhysics = current ? current.physics : Boolean(pending?.physics ?? physicsEnabled());
             if (usePhysics) {
+                if (effectiveLevel() === "text") {
+                    await submitFaces(requestId, [], true);
+                    return;
+                }
                 let target = current;
                 if (!target && pending?.plan) {
                     target = createActive(requestId, pending.plan);
@@ -1199,10 +1235,6 @@ const DiceTable = (() => {
                     return;
                 }
                 target.physics = true;
-                if (effectiveLevel() === "text") {
-                    await submitFaces(requestId, [], true);
-                    return;
-                }
                 const started = await beginRequest(requestId);
                 if (started) await startAnimation(target, started.seed, started.rerollIndex);
                 return;
@@ -1309,9 +1341,10 @@ const DiceTable = (() => {
             const response = await TrpgApi.post<ApiResponse<DiceResultSnapshot & { request_id: string; operator: string }>>(
                 `/api/rooms/${encodeURIComponent(roomId())}/dice-requests/${encodeURIComponent(requestId)}/force`,
                 {},
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
             if (!response?.success || !response.data) {
-                showNotification(response?.message || response?.error || "强制投掷失败", "error");
+                if (!settlementFailed(requestId, response)) showNotification(response?.message || response?.error || "强制投掷失败", "error");
                 return false;
             }
             return true;
@@ -1351,7 +1384,7 @@ const DiceTable = (() => {
         }
         if (mode === "force") {
             if (!canManage()) {
-                showNotification("只有管理员可以强制投掷", "warning");
+                showNotification("需要主持权限才能强制投掷", "warning");
                 return true;
             }
             return forceRequest(request.request_id);

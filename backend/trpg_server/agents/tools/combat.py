@@ -23,12 +23,15 @@ from trpg_server.agents.room_state import load_room_state, mutate_room_state
 from trpg_server.agents.tools.base import AgentTool
 from trpg_server.agents.tools.combat_chain import attack_chain
 from trpg_server.agents.tools.dice import (
+    _combat_places,
+    _continuing_combat,
     _context_thresholds,
     _dice_count,
     _dice_roll_metadata,
     _find_member,
     _lookup_check_value,
     _log_roll_result,
+    _member_names,
     _normalize_bonus_penalty,
     _percentile_roll,
     _result_message,
@@ -445,11 +448,12 @@ def _append_log(
     del log[:-20]
     room_dir = getattr(context, "room_dir", None) if context is not None else None
     if mirror and room_dir:
-        # 玩家可见的战斗记录；服务器控制台只在管理员开启镜像时才会收到。
+        # Detailed combat logs may contain exact enemy attributes.
         log_room_event(
             room_dir,
             text[:500],
             source="combat",
+            audience="dm" if getattr(context, "private_combat", False) else "all",
             actor=actor,
             room_id=getattr(context, "room_id", None),
             logger_=logger,
@@ -510,6 +514,7 @@ def _combatant_from_member(member: dict[str, Any], ruleset_id: str | None = None
         "name": canonical,
         "aliases": [name for name in names if name],
         "user_id": member.get("user_id"),
+        "character_card_id": card.get("id"),
         "is_player": True,
         "side": "player",
         "dex": dex,
@@ -666,13 +671,56 @@ NPC_ONLY_FIELDS = {
 }
 
 
-def _is_npc_entry(entry: dict[str, Any]) -> bool:
-    """区分 participants 中的 NPC 对象与玩家对象。"""
-    if entry.get("is_npc") is True:
+def _is_npc_entry(entry: dict[str, Any], context: Any) -> bool:
+    """Explicit identities take precedence over AI-supplied stat blocks."""
+    if entry.get("is_npc") is True or entry.get("is_player") is False or entry.get("monster_id"):
+        if entry.get("is_player") is True or entry.get("is_npc") is False:
+            raise ValueError("参战者同时标为玩家和 NPC，请核对身份。")
         return True
-    if entry.get("player_name") or entry.get("is_player") is True:
+    if entry.get("is_npc") is False or entry.get("player_name") or entry.get("is_player") is True:
+        return False
+    # A simulator with no members can still use two opposed sides of NPCs.
+    if _as_text(entry.get("side")).casefold() == "player" and context.room_info().get("members"):
         return False
     return any(key in entry for key in NPC_ONLY_FIELDS)
+
+
+def _combat_member(entry: Any, context: Any) -> dict[str, Any]:
+    """A permanent combat seat requires an exact, unique, active card binding."""
+    names = [entry] if isinstance(entry, str) else (
+        [entry.get("player_name"), entry.get("name")] if isinstance(entry, dict) else [])
+    selected = None
+    for name in names:
+        if name in (None, ""):
+            continue
+        member = _find_member(name, context) if isinstance(name, str) else None
+        if not member or name.strip().casefold() not in _member_names(member):
+            raise ValueError("找不到唯一的在场成员，请使用完整登录名或角色卡姓名。")
+        if selected and selected.get("user_id") != member.get("user_id"):
+            raise ValueError("参战者的登录名和角色名指向不同玩家，请核对后再开战。")
+        selected = member
+    card = (selected or {}).get("character_card")
+    if (not selected or selected.get("user_id") in (None, "") or not isinstance(card, dict)
+            or not _as_text(card.get("name"))):
+        raise ValueError("参战玩家缺少姓名或有效角色卡，不能按 NPC 代建。")
+    return selected
+
+
+def _check_player_seats(rows):
+    """Do not silently suffix duplicate players or let a monster shadow a PC."""
+    ids, players, npcs = set(), set(), set()
+    for row in rows:
+        aliases = {str(s).strip().casefold() for s in [row["name"], *(row.get("aliases") or [])] if s}
+        if row.get("is_player"):
+            uid = str(row.get("user_id"))
+            if uid in ids or aliases & players:
+                raise ValueError("参战名单中有重复玩家或重名角色，请确认每名调查员只加入一次。")
+            ids.add(uid)
+            players.update(aliases)
+        else:
+            npcs.update(aliases)
+    if players & npcs:
+        raise ValueError("玩家与 NPC 同名，请给 NPC 使用可区分的称呼。")
 
 
 def _skill_map(value: Any) -> dict[str, int]:
@@ -778,11 +826,20 @@ def _resolve_combatant(combat: dict[str, Any], name: Any) -> dict[str, Any] | No
 def _player_card(combatant: dict[str, Any], context: Any) -> dict[str, Any] | None:
     if not combatant.get("is_player"):
         return None
-    member = _find_member(str(combatant.get("name") or ""), context)
+    uid = combatant.get("user_id")
+    if uid is not None:
+        member = next((row for row in context.room_info().get("members") or []
+                       if isinstance(row, dict) and row.get("user_id") == uid), None)
+    else:
+        member = _find_member(str(combatant.get("name") or ""), context)
     if not member:
         return None
     card = member.get("character_card")
-    return card if isinstance(card, dict) else None
+    if not isinstance(card, dict):
+        return None
+    if combatant.get("character_card_id") and str(combatant["character_card_id"]) != str(card.get("id")):
+        return None
+    return card
 
 
 def _npc_skill(combatant: dict[str, Any], requested: str) -> int | None:
@@ -947,6 +1004,9 @@ def _persist_player_state(context: Any, combatant: dict[str, Any]) -> None:
     for member in members:
         if not isinstance(member, dict) or member.get("user_id") != combatant.get("user_id"):
             continue
+        card_id = combatant.get("character_card_id")
+        if card_id and str(card_id) != str((member.get("character_card") or {}).get("id")):
+            return
         state = member.setdefault("character_state", {})
         if not isinstance(state, dict):
             state = {}
@@ -1176,7 +1236,18 @@ def _prepare_combatant(
 def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     if not getattr(context, "room_dir", None):
         return {"error": "combat tools require a room context"}
+    # Serialize simultaneous KP requests. Explicit starts and restarts remain available.
+    if getattr(context, "agent_id", None) == "kp" and isinstance(getattr(context, "tool_state", None), dict):
+        from trpg_server.room_clock import room_lock
+        with room_lock(context.room_dir):
+            return _start_combat(arguments, context, load_room_state(context.room_dir))
+    return _start_combat(arguments, context)
+
+
+def _start_combat(arguments, context, room_state=None):
     raw = arguments.get("participants")
+    if raw is not None and not isinstance(raw, list):
+        return {"error": "参战名单 participants 必须是数组。"}
     entries = raw if isinstance(raw, list) else []
     combatants: dict[str, Any] = {}
     # 剧本模块原文只转交给声明了对应钩子的规则集，不写入战斗状态。
@@ -1220,16 +1291,13 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
                     combatant["name"] = key
                     combatants[key] = combatant
                     combatant_modules[key] = module
-                elif isinstance(entry, dict) and _is_npc_entry(entry):
+                elif isinstance(entry, dict) and _is_npc_entry(entry, context):
                     combatant = _combatant_from_spec(entry, combat_ruleset_id)
                     key = _unique_name(combatants, combatant["name"])
                     combatant["name"] = key
                     combatants[key] = combatant
                 else:
-                    name = entry if isinstance(entry, str) else _as_text(entry.get("name") or entry.get("player_name"))
-                    member = _find_member(name, context)
-                    if not member:
-                        return {"error": f"player {name} was not found in current room"}
+                    member = _combat_member(entry, context)
                     combatant = _combatant_from_member(member, combat_ruleset_id)
                     key = _unique_name(combatants, combatant["name"])
                     combatant["name"] = key
@@ -1245,10 +1313,40 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
                 key = _unique_name(combatants, combatant["name"])
                 combatant["name"] = key
                 combatants[key] = combatant
+        _check_player_seats(combatants.values())
     except ValueError as exc:
         return {"error": str(exc)}
     if not combatants:
         return {"error": "没有可加入战斗的参与者（请传入 participants 或确保房间成员已绑定角色卡）"}
+    investigators = [row for row in combatants.values() if row.get("is_player")]
+    if investigators and all(row.get("dead") for row in investigators):
+        return {"error": "本次名单中的调查员均已死亡，未开战。请核对仍存活的参战者及其角色卡。"}
+
+    place = None
+    if room_state is not None:
+        from trpg_server.agents import kp_identity
+        requested = {str(c["user_id"]): c for c in combatants.values() if c.get("is_player")}
+        places = _combat_places(context, room_state, requested)
+        known = set(filter(None, places.values()))
+        split = bool((room_state.get("narrative") or {}).get("party_split"))
+        mixed = len(known) > 1 or (split and any(not p for p in places.values()))
+        place = next(iter(known), None)
+        active = room_state.get("combat") or {}
+        if active.get("active") and _continuing_combat(context):
+            players = kp_identity.active_combatants(room_state)
+            same = requested and requested.keys() == players.keys() and all(
+                not players[k].get("character_card_id") or players[k]["character_card_id"] == row["character_card_id"]
+                for k, row in requested.items())
+            if same and not mixed and (not active.get("scene_place") or active["scene_place"] == place):
+                context.tool_state["combat_reused"] = active.get("id")
+                return {**_combat_summary_state(active), "duplicate": True,
+                        "summary": "这组调查员仍在战斗中，已沿用原参战者、轮次和状态。按当前顺序继续，不能换名重开或重投入场理智。"}
+            context.tool_state["combat_conflict"] = active.get("id")
+            return {"error": "房间已有未结算的战斗，另一地点或分队不能覆盖它。保留原参战者和轮次，不为切换镜头结束战斗或重投理智。"}
+        if mixed and _continuing_combat(context):
+            return {"error": "参战者处于不同地点或分队位置未确认，请先核实同场名单。"}
+        if mixed:
+            place = None
 
     ruleset = get_ruleset(settings.ruleset_id)
     surprised_names = [str(name).strip() for name in arguments.get("surprised") or [] if str(name).strip()]
@@ -1265,6 +1363,9 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
             )
         except ValueError as exc:
             return {"error": str(exc)}
+        if combatant.get("dead"):
+            combatant["initiative"] = 0
+            continue
         # 先攻掷骰期间把「被突袭」作为中性标记交给规则集，掷完立刻移除，
         # 不写入战斗状态；规则集按自己的房规决定它是否影响先攻。
         if str(combatant.get("name") or "") in surprised_set:
@@ -1280,6 +1381,8 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
         combat_ruleset_id = str(ruleset.ruleset_id or "")
         critical, fumble = _context_thresholds(context)
         for combatant in combatants.values():
+            if combatant.get("dead"):
+                continue
             roll, _ = _percentile_roll(_roller, ruleset_id=combat_ruleset_id)
             level = _success_level(
                 roll,
@@ -1302,6 +1405,7 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     order = sorted(
         combatants.keys(),
         key=lambda name: (
+            bool(combatants[name].get("dead")),
             -int(combatants[name].get("initiative") or 0),
             -int(ruleset.initiative_tiebreak(combatants[name]) or 0),
             -int(combatants[name].get("dex") or 0),
@@ -1309,9 +1413,10 @@ def start_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     )
     combat = {
         "active": True,
-        "id": uuid4().hex,
+        "id": (getattr(context, "tool_state", None) or {}).pop("_pending_combat_id", None) or uuid4().hex,
+        **({"scene_place": place} if place else {}),
         "round": 1,
-        "turn": 0,
+        "turn": next((i for i, name in enumerate(order) if not ruleset.is_incapacitated(combatants[name])), 0),
         "order": order,
         "combatants": combatants,
         "surprised": [str(name) for name in arguments.get("surprised") or [] if str(name).strip()],
@@ -1369,23 +1474,12 @@ def join_combat(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
                 spec["module_id"] = module_id
             combatant = _combatant_from_spec(spec, settings.ruleset_id)
             source_module = module
-        elif isinstance(raw, dict) and (_is_npc_entry(raw) or raw.get("dex") or raw.get("hp")):
+        elif isinstance(raw, dict) and _is_npc_entry(raw, context):
             combatant = _combatant_from_spec(raw, settings.ruleset_id)
         else:
-            name = raw if isinstance(raw, str) else _as_text((raw or {}).get("name") if isinstance(raw, dict) else "")
-            if not name:
-                return {"error": "participant 必须是房间成员名、NPC 定义或给出 module_id"}
-            member = _find_member(name, context)
-            if not member:
-                return {"error": f"player {name} was not found in current room"}
-            existing_ids = {
-                item.get("user_id")
-                for item in (combat.get("combatants") or {}).values()
-                if isinstance(item, dict)
-            }
-            if member.get("user_id") in existing_ids:
-                return {"error": f"{name} 已经在战斗中"}
+            member = _combat_member(raw, context)
             combatant = _combatant_from_member(member, settings.ruleset_id)
+        _check_player_seats([*(combat.get("combatants") or {}).values(), combatant])
     except ValueError as exc:
         return {"error": str(exc)}
 
@@ -1786,17 +1880,23 @@ def _opposed_rolls(
     bonus: int = 0,
     penalty: int = 0,
     ruleset_id: str | None = None,
+    submitted: int | None = None,
+    defending: bool = True,
 ):
     """近战对抗掷骰；骰子策略与成功等级带按 ``ruleset_id`` 解析（B1）。"""
     critical, fumble = _context_thresholds(context)
-    attack_roll, attack_candidates = _percentile_roll(_roller, bonus, penalty, ruleset_id)
-    defense_roll, defense_candidates = _percentile_roll(_roller, ruleset_id=ruleset_id)
+    attack_roll, attack_candidates = (
+        _percentile_roll(_roller, bonus, penalty, ruleset_id) if submitted is None else (submitted, [])
+    )
+    defense_roll, defense_candidates = (
+        _percentile_roll(_roller, ruleset_id=ruleset_id) if defending else (None, [])
+    )
     attack_level = _success_level(
         attack_roll, max(1, attacker_value), critical, fumble, ruleset_id=ruleset_id
     )
     defense_level = _success_level(
         defense_roll, max(1, defender_value), critical, fumble, ruleset_id=ruleset_id
-    )
+    ) if defending else "failure"
     return {
         "attack_roll": attack_roll,
         "attack_candidates": attack_candidates,
@@ -2593,6 +2693,9 @@ def attack_combatant(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     # 奖励骰与惩罚骰按规则书 p.79 先抵消，剩余量再夹到 ±2。
     bonus, penalty = _normalize_bonus_penalty(bonus, penalty)
 
+    submitted = arguments.get("attack_roll")
+    if submitted not in (None, "") and not re.fullmatch(r"(?:[1-9]\d?|100)", str(submitted)):
+        return {"error": "attack_roll 必须是 1-100 的整数"}
     rolled = _opposed_rolls(
         context,
         skill_value,
@@ -2600,19 +2703,9 @@ def attack_combatant(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
         bonus=bonus,
         penalty=penalty,
         ruleset_id=combat_ruleset_id,
+        submitted=int(submitted) if submitted not in (None, "") else None,
+        defending=defense != "none",
     )
-    # 战斗 UI：玩家自己掷出的攻击骰面以 attack_roll 传入，覆盖服务端随机结果。
-    if arguments.get("attack_roll") not in (None, ""):
-        try:
-            player_roll = max(1, min(100, int(arguments.get("attack_roll"))))
-        except (TypeError, ValueError):
-            return {"error": "attack_roll 必须是 1-100 的整数"}
-        critical, fumble = _context_thresholds(context)
-        rolled["attack_roll"] = player_roll
-        rolled["attack_candidates"] = []
-        rolled["attack_level"] = _success_level(
-            player_roll, max(1, skill_value), critical, fumble, ruleset_id=combat_ruleset_id
-        )
     attack_rank = level_rank(combat_ruleset_id).get(rolled["attack_level"], 0)
     defense_rank = level_rank(combat_ruleset_id).get(rolled["defense_level"], 0)
 
@@ -2743,8 +2836,12 @@ def attack_combatant(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
             parts.append(f"命中部位：{location.get('location')}")
             if damage_result.get("major_wound_effect"):
                 parts.append(damage_result["major_wound_effect"])
+    elif attack_rank <= 0 and defense == "none":
+        parts.append("攻击未命中，本次没有伤害")
     elif attack_rank <= 0 and defense_rank <= 0:
         parts.append("双方均失败，本回合没有伤害")
+    elif attack_rank <= 0 and not counter_hit:
+        parts.append("攻击检定失败，未命中，本次没有伤害")
     elif not hit and not counter_hit:
         parts.append("攻击被防御化解")
     if maneuver and hit:
@@ -2819,6 +2916,9 @@ def shoot_combatant(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     # 不再静默套用 CoC 流程 + 中性等级带。
     if flow_mode("shoot", combat_ruleset_id) != "percentile":
         return {"error": "当前规则集不支持射击检定，请使用 combat.attack 处理远程攻击"}
+    submitted = arguments.get("attack_roll")
+    if submitted not in (None, "") and not re.fullmatch(r"(?:[1-9]\d?|100)", str(submitted)):
+        return {"error": "attack_roll 必须是 1-100 的整数"}
     attacker = _resolve_combatant(combat, arguments.get("attacker") or arguments.get("actor"))
     target = _resolve_combatant(combat, arguments.get("target"))
     if not attacker or not target:
@@ -2998,14 +3098,10 @@ def shoot_combatant(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
             usable = min(usable, max(0, current_ammo))
         if usable <= 0:
             return {"shot": shot_no, "error": "弹药耗尽，需要装填"}, []
-        roll, candidates = _percentile_roll(_roller, shot_bonus, shot_penalty, combat_ruleset_id)
-        # 第一发可由玩家自己掷骰（战斗 UI 单发射击）。
-        if shot_no == 1 and arguments.get("attack_roll") not in (None, ""):
-            try:
-                roll = max(1, min(100, int(arguments.get("attack_roll"))))
-            except (TypeError, ValueError) as exc:
-                raise ValueError("attack_roll 必须是 1-100 的整数") from exc
-            candidates = []
+        if shot_no == 1 and submitted not in (None, ""):
+            roll, candidates = int(submitted), []
+        else:
+            roll, candidates = _percentile_roll(_roller, shot_bonus, shot_penalty, combat_ruleset_id)
         if isinstance(current_ammo, int):
             current_ammo -= usable
         level = _success_level(
@@ -4065,7 +4161,8 @@ COMBAT_START_TOOL = AgentTool(
     name="combat.start",
     description=(
         "开始一轮 COC7 战斗：建立参战者、按 DEX 排序（可选先攻检定）、记录回合与 HP。"
-        "房间成员自动读取角色卡；NPC/怪物优先用剧本模块卡：传 module_id，"
+        "仅继续或切换视角时用 combat.state 核对，明确要求重开时可以重新开战。"
+        "玩家只填完整角色名或登录名，数值从真实角色卡读取。NPC/怪物优先用剧本模块卡：传 module_id，"
         "或 participants 中的对象直接给出 dex/hp/skills/weapons/armor。"
     ),
     parameters={
@@ -4086,7 +4183,8 @@ COMBAT_START_TOOL = AgentTool(
                                 "player_name": {"type": "string"},
                                 "module_id": {"type": "string"},
                                 "monster_id": {"type": "string", "description": "内容数据包中的怪物 id（如 SRD 数据包）"},
-                                "is_npc": {"type": "boolean"},
+                                "is_npc": {"type": "boolean", "description": "玩家填 false，NPC 或怪物填 true。"},
+                                "is_player": {"type": "boolean"},
                                 "side": {"type": "string"},
                                 "dex": {"type": "integer"},
                                 "str": {"type": "integer"},

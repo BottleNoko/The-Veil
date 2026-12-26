@@ -137,3 +137,219 @@
 #ivbook .iv-tags b{padding:2px 9px;border:1px solid #b37762;border-radius:3px;color:#8c2d21;background:#b24d2b10}
 #ivbook .iv-caption{font-size:12px}
 @media(max-width:360px){#ivbook .iv-meter{font-size:11px}#ivbook .iv-vitals{gap:7px}#ivbook .iv-top{padding-inline:8px}#ivbook .iv-attrs{column-gap:9px}}
+
+/* 真人主持席位。深色纸面与金边印记只属于守密人视角。 */
+#ivbook.iv-keeper {color:#efe8fb; width:min(405px,calc(100vw - 18px))}
+#ivbook.iv-keeper .iv-tab {color:#f2d9a3;background:linear-gradient(130deg,#403050,#18142a);border-color:#b09469}
+#ivbook.iv-keeper .iv-pane {border-color:#846ca4;border-bottom-color:#d4ae70;background:radial-gradient(ellipse at 90% 0,#342748,#171525 60%,#11111c)}
+#ivbook.iv-keeper .iv-top strong,#ivbook.iv-keeper summary,#ivbook.iv-keeper h4 {color:#efd7a9}
+#ivbook.iv-keeper .iv-top .iv-width {width:auto;padding:0 8px;border:1px solid #ac89cb75;color:#e6ceff}
+#ivbook.iv-keeper .iv-tabs {border-color:#59476e}
+#ivbook.iv-keeper .iv-tabs button {color:#cbb8dd}
+#ivbook.iv-keeper .iv-tabs .on {color:#ffe2aa;border-color:#d8ae72}
+#ivbook.iv-keeper .iv-list {scrollbar-color:#654a7a transparent;overflow-wrap:anywhere;padding-bottom:18px}
+#ivbook.iv-keeper .iv-list article {border:1px solid #644f794d;border-radius:10px;padding:11px;margin:9px 0;background:#241f34}
+#ivbook.iv-keeper h4 {font-size:14px;letter-spacing:.06em;margin:16px 0 6px}
+#ivbook.iv-keeper summary {cursor:pointer;padding:5px 0}
+#ivbook.iv-keeper p {white-space:pre-wrap;font-size:13px;color:#dacfe6;margin:6px 0}
+#ivbook.iv-keeper .iv-list button {padding:6px 9px;margin:5px 5px 2px 0;background:#433154;color:#ead9ff;border:1px solid #9471ae70;border-radius:6px;white-space:normal}
+#ivbook.iv-keeper .iv-list button:hover {color:#fff0ca;border-color:#d2b27a}
+#ivbook.iv-keeper .iv-list label {display:grid;gap:4px;margin:7px 0;color:#c3afd5;font-size:12px}
+#ivbook.iv-keeper :is(input,select,textarea) {width:100%;min-width:0;color:#f0eaf7;border:1px solid #5a456e;background:#181426;padding:7px 10px;border-radius:5px;font-size:14px}
+#ivbook.iv-keeper textarea {height:88px;resize:vertical}
+#ivbook.iv-keeper .iv-search {border:0;border-bottom:1px solid #463855;border-radius:0;padding:8px 14px}
+#ivbook.iv-keeper .iv-danger {color:#ff919a;padding-right:8px}
+@media(min-width:701px){
+ #ivbook.iv-keeper.iv-wide {width:min(660px,58vw);height:calc(100dvh - 18px)!important;right:8px!important;bottom:8px!important}
+}
+@media(max-width:700px){
+ #ivbook.iv-keeper .iv-width {display:none}
+ #ivbook.iv-keeper.iv-open {width:100vw;height:100dvh!important;right:0!important;bottom:0!important;z-index:1050}
+ #ivbook.iv-keeper .iv-list {padding-bottom:calc(18px + env(safe-area-inset-bottom))}
+}
+
+/* 私密纸条与守密人协作区 */
+#ivbook .iv-slips {padding:9px 11px;margin:2px 0 10px;background:var(--well);border:1px solid var(--line);border-radius:8px}
+#ivbook .iv-slips summary {cursor:pointer;color:var(--accent);font-weight:600}
+#ivbook .iv-slips small {display:block;margin-top:7px}
+#ivbook .iv-slips textarea {display:block;min-height:68px;width:100%;padding:8px 9px;margin:8px 0;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:6px;resize:vertical}
+#ivbook .iv-slips button {padding:5px 9px;border:1px solid var(--line);border-radius:5px;color:var(--accent)}
+#ivbook .iv-slips p {overflow-wrap:anywhere;white-space:pre-wrap}
+#ivbook.iv-keeper .iv-tabs {margin-inline:9px;gap:1px}
+#ivbook.iv-keeper .iv-tabs button {position:relative;min-width:0;white-space:nowrap;font-size:clamp(11px,3.25vw,13px)}
+#ivbook.iv-keeper .iv-tabs [data-unread]::after {content:attr(data-unread);position:absolute;top:-4px;right:0;padding:1px 4px;font-size:10px;line-height:13px;border-radius:9px;color:#fff;background:#ad435b}
+#ivbook.iv-keeper .iv-cloud {flex-shrink:1;color:#e7c48a}
+#ivbook.iv-keeper .iv-list .iv-check {display:inline-flex;align-items:center;gap:6px;margin:7px 12px 7px 0;cursor:pointer}
+#ivbook.iv-keeper .iv-check input {width:16px;height:16px;padding:0;accent-color:#ad86ce}
+#ivbook.iv-keeper .iv-stat-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(68px,1fr));gap:0 7px}
+#ivbook.iv-keeper .iv-npc-row {border-top:1px solid #564165;margin:7px 0}
+#ivbook.iv-keeper .iv-list .iv-primary {background:#64407f;border-color:#bb93d3;color:#fff}
+#ivbook.iv-keeper .iv-list .iv-advice {border-left:3px solid #c7a371}
+#ivbook.iv-keeper .iv-list .iv-question {font-weight:600;color:#f8dca6}
+#ivbook .iv-list button:disabled {opacity:.56;cursor:default}
+@media(max-width:400px){
+ #ivbook.iv-keeper .iv-top strong {font-size:13px;letter-spacing:0}
+ #ivbook.iv-keeper .iv-cloud {max-width:75px;font-size:10px}
+ #ivbook.iv-keeper .iv-tabs {margin-inline:4px}
+}
+/* Shared keeper proposals and room ambience. */
+#ivbook.iv-keeper .iv-list :is(.iv-ledger,.iv-ambience){margin:0;min-width:0}
+#ivbook.iv-keeper :is(.iv-ledger,.iv-ambience)>summary{padding:2px 0;font-weight:650;font-size:13px;line-height:1.6}
+#ivbook.iv-keeper :is(.iv-ledger,.iv-ambience) small{display:block;font-size:12px;color:#c1adcF;line-height:1.55;margin:5px 0;white-space:pre-wrap}
+#ivbook.iv-keeper .iv-kp-tools{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin:7px 0}
+#ivbook.iv-keeper .iv-kp-tools button{margin:0;min-height:32px}
+#ivbook.iv-keeper .iv-kp-tools>small{margin:0 auto 0 0}
+#ivbook.iv-keeper .iv-proposal{margin:10px 0 2px;padding:10px 10px 5px;border:1px solid #9b79bc66;border-radius:8px;background:#191527}
+#ivbook.iv-keeper .iv-proposal>.iv-question{font-size:14px;color:#f7dda6;line-height:1.55}
+#ivbook.iv-keeper .iv-proposal-row{padding:7px 0;border-top:1px solid #9677b644}
+#ivbook.iv-keeper .iv-proposal-row :is(.iv-check,b){display:flex;align-items:flex-start;margin:3px 0;line-height:1.5;color:#f4e9ff;font-size:13px}
+#ivbook.iv-keeper .iv-proposal-row .iv-check input{flex:0 0 17px;margin:1px 0 0;padding:0}
+#ivbook.iv-keeper .iv-proposal-row .iv-check:has(:checked) span{color:#ffdc95}
+#ivbook.iv-keeper .iv-proposal-row .iv-check+small{margin-left:23px}
+#ivbook.iv-keeper .iv-ambience input::placeholder{color:#b4a2c4}
+@media (max-width:600px){
+ #ivbook.iv-keeper :is(.iv-ledger,.iv-ambience) button{min-height:38px}
+ #ivbook.iv-keeper .iv-ambience input{font-size:16px}
+}
+
+/* First keeper visit. The real button stays in place and owns every interaction. */
+#ivbook .iv-signet .iv-old-book{opacity:0}
+#ivbook .iv-signet .iv-secret-seal{stroke-width:1.55}
+#ivbook.iv-morphing .iv-keeper-title{opacity:0}
+#ivbook.iv-morphing .iv-tab::before,
+#ivbook.iv-keeper-settle .iv-tab::before{
+ content:"";position:absolute;inset:-1px -1px 0;pointer-events:none;border-radius:inherit;z-index:-1
+}
+#ivbook.iv-morphing .iv-tab::before{
+ background:#57382a;border:1px solid #836549;border-bottom:0;
+ animation:iv-paper-wipe 700ms 280ms cubic-bezier(.39,0,.36,1) both
+}
+#ivbook.iv-morphing .iv-signet{overflow:visible}
+#ivbook.iv-morphing .iv-old-book{animation:iv-book-out 330ms 250ms ease-in both}
+#ivbook.iv-morphing .iv-secret-seal{
+ transform-origin:center;animation:iv-seal-in 600ms 405ms cubic-bezier(.21,.66,.26,1) both
+}
+#ivbook.iv-keeper-settle .iv-tab::before{
+ border:1px solid #e8c184;border-bottom:none;
+ background:linear-gradient(118deg,#c084fc55,#d2a76418 65%,#e6c48847);
+ box-shadow:inset 0 2px 9px #c084fc68;animation:iv-settle 280ms ease-out both
+}
+#ivbook.iv-keeper-settle.iv-quiet .iv-tab::before{animation-duration:250ms}
+@keyframes iv-paper-wipe{
+ from{clip-path:polygon(-15% 0,100% 0,100% 100%,-15% 100%)}
+ to{clip-path:polygon(114% 0,114% 0,114% 100%,100% 100%)}
+}
+@keyframes iv-book-out{0%{opacity:1}100%{opacity:0}}
+@keyframes iv-seal-in{
+ 0%{opacity:0;transform:scale(.44) rotate(-22deg)}
+ 54%{opacity:1;transform:scale(1.3) rotate(4deg)}
+ 100%{opacity:1;transform:none}
+}
+@keyframes iv-settle{0%{opacity:.14}30%{opacity:.9}100%{opacity:0}}
+
+/* This sibling of #ivbook clips only at the viewport, never at the folded leaf. */
+#iv-keeper-morph,#iv-keeper-morph *{box-sizing:border-box;pointer-events:none!important;user-select:none}
+#iv-keeper-morph{position:fixed;inset:0;overflow:hidden;z-index:996;isolation:isolate}
+#iv-keeper-morph .iv-morph-frame{
+ position:absolute;top:0;left:0;isolation:isolate;border-radius:10px 10px 0 0;
+ font:550 13px/1.35 "PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:.06em
+}
+#iv-keeper-morph svg{display:block;overflow:visible}
+#iv-keeper-morph .iv-halo{
+ position:absolute;inset:-2px -2px 0;border-radius:inherit;
+ box-shadow:0 -6px 22px #a855f7b3,inset 0 1px 8px #c084fc9e,inset 0 1px #eee0ff;
+ animation:iv-ignite 1390ms both
+}
+#iv-keeper-morph .iv-halo::before{
+ content:"";position:absolute;bottom:calc(100% - 9px);left:-16%;width:132%;height:115px;
+ background:radial-gradient(ellipse at 50% 100%,#a855f78c 5%,#7e22ce52 38%,#581c8700 72%)
+}
+#iv-keeper-morph .iv-fire{
+ position:absolute;width:100%;height:105px;bottom:calc(100% - 4px);left:0;
+ filter:drop-shadow(0 0 3px #9333ea88)
+}
+#iv-keeper-morph .iv-astrolabe{
+ transform-origin:80px 98px;animation:iv-orbit 1040ms 70ms cubic-bezier(.2,.63,.45,1) both
+}
+#iv-keeper-morph .iv-astrolabe path:first-child{
+ stroke-dasharray:1;animation:iv-inscribe 540ms 90ms ease-out both
+}
+#iv-keeper-morph .iv-flame{
+ transform-box:fill-box;transform-origin:center bottom;
+ animation:iv-flame 870ms var(--iv-lag) cubic-bezier(.36,.01,.35,1) both
+}
+#iv-keeper-morph .iv-ember{
+ position:absolute;top:-7px;width:7px;height:10px;stroke:none;fill:#f4ccff;
+ filter:drop-shadow(0 0 3px #b56bff);
+ animation:iv-ember 765ms var(--iv-lag) cubic-bezier(.16,.48,.4,.94) both
+}
+#iv-keeper-morph .iv-ember:nth-of-type(odd){
+ stroke:#e9caff;fill:none;stroke-width:1.65;stroke-linejoin:round;stroke-linecap:round
+}
+#iv-keeper-morph .iv-trace{
+ position:absolute;inset:0;width:100%;height:100%;fill:none;stroke:#e8ceff;
+ stroke-width:1.55;stroke-linecap:round;filter:drop-shadow(0 0 3px #a855f7);
+ animation:iv-trace-fade 1340ms both
+}
+#iv-keeper-morph .iv-trace path{stroke-dasharray:1;animation:iv-inscribe 355ms ease-in-out both}
+#iv-keeper-morph .iv-trace path+path{stroke:#c084fc;stroke-width:.8;animation-delay:99ms;animation-direction:reverse}
+#iv-keeper-morph .iv-sweep{position:absolute;inset:0;overflow:hidden;border-radius:inherit}
+#iv-keeper-morph .iv-sweep::before,#iv-keeper-morph .iv-sweep::after{
+ content:"";position:absolute;top:0;left:0;width:40%;height:100%;
+ background:linear-gradient(110deg,transparent 12%,#7e22ce72 35%,#edd9ff9e 49%,#a855f784 58%,transparent 82%);
+ animation:iv-wave 700ms 280ms cubic-bezier(.39,0,.36,1) both
+}
+#iv-keeper-morph .iv-sweep::after{
+ height:2px;background:linear-gradient(90deg,transparent,#ebc68e,#fff4cc,#d4a866,transparent);
+ box-shadow:0 1px 6px #f6cc7dcc;animation:iv-wave 442ms 980ms ease-in-out both
+}
+#iv-keeper-morph .iv-inscription{
+ display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:center;
+ position:absolute;top:1px;bottom:0;color:#f8e3bc;white-space:nowrap
+}
+#iv-keeper-morph .iv-glyph{display:grid;place-items:center}
+#iv-keeper-morph .iv-glyph>*{grid-area:1/1}
+#iv-keeper-morph .iv-glyph svg{
+ width:10px;height:14px;opacity:0;fill:none;stroke:#f3dbff;stroke-width:1.6;
+ stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 3px #a855f7)
+}
+#iv-keeper-morph .iv-encoded span{opacity:0}
+#iv-keeper-morph .iv-encoded svg{opacity:1}
+#iv-keeper-morph .iv-glyph.iv-decoded{color:#f2d9a3;animation:iv-decipher 215ms ease-out both}
+@keyframes iv-ignite{
+ 0%{opacity:0;transform:scaleX(.73)}22%{opacity:.84;transform:none}
+ 52%{opacity:1}79%{opacity:.55}100%{opacity:0;transform:none}
+}
+@keyframes iv-inscribe{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes iv-orbit{
+ 0%{opacity:0;transform:scale(.65)}28%{opacity:.76;transform:scale(.96)}
+ 62%{opacity:.47;transform:scale(1)}100%{opacity:0;transform:scale(1.07)}
+}
+@keyframes iv-flame{
+ 0%{opacity:0;transform:scale(.52,.06) skewX(-8deg)}
+ 18%{opacity:.82;transform:scale(.83,.62) skewX(7deg)}
+ 33%{opacity:.9;transform:scale(1,.94) skewX(-4deg)}
+ 46%{opacity:1;transform:scale(.93,.8) skewX(4deg)}
+ 59%{opacity:.96;transform:scale(.96,1) skewX(-6deg)}
+ 74%{opacity:.72;transform:scale(.87,.71) skewX(5deg)}
+ 86%{opacity:.5;transform:scale(.62,.4) skewX(-4deg)}
+ 100%{opacity:0;transform:translateY(-9px) scale(.4,.06)}
+}
+@keyframes iv-ember{
+ 0%{opacity:0;transform:translate3d(0,0,0) scale(.4) rotate(-22deg)}
+ 15%{opacity:1}58%{opacity:.94}100%{opacity:0;transform:translate3d(var(--iv-drift),var(--iv-rise),0) scale(.84) rotate(31deg)}
+}
+@keyframes iv-trace-fade{0%,63%{opacity:1}100%{opacity:0}}
+@keyframes iv-wave{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
+@keyframes iv-decipher{from{opacity:.48;transform:translateY(-3px)}to{opacity:1;transform:none}}
+@media(max-width:700px),(pointer:coarse){
+ #ivbook .iv-tab{height:39px}
+ #ivbook:not(.iv-open) .iv-leaf{transform:translateY(calc(100% - 39px))}
+}
+@media(prefers-reduced-motion:reduce){
+ #iv-keeper-morph{display:none}
+ #ivbook.iv-morphing .iv-keeper-title{opacity:1}
+ #ivbook.iv-morphing .iv-tab::before,#ivbook.iv-morphing .iv-signet *{animation:none}
+ #ivbook.iv-morphing .iv-tab::before{display:none}
+ #ivbook:not(.iv-open) .iv-leaf,#ivbook .iv-tab svg:last-child{transition:none}
+}

@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'nonce-ivPreview'; style-src 'self' file: 'unsafe-inline'; connect-src 'none'; base-uri 'none'">
+<title>书签蜕变 · 帷幕</title>
+<link rel="stylesheet" href="../../data/plugins/investigator-book/ui/book.css">
+<style>
+:root{color-scheme:dark;background:#0c1018;color:#efe8da;font:15px/1.65 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+body{margin:0}
+#exhibit,#exhibit *{box-sizing:border-box}
+#exhibit{--gold:#d7b881;--muted:#aaa7b4;--line:#e8d6ff20;height:100vh;height:100svh;min-height:620px;display:flex;flex-direction:column}
+#exhibit :is(h1,p,h2){margin:0}
+#exhibit button{font:inherit;cursor:pointer;color:inherit}
+#exhibit :focus-visible{outline:2px solid #dec18a;outline-offset:4px}
+#exhibit .mast{height:74px;display:flex;align-items:center;gap:12px;padding:0 clamp(22px,4vw,68px);border-bottom:1px solid var(--line);background:#10131b}
+#exhibit .logo{width:36px;height:36px;color:var(--gold)}
+#exhibit .wordmark{font:600 22px/1.2 "Songti SC",STSong,serif;letter-spacing:.25em}
+#exhibit .edition{font:12px Georgia,serif;color:var(--gold);letter-spacing:.26em}
+#exhibit .state{display:flex;align-items:center;margin-left:auto;font-size:12px;color:#c2c5c9;gap:9px}
+#exhibit .state::before{content:"";width:6px;height:6px;border-radius:50%;background:#8bc4b4;box-shadow:0 0 9px #9ad2bf88}
+#exhibit main{display:grid;grid-template-columns:clamp(340px,31vw,472px) minmax(0,1fr);flex:1;min-height:0}
+#exhibit aside{display:flex;flex-direction:column;justify-content:center;padding:clamp(25px,3.65vw,64px);background:linear-gradient(160deg,#1c1b29,#11121c 67%);border-right:1px solid var(--line)}
+#exhibit .kicker{display:flex;align-items:center;gap:12px;color:var(--gold);font:12px Georgia,serif;letter-spacing:.23em}
+#exhibit .kicker:after{content:"";height:1px;flex:1;background:linear-gradient(90deg,#d7b88177,transparent)}
+#exhibit h1{margin:18px 0 10px;font:600 clamp(32px,3vw,48px)/1.3 "Songti SC",STSong,serif;letter-spacing:.1em}
+#exhibit .intro{max-width:23em;font-size:14px;color:#c0bdc8;line-height:1.85}
+#exhibit .presets{display:grid;gap:9px;margin:32px 0 22px}
+#exhibit .presets button{display:flex;align-items:center;gap:12px;min-height:49px;text-align:left;padding:10px 13px;background:#d8d2ff06;border:1px solid #ddd7ff26;border-radius:8px;font-size:14px;line-height:1.45}
+#exhibit .presets svg{width:18px;height:18px;flex:none;color:#d4bae9;stroke:currentColor;stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round;fill:none}
+#exhibit .presets .first{color:#fff7e9;background:linear-gradient(108deg,#67468c,#463368);border-color:#bd9ce288;font-weight:600}
+#exhibit .first svg{fill:#fff3d0;stroke:none}
+#exhibit .presets button:hover{background-color:#c3a3df1a;border-color:#ceacff99}
+#exhibit .presets .first:hover{background:linear-gradient(108deg,#76519f,#513876)}
+#exhibit .presets button[aria-pressed=true]{border-color:#dec18a}
+#exhibit .foot{display:flex;gap:8px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px;font-size:12px;color:var(--muted)}
+#exhibit #reset{color:var(--gold);border:0;background:none;padding:6px 0}
+#exhibit #home{background:#101a24;position:relative;overflow:hidden;min-height:0}
+#exhibit .coast{position:absolute;width:100%;height:85%;inset:0;color:#eac998}
+#exhibit #home:after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(#0b121d88,transparent 22%,transparent 47%,#101721d9 67%,#0d141d 84%),linear-gradient(90deg,#10131b50,transparent 35%)}
+#exhibit .room{position:absolute;inset:0;z-index:1;display:flex;flex-direction:column;align-items:stretch;gap:18px;padding:clamp(20px,3.5vw,57px)}
+#exhibit .room-head{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:500;color:#fff4da}
+#exhibit .room-head svg{width:19px;height:19px}
+#exhibit .room-head small{margin-left:auto;font:13px Georgia,serif;letter-spacing:.12em;color:#e5d6ca}
+#exhibit .quote{margin-top:auto;padding-left:18px;border-left:2px solid #dbb58388;font:18px/1.8 "Songti SC",STSong,serif;color:#f3ebdc;letter-spacing:.055em;max-width:70%;text-shadow:0 1px 8px #040911}
+#exhibit .quote small{display:block;font:12px/1.6 system-ui,sans-serif;letter-spacing:.15em;color:var(--gold);margin-bottom:6px}
+#exhibit .dock{margin-top:106px}
+#exhibit .feedback{height:47px;display:flex;align-items:center;font-size:13px;color:#d2c8ec;gap:8px}
+#exhibit .feedback:before{content:"✦";color:#d3a7ff}
+#exhibit #chatComposer{height:80px;border:1px solid #a7b4d541;background:#19232f;border-radius:12px;display:flex;align-items:center;gap:16px;padding:0 19px;color:#9da7b5}
+#exhibit #chatComposer span{font-size:13px;border-right:1px solid var(--line);padding-right:16px;color:#ddd2b9}
+#exhibit .send{width:21px;height:21px;margin-left:auto;color:#939fae}
+@media(max-width:850px){
+ #exhibit{min-height:650px}
+ #exhibit .mast{height:52px;gap:9px;padding:0 18px}
+ #exhibit .logo{width:27px;height:27px}
+ #exhibit .wordmark{font-size:18px}
+ #exhibit .edition{font-size:10px}
+ #exhibit main{display:flex;flex-direction:column}
+ #exhibit aside{display:block;padding:15px 18px 10px;border-right:0;border-bottom:1px solid var(--line)}
+ #exhibit .kicker{display:none}
+ #exhibit h1{font-size:24px;margin:0 0 4px}
+ #exhibit .intro{font-size:12px;max-width:none;line-height:1.5}
+ #exhibit .presets{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin:13px 0 6px}
+ #exhibit .presets button{font-size:12px;justify-content:center;padding:6px 3px;gap:4px;min-height:41px;text-align:center}
+ #exhibit .presets button:not(.first) svg{display:none}
+ #exhibit .presets .first{grid-column:1/-1;font-size:14px}
+ #exhibit .foot{padding:0;border:none}
+ #exhibit #home{flex:1}
+ #exhibit .room{padding:16px 15px 20px;gap:10px}
+ #exhibit .room-head{font-size:13px}
+ #exhibit .quote{font-size:15px;max-width:84%}
+ #exhibit .dock{margin-top:100px}
+ #exhibit #chatComposer{height:56px;font-size:12px;padding:0 12px;gap:9px}
+ #exhibit .feedback{font-size:11px;max-width:47%;height:48px;line-height:1.5;gap:5px}
+}
+@media(max-height:780px),(max-width:535px){#exhibit .quote{display:none}#exhibit .dock{margin-top:auto}}
+@media(max-width:350px){#exhibit .presets button{font-size:11px}#exhibit aside{padding-inline:10px}}
+</style>
+</head>
+<body>
+<div id="exhibit">
+<header class="mast">
+ <svg class="logo" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">
+  <path d="M20 2L37 20L20 38L3 20ZM0 20H8M32 20H40M20 0V9M20 31V40"/>
+  <path d="M5 20Q20 4 35 20Q20 36 5 20Z"/><path fill="currentColor" d="M20 12L22 18L26 20L22 22L20 28L18 22L14 20L18 18Z"/>
+ </svg>
+ <span class="wordmark">帷幕</span><span class="edition">THE VEIL</span>
+ <span class="state">离线预览</span>
+</header>
+<main id="mainContent">
+ <aside>
+  <div class="kicker">IV &nbsp; / &nbsp; THE KEEPER</div>
+  <h1>书签蜕变</h1>
+  <p class="intro">留意输入栏右上方的书签。紫焰燃起时，点一下书签，就能跳过仪式，直接翻开守密人手册。</p>
+  <div class="presets" role="group" aria-label="预览方式">
+   <button class="first" data-demo="first"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3L21 12L5 21Z"/></svg>播放紫焰密文蜕变（首次）</button>
+   <button data-demo="again"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3Q10 12 2 13Q10 13 10 22Q10 13 18 13Q10 12 10 3ZM19 2V8M16 5H22"/></svg>再次切换（轻柔微光）</button>
+   <button data-demo="skip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4L16 12L5 20ZM19 4V20"/></svg>模拟中途点击跳过</button>
+   <button data-demo="reduce"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9Q7 5 12 9T21 9M3 15Q7 11 12 15T21 15"/></svg>模拟减弱动态</button>
+   <button data-demo="revoke"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V3M4 8H9M4 8A9 9 0 1 1 4 17M12 8V13L15 15"/></svg>模拟中途撤席取消</button>
+  </div>
+  <div class="foot">演示房间 · 不保存到账号<button id="reset">还原调查员手册</button></div>
+ </aside>
+ <section id="home" class="tab-content active" aria-label="房间预览">
+  <svg class="coast" viewBox="0 0 920 690" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+   <defs>
+    <linearGradient id="dusk" x2="0" y2="1">
+     <stop stop-color="#111824"/><stop offset=".37" stop-color="#364258"/><stop offset=".64" stop-color="#887486"/><stop offset="1" stop-color="#233343"/>
+    </linearGradient>
+    <radialGradient id="haze"><stop stop-color="#ebd8bc" stop-opacity=".49"/><stop offset="1" stop-color="#c9c3ca" stop-opacity="0"/></radialGradient>
+    <radialGradient id="lamp"><stop stop-color="#ffd493" stop-opacity=".8"/><stop offset="1" stop-color="#ffcc80" stop-opacity="0"/></radialGradient>
+    <linearGradient id="beam" x1="1" x2="0"><stop stop-color="#ffdca0" stop-opacity=".46"/><stop offset="1" stop-color="#ffebcf" stop-opacity="0"/></linearGradient>
+    <linearGradient id="water" x2="0" y2="1"><stop stop-color="#596178"/><stop offset=".42" stop-color="#2a3c50"/><stop offset="1" stop-color="#111d28"/></linearGradient>
+    <pattern id="stars" width="221" height="126" patternUnits="userSpaceOnUse" fill="#fff4da" opacity=".62">
+     <circle cx="24" cy="45" r=".85"/><circle cx="61" cy="86" r=".6"/><circle cx="154" cy="19" r=".85"/>
+     <circle cx="131" cy="108" r="1"/><circle cx="192" cy="64" r=".6"/><circle cx="104" cy="8" r=".72"/>
+    </pattern>
+    <path id="pine" d="M0 0L-2-10H-13L-5-22H-11L-3-38H-7L0-63L7-38H3L11-22H5L13-10H2Z"/>
+   </defs>
+   <path fill="url(#dusk)" d="M0 0H920V690H0Z"/>
+   <path fill="url(#stars)" d="M0 0H920V297H0Z"/>
+   <circle cx="318" cy="199" r="190" fill="url(#haze)"/>
+   <circle cx="318" cy="199" r="42" fill="#e8deca"/>
+   <g fill="#5a5d72" opacity=".78">
+    <path d="M0 103Q160 132 236 180L174 161L313 210Q224 200 182 186L16 158Z"/>
+    <path d="M0 157L159 197L146 184L406 243L297 231L343 245L92 210L0 222Z"/>
+    <path d="M920 130L686 173L708 156L411 217L560 202L469 231L920 176Z"/>
+   </g>
+   <g fill="none" stroke="#ebdbd9" opacity=".36"><path d="M102 235L374 259M217 255L466 270M435 243L705 227M289 218L408 239"/></g>
+   <path fill="#505367" d="M0 357L61 308L155 303L217 328L250 315L341 354L415 346L470 321L592 322L696 291L767 344L846 293L920 279V438H0Z"/>
+   <path fill="#374457" d="M0 288L74 316L136 310L263 365L365 384L422 379L547 331L669 397L920 295V442H0Z"/>
+   <path fill="#263649" d="M0 345L94 344L116 357L144 357L200 394L250 396L324 421L478 408L549 368L606 363L689 349L731 309L783 300L853 270L920 238V455H0Z"/>
+   <path fill="url(#water)" d="M0 418H920V690H0Z"/>
+   <g stroke-linecap="round" fill="none">
+    <path stroke="#f0ded5" opacity=".56" d="M281 424H372M316 428H351M288 433H328M246 443H349M282 450H360M253 460H331M342 473H370M288 481H315M300 492H384"/>
+    <path stroke="#b4b0c2" opacity=".66" d="M21 432H250M387 429H577M381 437H546M70 449H259M358 453H500M214 470H288M37 487H206M321 511H623M400 489H741"/>
+    <path stroke="#334355" stroke-width="3" d="M128 441H270M296 446H409M238 451H285M316 456H353M125 462H266M319 472H342M360 463H524M187 480H303M364 476H582"/>
+   </g>
+   <path fill="url(#beam)" d="M605 244L119 216V322L605 250Z"/>
+   <path fill="#1c2938" d="M414 424L461 406L476 381L533 360L546 339L605 327L641 335L654 325L767 320L825 298L920 282V456Z"/>
+   <g fill="#182230">
+    <path d="M590 343L597 256H619L627 343ZM590 256H625V260H590ZM596 250V239L608 229L620 239V250Z"/>
+    <path d="M528 369V339L549 325L562 334V327H568V340H587V357ZM627 349V328L641 316L659 325V349Z"/>
+    <path stroke="#182230" stroke-width="2" d="M608 231V212M590 257V250H625V257"/>
+    <path fill="#637184" d="M590 340L597 261H604L602 337Z"/>
+    <path fill="#dfb985" d="M541 342H545V350H541ZM554 342H558V350H554ZM635 329H640V336H635ZM603 276H606V283H603Z"/>
+    <path fill="#ffdeb2" d="M598 240H618V250H598Z"/>
+    <path stroke="#1c2634" d="M603 239V251M613 239V251"/>
+   </g>
+   <circle cx="607" cy="245" r="36" fill="url(#lamp)"/>
+   <g fill="#101e29">
+    <use href="#pine" transform="translate(709 356) scale(1.1)"/><use href="#pine" transform="translate(736 350) scale(1.7)"/>
+    <use href="#pine" transform="translate(679 348) scale(.8)"/><use href="#pine" transform="translate(761 336) scale(1.1)"/>
+    <use href="#pine" transform="translate(788 342) scale(2.2)"/><use href="#pine" transform="translate(823 330) scale(1.7)"/>
+    <use href="#pine" transform="translate(851 334) scale(2.6)"/><use href="#pine" transform="translate(890 344) scale(2.2)"/>
+    <path d="M380 445L467 430L497 402L564 392L595 357L650 364L679 342L786 320L920 284V493Z"/>
+    <path d="M0 325L51 350L122 361L143 397L196 410L219 445L266 455L0 487Z"/>
+   </g>
+   <g fill="none" stroke="#15202f" stroke-width="2.1"><path d="M422 190Q430 187 433 195Q437 188 445 193M450 174Q457 171 460 180Q463 175 470 177M474 205Q482 201 483 210Q487 203 494 206"/></g>
+  </svg>
+  <div class="room" id="homeChatBody" data-room-layout="conversation" data-room-panel="chat">
+   <div class="room-head"><svg viewBox="0 0 24 24" fill="none" stroke="#eac998" stroke-width="1.65" aria-hidden="true"><path d="M12 22S4 14 4 9A8 8 0 1 1 20 9Q20 14 12 22Z"/><circle cx="12" cy="9" r="3"/></svg>雾岬灯塔<small>23 : 40</small></div>
+   <div class="quote" id="chatHistory"><small>守密人 · 旁白</small>灯塔熄灭前的最后一束光，照亮了你手中那本从未翻开过的书。</div>
+   <div class="dock">
+    <div class="feedback" role="status" id="feedback">调查员手册</div>
+    <div id="chatComposer" aria-label="模拟聊天输入栏"><span>房间</span>输入消息…<svg class="send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 10L22 2L14 22L10 14ZM10 14L22 2"/></svg></div>
+   </div>
+  </div>
+ </section>
+</main>
+</div>
+<script src="../../data/plugins/investigator-book/ui/book.js"></script>
+<script nonce="ivPreview">
+(()=>{
+ // The preview owns its room, memory and transport. No account, cookie or server is used.
+ const member={user_id:'preview',username:'访客',is_active:true,kp_seat:null};
+ const room={id:'cape',members:[member],kp_control:'human_assisted',kp_revision:0,dialogue_epoch:1};
+ window.currentUser={user_id:member.user_id};
+ window.currentRoom=room;
+ const marker='veil.kp.morph.v1:preview:cape',store=new Map();
+ Object.defineProperty(window,'localStorage',{value:{
+  getItem:key=>store.get(key)??null,setItem:(key,value)=>store.set(key,value),removeItem:key=>store.delete(key)
+ }});
+ const query='(prefers-reduced-motion: reduce)',nativeMedia=window.matchMedia.bind(window),system=nativeMedia(query);
+ const reduced=new EventTarget();
+ let simulate=false;
+ Object.defineProperty(reduced,'matches',{get:()=>simulate||system.matches});
+ system.addEventListener('change',()=>reduced.dispatchEvent(new Event('change')));
+ window.matchMedia=key=>key===query?reduced:nativeMedia(key);
+ const world={graph:true,location:'cliff',nodes:[{kind:'location',id:'cliff',title:'雾岬灯塔'}],clocks:{},flags:{}};
+ const snapshot={world,players:[],npcs:[{id:'keeper',title:'守塔人',state:{location:'cliff'},summary:'左手提着一盏旧油灯。'}],
+  assets:{clues:[],objects:[],materials:[],props:[]},extensions:{advisor:[],notes:[],whispers:[],bag_requests:[],
+   ai_enabled:false,bookkeeper_mode:'manual',ambience:{scene:'雾岬灯塔',profile:'suspense'}}};
+ const doc={notes:[],clues:[],drafts:{}};
+ window.fetch=async(url,opts={})=>{
+  if(opts.body)return {ok:false,status:400,json:async()=>({message:'预览手册只供浏览。'})};
+  return {ok:true,json:async()=>structuredClone(url.includes('/keeper/')?snapshot:{doc,rev:0,shared:[]})}
+ };
+ const book=window.TrpgAppPlugins['investigator-book'].mountBook();
+ const root=document.getElementById('ivbook'),tab=root.querySelector('.iv-tab');
+ const choices=document.querySelectorAll('[data-demo]');
+ const timers=new Set();
+ function after(ms,fn){
+  const id=setTimeout(()=>{timers.delete(id);fn()},ms);timers.add(id)
+ }
+ function status(text){document.getElementById('feedback').textContent=text}
+ function seat(enabled){
+  member.kp_seat=enabled?'primary':null;
+  room.kp_revision++;
+  window.dispatchEvent(new CustomEvent('trpg:kp_changed',{detail:{room_id:room.id,kp_revision:room.kp_revision,
+   active_kp_ids:enabled?[member.user_id]:[]}}));
+  window.dispatchEvent(new CustomEvent('trpg:room-members-rendered',{detail:{room}}))
+ }
+ function reset(){
+  timers.forEach(clearTimeout);timers.clear();simulate=false;seat(false);
+  if(tab.getAttribute('aria-expanded')==='true')root.querySelector('.iv-top [aria-label="收起"]').click();
+  choices.forEach(b=>b.setAttribute('aria-pressed','false'));status('调查员手册')
+ }
+ function preview(button){
+  const open=root.classList.contains('iv-open');
+  reset();button.setAttribute('aria-pressed','true');
+  const mode=button.dataset.demo;
+  if(mode==='again')store.set(marker,'1');else store.delete(marker);
+  simulate=mode==='reduce';
+  after(open?320:80,()=>{
+   seat(true);
+   status(reduced.matches?'减弱动态':mode==='again'?'再次入席':'紫焰燃起');
+   if(mode==='skip'||mode==='revoke'){
+    after(645,()=>{
+     if(mode==='skip'){
+      if(!root.classList.contains('iv-open'))tab.click();
+      status('已跳过 · 手册展开')
+     }else{seat(false);status('已撤席 · 调查员手册')}
+    })
+   }else{
+    if(!reduced.matches&&mode!=='again')after(480,()=>status('密文解译'));
+    after(reduced.matches||mode==='again'?310:1480,()=>status('守密人手册'))
+   }
+  })
+ }
+ choices.forEach(b=>b.addEventListener('click',()=>preview(b)));
+ document.getElementById('reset').addEventListener('click',reset);
+ window.addEventListener('pagehide',e=>{if(!e.persisted){timers.forEach(clearTimeout);book.unmount()}})
+})();
+</script>
+</body>
+</html>

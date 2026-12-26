@@ -18,7 +18,7 @@ from trpg_server.logging_config import log_user_action, user_action_text
 from trpg_server.responses import error_response, success_response
 from trpg_server.routes.rooms import (
     _can_access,
-    _can_manage,
+    _can_host as _can_manage,
     _denied,
     _find_room,
     _get_rooms_dir,
@@ -168,6 +168,10 @@ def get_room_narrative(room_id: str):
     if failure is not None:
         return failure
     can_manage = _can_manage(info)
+    status = _status_payload(runtime)
+    if info.get("kp_control") == "human_assisted" and not can_manage:
+        for field in ("clocks", "flags", "node_status", "revealed_clues", "trigger_fires"):
+            status.pop(field, None)
     return success_response(
         {
             "room_id": room_id,
@@ -176,7 +180,7 @@ def get_room_narrative(room_id: str):
             "area": _area_payload(runtime, can_manage),
             "pois": _poi_index_payload(runtime, can_manage),
             "party": _party_payload(runtime, info),
-            "status": _status_payload(runtime),
+            "status": status,
             "permissions": {"can_manage": can_manage},
         },
         "Room narrative loaded",
@@ -195,6 +199,8 @@ def list_room_triggers(room_id: str):
     runtime, failure = _open_runtime(room_id)
     if failure is not None:
         return failure
+    if info.get("kp_control") == "human_assisted" and not _can_manage(info):
+        return _denied(room_id)
     payload = runtime.list_available_triggers()
     payload["permissions"] = {"can_fire": _can_manage(info)}
     return success_response(payload, "Room triggers loaded")

@@ -18,12 +18,12 @@ from flask import Blueprint, send_file, session
 from trpg_server.plugins import plugin_registry
 from trpg_server.plugins.security import safe_plugin_path
 from trpg_server.responses import error_response, success_response
-from trpg_server.room_access import can_access, find_room, is_elevated
+from trpg_server.room_access import can_access, find_room
+from trpg_server.room_kp import is_room_kp
 
 bp = Blueprint("plugin_ui", __name__)
 
 _PLUGIN_ASSET_PREFIX = "/api/plugins"
-_OWNER_ROLES = {"owner", "admin"}
 
 
 def _login_required():
@@ -35,19 +35,7 @@ def _login_required():
 def _room_permissions(info: dict) -> tuple[list[str], bool]:
     """返回当前用户在房间内可获得的能力集合，以及是否为房管。"""
     user_id = str(session.get("user_id") or "")
-    member = None
-    for item in (info or {}).get("members") or []:
-        if not isinstance(item, dict):
-            continue
-        if item.get("is_active", True) is False or item.get("status") == "removed":
-            continue
-        if str(item.get("user_id")) == user_id:
-            member = item
-            break
-    role = str((member or {}).get("room_role") or "").strip().lower()
-    if member is not None and str(member.get("user_id")) == str((info or {}).get("creator_id")):
-        role = "owner"
-    manager = is_elevated() or role in _OWNER_ROLES
+    manager = is_room_kp(info, user_id)
     permissions = ["room.read", "token.read", "token.move"]
     if manager:
         permissions.extend(["token.move.dm", "map.edit"])

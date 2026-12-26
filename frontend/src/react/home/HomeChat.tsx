@@ -321,6 +321,11 @@ export function HomeChat() {
                                 <strong data-i18n="combat.title">战斗轮</strong>
                                 <span className="combat-panel-round" id="combatRound">第 1 轮</span>
                             </div>
+                            <button type="button" id="combatShowRoster" className="combat-roster-button"
+                                aria-haspopup="dialog" aria-controls="combatRoster" title="按行动顺序查看全员">
+                                <i className="fa fa-users" aria-hidden="true" />
+                                <span id="combatRosterCount">全员</span>
+                            </button>
                             <button
                                 className="combat-panel-toggle"
                                 id="combatPanelToggle"
@@ -333,7 +338,7 @@ export function HomeChat() {
                             </button>
                         </header>
                         <div className="combat-panel-body" id="combatPanelBody">
-                            <div className="combat-order" id="combatOrder" />
+                            <div className="combat-order" id="combatOrder" tabIndex={0} role="region" aria-label="战斗行动顺序" />
                             <div className="combat-main">
                                 <div className="combat-current" id="combatCurrent" />
                                 <div className="combat-actions" id="combatActions" />
@@ -343,6 +348,18 @@ export function HomeChat() {
                         </div>
                     </section>
 
+                    <dialog id="combatRoster" aria-labelledby="combatRosterTitle">
+                        <header className="combat-panel-head">
+                            <strong id="combatRosterTitle">战斗顺序</strong>
+                            <form method="dialog">
+                                <button type="submit" className="combat-panel-toggle" aria-label="关闭全员名单">
+                                    <i className="fa fa-times" aria-hidden="true" />
+                                </button>
+                            </form>
+                        </header>
+                        <div id="combatRosterList" tabIndex={0} role="region" aria-label="全部参战人员" />
+                    </dialog>
+
                     {/* 场景画面与配乐面板：桌面端停靠右侧栏底部；窄屏由脚本移回此宿主。 */}
                     <div className="immersive-chat-stage-host" id="immersiveChatStageHost" />
 
@@ -350,9 +367,32 @@ export function HomeChat() {
                         <div className="welcome-text" data-i18n="home.welcome">欢迎来到帷幕，请选择一个剧本开始游戏。</div>
                     </div>
 
+                    <div className="chat-catchup">
+                        <button type="button" id="chatUnread" hidden aria-live="polite" />
+                    </div>
+                    <section id="chatReading" aria-label="同场阅读进度" hidden>
+                        <div className="reading-summary">
+                            <i className="fa fa-book-open" aria-hidden="true" />
+                            <strong id="readingLabel" />
+                            <span id="readingClock" role="timer" />
+                        </div>
+                        <div id="readingMembers" aria-label="同场调查员" />
+                        <div className="reading-controls">
+                            <button type="button" id="readingExtend" title="同场每轮可延长一次">再等 15 秒</button>
+                            <button type="button" id="readingReady">我看完了</button>
+                        </div>
+                    </section>
                     <div id="aiSuggestions" className="chat-suggestions" hidden aria-live="polite" />
 
+                    <section id="interludeProposal" aria-labelledby="interludeProposalLabel" hidden>
+                        <i className="fa fa-book-open" aria-hidden="true" />
+                        <span id="interludeProposalLabel" role="status" />
+                        <button id="confirmInterlude" type="button" className="btn btn-primary btn-sm"
+                            aria-haspopup="dialog" data-i18n="room.interlude.confirm">确认进入幕间</button>
+                    </section>
+
                     <div className="chat-input p-3" id="chatComposer" data-chat-target="kp">
+                        <div id="pendingDiceReason" hidden aria-live="polite" />
                         <div id="typingIndicator" className="chat-typing-indicator" hidden aria-live="polite" />
                         <div className="input-group">
                             <button
@@ -365,6 +405,11 @@ export function HomeChat() {
                             >
                                 <i className="fa fa-paperclip" aria-hidden="true" />
                             </button>
+                            <select id="keeperVoice" aria-label="守密人发言身份" hidden>
+                                <option value="narrator">KP 旁白</option>
+                                <option value="npc">代 NPC</option>
+                                <option value="ooc">桌外 OOC</option>
+                            </select>
                             <button
                                 type="button"
                                 className="chat-target-toggle is-kp"
@@ -507,6 +552,24 @@ export function HomeChat() {
                             </div>
                         </div>
                         <div className="home-room-members-body" id="homeRoomMembersBody">
+                            <section id="kpSeats" aria-label="守密人席位" hidden />
+                            <details id="roomTeam" hidden>
+                                <summary>
+                                    <span><i className="fa fa-flag" aria-hidden="true" /> 编队</span>
+                                    <strong id="teamCurrent" />
+                                    <i className="fa fa-angle-down" aria-hidden="true" />
+                                </summary>
+                                <div className="team-options">
+                                    <p>同队同场一起等，聊天全房可见。编队不会移动角色。</p>
+                                    <div id="teamChoices" />
+                                    <form id="teamCreate">
+                                        <input type="text" id="teamName" placeholder="新队名，最多 12 字"
+                                            aria-label="新队名" maxLength={12} autoComplete="off" required />
+                                        <button type="submit">建队</button>
+                                    </form>
+                                    <div id="teamError" role="status" />
+                                </div>
+                            </details>
                             <div className="home-room-member-list" id="roomMemberList" data-i18n-dynamic="true">
                                 <p className="home-room-members-empty" data-i18n="home.members.empty">加入房间后这里会显示房间成员。</p>
                             </div>

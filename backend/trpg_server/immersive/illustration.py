@@ -21,8 +21,9 @@ import shutil
 import threading
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
@@ -578,6 +579,7 @@ def generate_now(
     allow_cross_room: bool = False,
     npc_name: str = "",
     size_override: str = "",
+    deferred_writes: list[Callable[[], None]] | None = None,
 ) -> dict[str, Any]:
     """同步生成一张图（供手动触发/控制台使用），失败自动回落程序化图。
 
@@ -604,7 +606,7 @@ def generate_now(
     reuse_allowed = (bool(switches.get("scenario_prefer")) or bool(allow_cross_room)) and not force
     # 房间生成的图片进入跨房间复用池，必须同时满足「站点允许写入剧本」与「剧本作者接受」，
     # 默认两者都关闭；不满足时只写本房间目录，其他房间不会命中。
-    record_allowed = bool(switches.get("scenario_record")) and bool(allow_cross_room)
+    record_allowed = deferred_writes is None and bool(switches.get("scenario_record")) and bool(allow_cross_room)
     room_key = ""
 
     # 命中 key 需要平台/模型/尺寸；外部平台未配置时无法确定 key，直接走降级逻辑。
@@ -753,8 +755,10 @@ def generate_now(
                         prompt, platform, category=category_norm, size_override=size_override
                     )
                 except Exception as exc:  # noqa: BLE001 - 外部服务不可控
-                    logger.warning("immersive_illustration external failed: %s", exc)
-                    degradation = str(exc)[:180]
+                    # Upstream errors can echo the prompt or credentials. Only a stable
+                    # error class may reach logs, room history or the public fallback.
+                    logger.warning("immersive_illustration external failed: %s", type(exc).__name__)
+                    degradation = "external_failed"
         if payload is None:
             # 程序化图是默认的「可用方案」，只有外部服务失败/未配置才算降级，
             # 避免默认配置下每张图都被标记成异常。
@@ -813,7 +817,8 @@ def generate_now(
                 room_id, scenario_sid, payload["scenario_key"], category_norm, recorded, reason,
             )
         payload.setdefault("cache_level", "none")
-        room_cache_store(
+        store_image = partial(
+            room_cache_store,
             room_dir,
             room_key,
             scene=scene,
@@ -826,7 +831,11 @@ def generate_now(
             payload=payload,
             settings=settings,
         )
-        if room_key:
+        if deferred_writes is None:
+            store_image()
+        else:
+            deferred_writes.append(store_image)
+        if room_key and deferred_writes is None:
             logger.info(
                 "immersive_room_cache write room=%s key=%s category=%s file=%s",
                 room_id, room_key, category_norm, payload.get("filename"),
@@ -854,7 +863,13 @@ def generate_now(
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "seed": seed,
     }
-    _record_history(room_dir, entry)
+    if deferred_writes is None:
+        _record_history(room_dir, entry)
+    else:
+        # Keep provider errors out of public history and realtime events.
+        if payload.get("error"):
+            entry["error"] = payload["error"] = "illustration_fallback"
+        deferred_writes.append(partial(_record_history, room_dir, entry))
     logger.info(
         "immersive_illustration room=%s provider=%s degraded=%s covered_turn=%s error=%s",
         room_id, payload.get("provider"), payload.get("degraded"), turn_index, payload.get("error") or "-",

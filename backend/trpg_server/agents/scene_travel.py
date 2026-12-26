@@ -320,7 +320,8 @@ def card_members(info):
     members = {}
     for m in info.get("members") or []:
         card = m.get("character_card") or {}
-        if (not isinstance(card, dict) or not str(card.get("name") or "").strip()
+        if (m.get("kp_seat") or m.get("kp_suspended")
+                or not isinstance(card, dict) or not str(card.get("name") or "").strip()
                 or m.get("is_active") is False or m.get("status") not in (None, "", "active")
                 or m.get("user_id") in (None, "")):
             continue
@@ -468,6 +469,10 @@ def prepare_trip(context, text, ids=None, *, history=None):
 
     if "verified_actions" in context.tool_state:
         group = context.tool_state["verified_actions"]
+        # Queuing one player's declaration during reading time does not make it
+        # a party move. Keep solo subroom and follow checks available.
+        if len({str(a["uid"]) for a in group}) == 1 and group[0]["place"] != "@follow":
+            group = []
     else:
         group = claim_group(context.room_id, context.user_id, ids)
     with room_lock(context.room_dir):

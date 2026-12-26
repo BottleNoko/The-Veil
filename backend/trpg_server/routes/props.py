@@ -81,10 +81,8 @@ def _load_room(room_id: str):
 
 
 def _is_kp(info: Mapping[str, Any]) -> bool:
-    if _is_elevated():
-        return True
-    member = _find_member(info, user_id=session.get("user_id"), active_only=True)
-    return _room_permission(member, info) in _WRITE_ROLES
+    from trpg_server.room_kp import is_room_kp
+    return is_room_kp(info, session.get("user_id"))
 
 
 def _write_forbidden():
@@ -623,6 +621,13 @@ def reveal_prop(room_id, prop_id):
         broadcast.emit(
             "new_message", {**message, "room_id": str(room_id)}, audience=audience
         )
+        from trpg_server import room_kp
+        if room_kp.is_human_kp_mode(info):
+            room_kp.emit(info, "keeper_changed", [m["user_id"] for m in room_kp.active_kp_members(info)])
+            room_kp.emit(info, "book_changed", recipients or [
+                m["user_id"] for m in info["members"] if not m.get("kp_seat") and m.get("is_active", True)
+                and m.get("status") != "removed"
+            ])
     except Exception:  # noqa: BLE001 - 广播失败不回滚已落库的消息
         logger.warning("props reveal broadcast failed room=%s id=%s", room_id, prop_id, exc_info=True)
 

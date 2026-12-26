@@ -65,6 +65,7 @@ def prepare_voice(
     live: dict | None = None,
     preview: bool = False,
     dialogue_people: list[dict] | None = None,
+    defer_quota: bool = False,
 ) -> dict[str, Any]:
     """返回 ``{"content": 无标记正文, "voice": 播放载荷或 None}``。"""
     started = time.monotonic()
@@ -140,7 +141,9 @@ def prepare_voice(
         }
 
     cap = int(effective["room_hourly_cap"])
-    reserved = bool(live and live.get("reserved"))
+    # Human narration commits quota under room_lock after checking the message
+    # again. Health checks and remote work must stay outside that lock.
+    reserved = defer_quota or bool(live and live.get("reserved"))
     allowed, usage = (True, None) if reserved else consume_room_quota(room_voice, cap)
     if not allowed:
         events.emit(

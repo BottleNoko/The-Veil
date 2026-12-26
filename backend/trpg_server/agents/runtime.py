@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from trpg_server.agents.profiles import AgentProfile
+from trpg_server.agents import kp_findings
 from trpg_server.agents.tools.base import ToolRegistry, to_api_tool_name
 
 logger = logging.getLogger(__name__)
@@ -561,7 +562,7 @@ def _check_label(arguments: Any) -> str:
     for key in ("skill", "name", "check", "check_name"):
         value = str(arguments.get(key) or "").strip()
         if value:
-            if value.endswith("检定"):
+            if value.endswith(("检定", "判定")):
                 value = value[:-2].strip()
             # 常见同义写法归一：AI 会把「侦察」写成「侦查」。
             if value == "侦查":
@@ -575,10 +576,36 @@ def _check_roller(arguments: Any) -> str:
         return ""
     return str(
         arguments.get("player_name")
-        or arguments.get("character_name")
         or arguments.get("playerName")
+        or arguments.get("character_name")
         or ""
     ).strip().casefold()
+
+
+def _check_identity(context: Any, arguments: Any, tool_name: str) -> tuple[str, str]:
+    """Use the actual card binding so switching between account and character names cannot reroll."""
+    if not isinstance(arguments, dict):
+        return "", ""
+    from trpg_server.agents.tools import dice
+
+    if tool_name == "dice.roll_coc_check":
+        # The manual-target tool always rolls for the calling user. Extra model-supplied
+        # player_name/name fields do not change the actual recipient or the skill.
+        uid = getattr(context, "user_id", None)
+        raw = _check_label({"skill": arguments.get("skill")})
+        return _check_label({"skill": dice._localize_check_label(raw)}), f"uid:{uid}" if uid else ""
+    name = _check_label({"skill": dice._resolve_check_name(arguments)})
+    roller = _check_roller(arguments)
+    member = None
+    if roller and callable(getattr(context, "room_info", None)):
+        member = dice._find_member(roller, context)
+    if member:
+        if member.get("user_id") not in (None, ""):
+            roller = "uid:" + str(member["user_id"])
+        name = dice._resolve_check_display_name(member.get("character_card") or {}, name)
+    else:
+        name = dice._localize_check_label(name)
+    return _check_label({"skill": name}), roller
 
 
 def _check_already_rolled(tool_state: dict[str, Any], label: str, roller: str) -> dict[str, Any] | None:
@@ -603,6 +630,7 @@ def _duplicate_check_notice(label: str, entry: dict[str, Any]) -> str:
     detail = f"结果：{summary}" if summary else "请直接使用上一条检定结果"
     return json.dumps(
         {
+            **entry.get("outcome", {}),
             "reused": True,
             "duplicate_check": True,
             "note": (
@@ -612,6 +640,22 @@ def _duplicate_check_notice(label: str, entry: dict[str, Any]) -> str:
         },
         ensure_ascii=False,
     )
+
+
+def _player_d100_retry(context: Any, arguments: Any) -> dict[str, Any] | None:
+    """A KP cannot sidestep an already resolved check by requesting a bare player d100."""
+    if not isinstance(arguments, dict) or not arguments.get("player_roll"):
+        return None
+    if arguments.get("dark") or arguments.get("secret"):
+        return None
+    expression = str(arguments.get("expression") or arguments.get("dice") or "1d100")
+    if not re.fullmatch(r"0*1d0*100", expression.lower().replace(" ", "")):
+        return None
+    uid = getattr(context, "user_id", None)
+    for entry in reversed(context.tool_state.get("rolled_checks", [])):
+        if entry.get("roller") in ("", f"uid:{uid}") and "bonus_dice" in entry["outcome"]:
+            return entry
+    return None
 
 
 def _dedupe_reuse_notice(tool_name: str) -> str:
@@ -641,11 +685,14 @@ def run_agent_completion(
     payload = {**base_payload}
     messages = list(payload.get("messages", []))
     payload["messages"] = messages
-    # 每个 AI 回合重置一次「本回合已掷检定」，避免上一回合的检定把这一回合
-    # 同名技能误判成重复投掷。
+    # The turn pipeline owns the list across provider attempts. Standalone calls start fresh.
     _state = getattr(context, "tool_state", None)
     if isinstance(_state, dict):
-        _state["rolled_checks"] = []
+        _state["rolled_checks"] = _state.get("turn_checks", [])
+        if _state["rolled_checks"]:
+            outcomes = [entry["outcome"] for entry in _state["rolled_checks"]]
+            messages.append({"role": "system", "content": "本次行动已结算，沿用以下结果继续叙事，不要重投。\n"
+                             + json.dumps(outcomes, ensure_ascii=False)})
         _state["tool_reuse_count"] = 0
         _state["agent_request_rounds"] = 0
     excluded = {str(name) for name in (excluded_tools or set())}
@@ -657,7 +704,9 @@ def run_agent_completion(
 
     enabled_by_name = {tool.name: tool for tool in enabled_tools}
     last_response = None
-    tool_messages: list[dict[str, Any]] = []
+    tool_messages: list[dict[str, Any]] = [
+        check["message"] for check in (_state or {}).get("rolled_checks", []) if check.get("message")
+    ]
     direct_messages: list[dict[str, Any]] = []
     empty_completion_retries = 0
     # 正文里贴了不可执行调用 JSON 的退让次数：只纠正两轮，避免把工具轮次耗光。
@@ -716,6 +765,38 @@ def run_agent_completion(
         if round_token_count is not None:
             total_token_count += round_token_count
             has_token_count = True
+
+    def _review_prose(content: str, source: dict[str, Any]) -> str:
+        # One prose-only correction, including when we had to wrap up at the tool limit.
+        if (not isinstance(tool_state, dict) or not tool_state.get("review_investigation")
+                or tool_state.get("private_used") or direct_messages or tool_state.get("prose_revised")):
+            return content
+        fact = tool_state.get("authorized_fact")
+        issue = kp_findings.review(tool_state, content, fact)
+        if not issue:
+            return content
+        tool_state["prose_revised"] = True
+        rewrite = {k: v for k, v in source.items()
+                   if k not in ("tools", "tool_choice", "parallel_tool_calls", "response_format")}
+        rewrite["messages"] = [*source["messages"], {"role": "assistant", "content": content},
+            {"role": "system", "content": issue + " 仅用现有公开证据重写本次简短回复。"
+             "不输出工具、指令或结构化数据，不泄露幕后资料。依据不足就说明核实到哪里。"}]
+        try:
+            tool_state["agent_request_rounds"] += 1
+            fixed = requester(rewrite)
+            _record_usage(fixed)
+            revised = _extract_message(fixed)
+            candidate = str(revised.get("content") or "").strip()
+            if (candidate and not _private_batch(revised) and not _tool_calls(revised)
+                    and not _embeds_unexecuted_tool_call(revised)
+                    and not candidate.startswith(("{", "[", "```")) and not _TOOL_XML.search(candidate)
+                    and not kp_findings.review(tool_state, candidate, fact)):
+                return candidate
+        except Exception:
+            logger.warning("KP prose correction unavailable; keeping resolved action")
+        if fact:
+            return "本次声明已记录。具体后果暂未核实，不需要重新投骰。"
+        return "本次检定已成功，结果保留。具体发现暂未核实，无需重投。"
 
     for _round in range(max_tool_rounds + 1):
         round_signatures.clear()
@@ -798,6 +879,7 @@ def run_agent_completion(
             # 重试用尽仍为空：用工具结果兜底，避免返回空内容导致前端报错。
             if not content:
                 content = _fallback_tool_summary(tool_messages, direct_messages)
+            content = _review_prose(content, payload)
             return AgentCompletionResult(
                 content=content,
                 token_count=total_token_count if has_token_count else None,
@@ -863,25 +945,23 @@ def run_agent_completion(
                     continue
             already_called = (not refetchable and signature in executed_calls) or (
                 signature in round_signatures and resolved_name not in _SCENARIO_READS)
-            if (
-                dedupe_tool_calls
-                and isinstance(tool_state, dict)
-                and resolved_name in _CHECK_TOOL_NAMES
-                and resolved_name not in no_dedupe
-            ):
-                label = _check_label(preview_arguments)
-                previous = _check_already_rolled(tool_state, label, _check_roller(preview_arguments))
-                if previous is not None:
-                    logger.info("Agent check %s already rolled this turn; reused", label)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.get("id") or tool_name,
-                            "name": to_api_tool_name(resolved_name),
-                            "content": _duplicate_check_notice(label, previous),
-                        }
-                    )
-                    continue
+            # A resolved check is final even with general tool deduplication disabled.
+            check_key = previous = None
+            if isinstance(tool_state, dict) and resolved_name in _CHECK_TOOL_NAMES:
+                check_key = _check_identity(context, preview_arguments, resolved_name)
+                previous = _check_already_rolled(tool_state, *check_key)
+            elif isinstance(tool_state, dict) and profile.id == "kp" and resolved_name in ("dice.roll", "dice.roll_dice"):
+                previous = _player_d100_retry(context, preview_arguments)
+            if previous is not None:
+                tool_state["last_check"] = previous["outcome"]
+                logger.info("Agent check %s already rolled this turn; reused", previous["label"])
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or tool_name,
+                    "name": to_api_tool_name(resolved_name),
+                    "content": _duplicate_check_notice(previous["label"], previous),
+                })
+                continue
 
             if dedupe_tool_calls and already_called and resolved_name not in no_dedupe:
                 logger.info("Agent tool %s called again with identical arguments; reused", resolved_name)
@@ -927,30 +1007,24 @@ def run_agent_completion(
                     tool_state["last_tool"] = resolved_name
                 if resolved_name in _CHECK_TOOL_NAMES:
                     tool_state["last_check"] = result
-                    # 只登记真正掷出的结果；pending 状态还没掷，留给后续完成。
-                    if not result.get("error") and not result.get("pending"):
-                        label = _check_label(arguments)
-                        if label:
-                            rolled = tool_state.setdefault("rolled_checks", [])
-                            if isinstance(rolled, list) and _check_already_rolled(
-                                tool_state, label, _check_roller(arguments)
-                            ) is None:
-                                rolled.append(
-                                    {
-                                        "label": label,
-                                        "roller": _check_roller(arguments),
-                                        "tool": resolved_name,
-                                        "summary": str(
-                                            result.get("summary")
-                                            or (
-                                                result["visible_message"].get("content")
-                                                if isinstance(result.get("visible_message"), dict)
-                                                else ""
-                                            )
-                                            or ""
-                                        )[:300],
-                                    }
-                                )
+                if (check_key and check_key[0] and not result.get("error") and not result.get("pending")
+                        and not result.get("cancelled") and (result.get("roll") is not None or result.get("summary"))):
+                    # Keep rolled values and original threshold, including failures. A retry cannot
+                    # change bonus dice or replay side effects such as growth marks or clue reveals.
+                    outcome = {k: result[k] for k in ("name", "skill", "player_name", "character_name",
+                               "roll", "rolls", "faces", "target", "base_target", "threshold", "difficulty",
+                               "adjustment", "reason", "bonus_dice", "penalty_dice", "success", "success_level",
+                               "critical", "fumble", "action_outcome")
+                               if k in result}
+                    message = result.get("visible_message")
+                    if isinstance(message, dict):
+                        meta = (message.get("metadata") or {}).get("dice_roll") or {}
+                        if meta.get("faces"):
+                            outcome.setdefault("faces", meta["faces"])
+                    tool_state["rolled_checks"].append({
+                        "label": check_key[0], "roller": check_key[1], "tool": resolved_name,
+                        "summary": str(result.get("summary") or "")[:300], "message": message, "outcome": outcome,
+                    })
 
             if isinstance(result, dict) and result.get("direct_message"):
                 direct_message = result["direct_message"]
@@ -994,6 +1068,11 @@ def run_agent_completion(
 
         if members_changed:
             _broadcast_room_members_changed(context)
+        if (isinstance(tool_state, dict) and tool_state.get("review_investigation")
+                and completed_tools & _CHECK_TOOL_NAMES and not tool_state.get("private_used")):
+            instruction = kp_findings.instruction(tool_state)
+            if instruction:
+                messages.append({"role": "system", "content": instruction})
         # All tool replies must precede the next system message. Never repeat a roll on lookup failure.
         after_scene = tool_state.get("after_scene_tools") if isinstance(tool_state, dict) else None
         if completed_tools and callable(after_scene):
@@ -1054,7 +1133,7 @@ def run_agent_completion(
     if not final_content:
         final_content = _fallback_tool_summary(tool_messages, direct_messages)
     return AgentCompletionResult(
-        content=final_content,
+        content=_review_prose(final_content, final_payload),
         token_count=total_token_count if has_token_count else None,
         response_data=final_response if isinstance(final_response, dict) else last_response,
         tool_messages=tool_messages,

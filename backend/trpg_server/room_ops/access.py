@@ -1,4 +1,5 @@
 """成员与权限：登录校验、成员查找/角色、在线判定、房主移交、世界意志权限。"""
+from trpg_server import room_kp as kp
 from datetime import datetime
 from datetime import timezone
 from flask import current_app
@@ -104,6 +105,8 @@ def world_override_allowed(info, user_id=None, role=None):
     # 世界意志只依赖 AI KP：无 AI 的房间不可用，无剧本房间（freeform）同样可用。
     if not mode["ai_kp_enabled"]:
         return False
+    if kp.is_human_kp_mode(info):
+        return kp.is_room_kp(info, user_id if user_id is not None else session.get("user_id"))
     role_value = str(role or session.get("role") or "USER").upper()
     if role_value in {"ADMIN", "OWNER"} or _is_elevated():
         return True
@@ -120,6 +123,16 @@ def world_override_allowed(info, user_id=None, role=None):
 
 def _can_access(info):
     return can_access(info, session.get("user_id"), session.get("role", "USER"))
+
+def _can_host(info):
+    return kp.is_room_kp(info, session.get("user_id"))
+
+
+def _can_direct(info):
+    if kp.is_human_kp_mode(info):
+        return kp.is_primary_kp(info, session.get("user_id"))
+    return _can_manage(info)
+
 
 def _can_manage(info):
     if _is_elevated() or str(info.get("creator_id")) == str(session.get("user_id")):
@@ -165,6 +178,9 @@ def _current_member(character_card=None, *, info=None, ruleset_id: str = ""):
         "username": session.get("username", "user"),
         "role": session.get("role", "USER"),
         "room_role": ROOM_ROLE_MEMBER,
+        "kp_seat": None,
+        "kp_suspended": False,
+        "has_seen_kp_view": False,
         "status": ROOM_MEMBER_ACTIVE,
         "is_active": True,
         "avatar": avatar,
@@ -193,6 +209,9 @@ def _find_member(info, user_id=None, username=None, active_only=False):
 def _normalize_members(info):
     creator_id = str(info.get("creator_id"))
     for member in info.setdefault("members", []):
+        member.setdefault("kp_seat", None)
+        member.setdefault("kp_suspended", False)
+        member.setdefault("has_seen_kp_view", False)
         member.setdefault("status", ROOM_MEMBER_ACTIVE)
         member.setdefault("is_active", member.get("status") != ROOM_MEMBER_REMOVED)
         if str(member.get("user_id")) == creator_id:

@@ -1,6 +1,7 @@
 """房间房规路由：世界意志状态、房规读取与更新。"""
 from flask import request
 from flask import session
+from trpg_server import room_clock, room_kp
 from trpg_server.agents.config import load_ai_runtime_config
 from trpg_server.house_rules_store import active_ruleset_id
 from trpg_server.immersive.config import AUDIO_BLOCKS
@@ -38,6 +39,7 @@ from trpg_server.room_ops.storage import (
     _find_room,
     _get_config_dir,
     _global_hints_enabled,
+    _read_room,
     _write_room,
 )
 from trpg_server.room_ops.views import _room_visibility
@@ -126,16 +128,26 @@ def update_room_house_rules(room_id):
     login_error = _require_login()
     if login_error:
         return login_error
-    room_dir, info = _find_room(room_id)
+    room_dir, _ = _find_room(room_id)
     if not room_dir:
         return error_response("Room not found", 404, "Room not found")
+    # A stale settings snapshot could otherwise overwrite an approved character change.
+    with room_clock.room_lock(room_dir):
+        return _update_rules_locked(room_id, room_dir, _read_room(room_dir))
+
+
+def _update_rules_locked(room_id, room_dir, info):
     if not _can_manage(info):
         return _denied(room_id)
 
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return error_response("Invalid house rules payload", 400, "house_rules must be an object")
     updates = payload.get("house_rules", payload)
     if not isinstance(updates, dict):
         return error_response("Invalid house rules payload", 400, "house_rules must be an object")
+    if "kp_bookkeeper_mode" in updates and info.get("archived"):
+        return error_response("房间已归档", 409, "room_archived")
 
     definitions = house_rule_definitions(info)
     current = _room_house_rules(info)
@@ -269,6 +281,13 @@ def update_room_house_rules(room_id):
             return error_response("Invalid room visibility", 400, "Invalid visibility")
         info["visibility"] = candidate
     _write_room(room_dir, info)
+    if room_kp.is_human_kp_mode(info) and any(
+            key == "kp_bookkeeper_mode" or key.startswith(("immersive_", "voice_")) for key in updates):
+        from trpg_server.keeper_extensions import announce
+        announce(info)
+    if "multiplayer_pace" in updates:
+        from trpg_server.room_ops.joint_turns import notify_readers
+        notify_readers(room_id)
     log_room_event(
         room_dir,
         user_action_text(session.get("username"), "更新了房间房规"),

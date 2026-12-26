@@ -960,6 +960,7 @@ def iter_scenario_trigger_catalog(scenario: dict[str, Any], scene_id: int | str 
                 "module_title": module.get("title"),
                 "display_name": trigger.get("display_name") or trigger.get("name"),
                 "keyword": trigger.get("keyword"),
+                "visibility": trigger.get("visibility", "player_visible"),
                 "condition": trigger.get("condition") or trigger.get("requirement"),
                 "content_mode": trigger.get("content_mode", "text"),
             }
@@ -1210,7 +1211,8 @@ def find_trigger_by_id(scenario: dict[str, Any], trigger_id: int | str) -> dict[
 
 def render_trigger_content(scenario: dict[str, Any], trigger_id: int | str) -> dict[str, Any] | None:
     trigger = find_trigger_by_id(scenario, trigger_id)
-    if not trigger:
+    # This renderer feeds public chat, including automated and tool-based handouts.
+    if not trigger or trigger.get("visibility") == "kp_only":
         return None
 
     content_mode = str(trigger.get("content_mode") or "text")

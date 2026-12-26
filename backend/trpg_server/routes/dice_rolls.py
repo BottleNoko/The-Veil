@@ -14,15 +14,10 @@ from trpg_server.agents.dice_settings import DICE_ANIMATION_LEVELS
 from trpg_server.agents import player_roll
 from trpg_server.agents.player_roll import result_snapshot
 from trpg_server.routes.rooms import (
-    ROOM_ROLE_ADMIN,
-    ROOM_ROLE_OWNER,
     _can_access,
     _denied,
-    _find_member,
     _find_room,
-    _is_elevated,
     _require_login,
-    _room_permission,
 )
 
 bp = Blueprint("dice_rolls", __name__)
@@ -39,7 +34,15 @@ _ROLL_RATE_LIMIT = 60
 _ROLL_RATE_WINDOW = 60.0
 
 
-def _roll_rate_limited():
+@bp.after_request
+def _dice_no_store(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _roll_guard(info):
+    if request.method == "POST" and info.get("archived"):
+        return error_response("房间已归档", 409, "room_archived")
     uid = str(session.get("user_id") or "")
     now = time.monotonic()
     with _ROLL_RATE_LOCK:
@@ -56,10 +59,10 @@ def _roll_rate_limited():
 
 
 def _can_manage(info: dict[str, Any]) -> bool:
-    if _is_elevated() or str(info.get("creator_id")) == str(session.get("user_id")):
-        return True
-    member = _find_member(info, user_id=session.get("user_id"), active_only=True)
-    return _room_permission(member, info) in {ROOM_ROLE_OWNER, ROOM_ROLE_ADMIN}
+    from trpg_server import room_kp
+    uid = session.get("user_id")
+    return room_kp.is_room_kp(info, uid) and (not room_kp.is_human_kp_mode(info)
+                                           or request.headers.get("X-Book-User") == str(uid))
 
 
 def _pending_state(room_id: str, request_id: str | None = None) -> dict[str, Any] | None:
@@ -85,7 +88,7 @@ def secret_roll(room_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
 
@@ -123,7 +126,7 @@ def list_dice_requests(room_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     return success_response({"pending": _pending_state(room_id)}, "Dice request loaded successfully")
@@ -139,7 +142,7 @@ def get_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     state = _pending_state(room_id, request_id)
@@ -158,10 +161,12 @@ def roll_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     result, error = player_roll.resolve_roll(room_id, request_id, session.get("user_id"))
+    if error == "resolve_failed":
+        return error_response(result["error"], 409, error)
     if error == "not_found":
         return error_response("Dice request not found", 404, "Dice request not found")
     if error == "forbidden":
@@ -191,7 +196,7 @@ def begin_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     payload = request.get_json(silent=True) or {}
@@ -232,7 +237,7 @@ def submit_dice_faces(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     payload = request.get_json(silent=True) or {}
@@ -257,6 +262,8 @@ def submit_dice_faces(room_id, request_id):
         fallback=fallback,
         force=forced,
     )
+    if error == "resolve_failed" or (error == "already_rolled" and result and result.get("error")):
+        return error_response(result["error"], 409, "resolve_failed")
     if error == "not_found":
         return error_response("Dice request not found", 404, "Dice request not found")
     if error == "forbidden":
@@ -305,7 +312,7 @@ def select_dice_options(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     payload = request.get_json(silent=True) or {}
@@ -345,7 +352,7 @@ def reroll_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     result, error = player_roll.reroll(room_id, request_id, session.get("user_id"))
@@ -375,7 +382,7 @@ def confirm_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     result, error = player_roll.confirm_roll(
@@ -404,7 +411,7 @@ def complete_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
     ok, error = player_roll.complete_roll(room_id, request_id, session.get("user_id"))
@@ -427,6 +434,8 @@ def cancel_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_manage(info):
         return _denied(room_id)
+    if info.get("archived"):
+        return error_response("房间已归档", 409, "room_archived")
     result, error = player_roll.cancel_roll(room_id, request_id, str(session.get("username") or ""))
     if error == "not_found":
         return error_response("Dice request not found", 404, "Dice request not found")
@@ -453,8 +462,12 @@ def force_dice_request(room_id, request_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_manage(info):
         return _denied(room_id)
+    if info.get("archived"):
+        return error_response("房间已归档", 409, "room_archived")
     operator = str(session.get("username") or "")
     result, error = player_roll.resolve_roll(room_id, request_id, session.get("user_id"), force=True, operator=operator)
+    if error == "resolve_failed":
+        return error_response(result["error"], 409, error)
     if error == "not_found":
         return error_response("Dice request not found", 404, "Dice request not found")
     if error == "already_rolled":
@@ -492,7 +505,7 @@ def report_dice_degradation(room_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    limited = _roll_rate_limited()
+    limited = _roll_guard(info)
     if limited:
         return limited
 

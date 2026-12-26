@@ -38,6 +38,7 @@ interface KnowledgeUsage {
 }
 
 interface SendAIOptions {
+    equipmentApproval?: string;
     resumeId?: string;
     sourceIds?: string[];
     startedAt?: number;
@@ -54,6 +55,7 @@ interface CommandDefinition {
 }
 
 interface ChatApiResponse {
+    equipment_review?: { warnings: string[]; approval: string };
     content?: string;
     posted_messages?: ChatMessage[];
     voice?: VoicePayload;
@@ -281,21 +283,26 @@ async function collectActions(roomId: string, message: ChatMessage): Promise<Joi
     const rect = input.getBoundingClientRect();
     Object.assign(panel.style, {left: rect.left + "px", bottom: (innerHeight - rect.top + 8) + "px",
         padding: "8px", zIndex: "1100"});
-    document.body.append(panel);
+    if (!batch.reading) document.body.append(panel);
+    else readingPanel.submitted(batch);
     let ms = batch.ms;
     let failures = 0;
     const current = () => getCurrentRoom()?.id === roomId && getCurrentUserId() === userId;
     try {
         while (current()) {
             text.textContent = "正在等待其他调查员行动 · " + Math.ceil(ms / 1000) + " 秒　";
-            if (ms) await new Promise(resolve => window.setTimeout(resolve, Math.min(ms, 500)));
+            if (ms && batch.reading) await readingPanel.waitForChange(ms);
+            else if (ms) await new Promise(resolve => window.setTimeout(resolve, Math.min(ms, 500)));
             if (!current()) return [];
             try {
                 const result = await TrpgApi.post<ApiResponse<JointStatus>>(
-                    `/api/rooms/${roomId}/joint-turns/${batch.id}/${message.id}`, {advance: advance.disabled});
+                    `/api/rooms/${roomId}/joint-turns/${batch.id}/${message.id}`, {advance: !batch.reading && advance.disabled});
                 if (!current()) return [];
                 if (!result.success || !result.data) break;
-                if (result.data.actions) return result.data.actions;
+                if (result.data.actions) {
+                    if (batch.reading) readingPanel.clear();
+                    return result.data.actions;
+                }
                 ms = result.data.ms;
                 failures = 0;
             } catch {
@@ -307,6 +314,7 @@ async function collectActions(roomId: string, message: ChatMessage): Promise<Joi
         return [];
     } finally {
         panel.remove();
+        if (batch.reading && current()) readingPanel.schedule();
     }
 }
 
@@ -353,7 +361,7 @@ function initChat(): void {
         const selfMember = getCurrentRoom()?.members?.find(
             (member) => String(member.user_id) === String(getCurrentUserId()),
         );
-        if (selfMember?.control_mode === "ai") {
+        if (selfMember?.control_mode === "ai" && !selfMember.kp_seat) {
             showNotification("你的角色当前由 AI 托管，请先在成员列表收回控制权", "error");
             return;
         }
@@ -375,7 +383,7 @@ function initChat(): void {
         const commandRoom = getCurrentRoom();
         const commandAiEnabled = isRoomAiTargetAvailable(commandRoom);
         const selfCardless = isCurrentUserCardless(commandRoom);
-        const explicitRole = forcedTarget === "players" ? undefined : findRoleForMessage(rawMessage);
+        const explicitRole = !commandAiEnabled || forcedTarget === "players" ? undefined : findRoleForMessage(rawMessage);
         const effectiveTarget: ChatSendTarget = forcedTarget
             ?? (explicitRole ? "kp" : (commandAiEnabled ? chatSendTarget : "players"));
         const matchedRole = effectiveTarget === "kp"
@@ -391,7 +399,8 @@ function initChat(): void {
             return;
         }
         const normalizedCommand = message.trim().toLowerCase();
-        if (!commandAiEnabled && (normalizedCommand.startsWith("/trigger") || normalizedCommand.startsWith("/record"))) {
+        delete activeChatInput.dataset.keeperDraft;
+        if (!commandAiEnabled && commandRoom?.kp_control !== "human_assisted" && (normalizedCommand.startsWith("/trigger") || normalizedCommand.startsWith("/record"))) {
             activeChatInput.value = "";
             await sendVisibleMessage("player", message);
             showNotification("该房间未启用 AI KP，剧本记录与触发器不可用", "info");
@@ -481,6 +490,20 @@ function initChat(): void {
         }
 
         const currentRoomForSend = getCurrentRoom();
+        if (currentRoomForSend?.kp_control === "human_assisted") {
+            const voice = document.querySelector<HTMLSelectElement>("#keeperVoice");
+            const mode = selfMember?.kp_seat ? voice?.value || "narrator" : "player";
+            if (mode === "npc") {
+                const name = voice?.dataset.name || window.prompt("玩家看到的 NPC 称呼");
+                if (!name) { activeChatInput.value = rawMessage; return; }
+                await sendVisibleMessage("kp", message, {kp_speak_mode:"npc", npc_id:voice?.dataset.npc || name, senderName:name});
+            } else if (mode === "narrator") {
+                await sendVisibleMessage("kp", message, {kp_speak_mode:"narrator"});
+            } else {
+                await sendVisibleMessage("player", message, mode === "ooc" ? {ooc:true} : {});
+            }
+            return;
+        }
         const aiReachable = isAIMessage
             && Boolean(matchedRole)
             && !currentRoomForSend?.archived
@@ -563,7 +586,7 @@ function initChat(): void {
 }
 
 function isRoomAiTargetAvailable(room: Room | null | undefined): boolean {
-    return Boolean(room && room.ai_kp_enabled !== false && !room.archived);
+    return Boolean(room && room.kp_control !== "human_assisted" && room.ai_kp_enabled !== false && !room.archived);
 }
 
 function resolveDefaultKpRole(): ChatRoleConfig {
@@ -643,6 +666,24 @@ function syncChatTargetUi(): void {
     const sendButton = document.getElementById("sendButton") as HTMLButtonElement | null;
     const sendLabel = document.getElementById("sendButtonLabel");
 
+    const voice = document.querySelector<HTMLSelectElement>("#keeperVoice");
+    if (voice) {
+        const me = room?.members?.find(m => String(m.user_id) === String(getCurrentUserId()) && m.is_active !== false);
+        voice.hidden = room?.kp_control !== "human_assisted" || !me?.kp_seat || chatReadOnly;
+        const scope = voice.hidden ? "" : roomId + "/" + me?.user_id;
+        if (voice.dataset.scope !== scope) {
+            voice.dataset.scope = scope;
+            voice.value = "narrator";
+            delete voice.dataset.npc;
+            delete voice.dataset.name;
+            if (voice.options[1]) voice.options[1].text = "代 NPC";
+        }
+        voice.onchange = () => {
+            delete voice.dataset.npc;
+            delete voice.dataset.name;
+            if (voice.options[1]) voice.options[1].text = "代 NPC";
+        };
+    }
     if (composer) composer.dataset.chatTarget = effectiveTarget;
     if (switcher) {
         const isKp = effectiveTarget === "kp";
@@ -679,6 +720,9 @@ function syncChatTargetUi(): void {
         } else if (room.archived) {
             chatInput.placeholder = chatT("chat.placeholder.archived", "该房间已归档，AI 已关闭；仍可在玩家群聊或掷骰");
             chatInput.dataset.i18nPlaceholder = "chat.placeholder.archived";
+        } else if (room.kp_control === "human_assisted") {
+            chatInput.placeholder = "发到房间，由真人 KP 主持";
+            delete chatInput.dataset.i18nPlaceholder;
         } else if (room.ai_kp_enabled === false) {
             chatInput.placeholder = chatT("chat.placeholder.no_ai", "无 AI KP 房间：消息仅发送给房间玩家，掷骰仍可用");
             chatInput.dataset.i18nPlaceholder = "chat.placeholder.no_ai";
@@ -1012,6 +1056,7 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
     persistThinkingState({ propId, replyTo, sourceIds, id: thinkingMessageId, roomId: roomId || null, roleName: role.name || "KP", roleId: role.id || "kp", content: "恢复上一回合", startedAt: startTime, scenarioStart: options.scenarioStart === true });
     if (!isPropQuestion) broadcastAIThinkingStart(aiRequestId, role.name || "KP", startTime, sourceIds);
 
+    let approvedGear = "";
     try {
         const shouldSendRoleId = (role.id && role.id !== "kp") || canManageCurrentRoom();
         const { response, data } = await requestOrResumeTurn({
@@ -1024,14 +1069,34 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
                 room_id: getCurrentRoom()?.id || null,
                 ai_request_id: aiRequestId,
                 publish_reply: Boolean(sourceIds.length && !isPropQuestion && !options.scenarioStart && !getCurrentRoom()?.invisible_view),
+                // 直接和排队的世界意志都由服务器核验并签收，私密道具问答不公开。
+                defer_narration: !isPropQuestion,
                 live_preview: true,
                 scenario_start: options.scenarioStart === true,
+                equipment_approval: options.scenarioStart ? options.equipmentApproval : undefined,
                 // 世界意志：跳过剧本保护与战斗判定的直执行请求（后端会再次校验权限）。
                 world_override: options.worldOverride === true || requestMessages.some((message) => message.worldOverride === true),
                 // 个人沉浸偏好：后端在站点允许范围内再次 clamp，房间仍可收紧。
                 immersive_personal: window.TrpgImmersive?.getPersonalPreferences?.() || undefined,
                 prop_id: propId || undefined,
         }, Boolean(options.resumeId));
+        if (options.scenarioStart && response.status === 409 && data.equipment_review && stillHere()) {
+            clearThinkingMessage(aiRequestId);
+            broadcastAIThinkingEnd(aiRequestId);
+            const review = data.equipment_review;
+            const accepted = await window.TrpgDialog?.confirm({
+                title: "KP · 开局装备核对",
+                message: review.warnings.join("\n") + "\n\n尚未开场，装备没有改动。可先调整房间内的角色卡，或确认允许本局携带。",
+                cancelText: "先不开场",
+                confirmText: "允许并开场",
+            });
+            if (accepted && stillHere() && canManageCurrentRoom()) {
+                approvedGear = review.approval;
+            } else {
+                pendingMessages = pendingMessages.filter(m => !requestMessages.includes(m));
+            }
+            return;
+        }
         if (!response.ok) {
             throw new Error(data.message || chatT("chat.error.api", "API 请求失败: {status}", { status: response.status }));
         }
@@ -1086,26 +1151,13 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
 
         const persisted = isPropQuestion || posted
             ? null
-            : await persistRoomMessage("kp", messageContent, {
-                processingTime,
-                tokenCount,
-                roleId: role.id,
-                aiRequestId,
-                senderName: role.name || "KP",
-                promptTokens: data.prompt_tokens,
-                completionTokens: data.completion_tokens,
-                cachedTokens: data.cached_tokens,
-                cacheHitRate: data.cache_hit_rate,
-                cacheKey: data.cache_key,
-                knowledgeUsage: data.knowledge_usage,
-                // 配音片段随消息 metadata 持久化，历史回看也能单条重播。
-                ...(data.voice ? { voice: data.voice, voice_segments: data.voice.segments } : {}),
-            });
+            : await persistRoomMessage("ai_reply", messageContent, { aiRequestId });
         if (!stillHere()) return;
         clearPersistedThinkingState(aiRequestId);
         let voiceHandled = false;
         if (persisted) {
             persisted.sender_name = role.name || "KP";
+            readingPanel.schedule();
             broadcastMessage(persisted);
             // 发起端不渲染自己的广播消息，这里把语音按钮挂到已替换的思考消息并触发自动播放。
             const voiceElement = document.querySelector<HTMLElement>(
@@ -1201,7 +1253,9 @@ async function sendToAI(chatInput: HTMLInputElement, sendButton: HTMLButtonEleme
     } finally {
         isAIThinking = false;
         updateInputState(chatInput, sendButton);
-        if (pendingMessages.length > 0) {
+        if (approvedGear && stillHere() && pendingMessages[0] === first) {
+            await sendToAI(chatInput, sendButton, { scenarioStart: true, equipmentApproval: approvedGear });
+        } else if (pendingMessages.length > 0) {
             void sendToAI(chatInput, sendButton);
         }
     }
@@ -1215,7 +1269,7 @@ let aiTeammateTurnsRunning = false;
  */
 async function triggerAiControlledTeammates(): Promise<void> {
     const room = getCurrentRoom();
-    if (!room || room.invisible_view || room.archived || aiTeammateTurnsRunning) return;
+    if (!room || room.invisible_view || !isRoomAiTargetAvailable(room) || aiTeammateTurnsRunning) return;
     const controlled = (room.members || []).filter(
         (member) => member.status !== "removed" && member.is_active !== false && member.control_mode === "ai",
     );
@@ -1224,7 +1278,7 @@ async function triggerAiControlledTeammates(): Promise<void> {
     try {
         for (const member of controlled) {
             const latest = getCurrentRoom();
-            if (!latest || latest.archived) return;
+            if (!latest || latest.id !== room.id || !isRoomAiTargetAvailable(latest)) return;
             const current = (latest.members || []).find(
                 (item) => String(item.user_id) === String(member.user_id),
             );
@@ -1308,6 +1362,7 @@ async function runInterludeOpening(prompt: string): Promise<void> {
     if (!text) return;
     const room = getCurrentRoom();
     if (!room || room.archived) return;
+    if (room.kp_control === "human_assisted") return;
     if (room.ai_kp_enabled === false) {
         showNotification("房间未启用 AI KP，幕间已进入；可直接在聊天中继续复盘", "info");
         return;
@@ -2195,10 +2250,11 @@ function addMessage(
         enhanceMessageMedia(renderedContentElement);
     }
     if (type === "kp" && !isThinking && message?.metadata) showKpReply(messageDiv, message.metadata);
-    const followTail = chatBatchRendering === 0 && (type === "player" || isThinking
-        || chatHistory.scrollHeight - chatHistory.clientHeight - chatHistory.scrollTop < 64);
+    const live = chatBatchRendering === 0;
+    const followTail = live && followsChatTail(chatHistory);
     chatHistory.appendChild(messageDiv);
-    if (chatBatchRendering === 0 && followTail) chatHistory.scrollTop = chatHistory.scrollHeight;
+    if (followTail) followNewBubble(chatHistory, messageDiv, type === "kp");
+    else if (live && !isThinking && type !== "player") countUnread(type === "kp");
     return resolvedMessageId;
 }
 
@@ -2552,6 +2608,8 @@ function kpStreamRevealEnabled(): boolean {
 
 function revealKpContent(container: HTMLElement): void {
     if (!kpStreamRevealEnabled()) return;
+    const chatHistory = document.getElementById("chatHistory");
+    if (!chatHistory || !followsChatTail(chatHistory)) return;
     const pendingFrame = kpRevealFrames.get(container);
     if (pendingFrame !== undefined) window.cancelAnimationFrame(pendingFrame);
 
@@ -2581,7 +2639,6 @@ function revealKpContent(container: HTMLElement): void {
 
     // 短文本快速显现，长文本限速，整体时长控制在 0.3s ~ 2.6s。
     const duration = Math.min(2600, Math.max(300, totalLength * 12));
-    const chatHistory = document.getElementById("chatHistory");
     const startedAt = performance.now();
     let revealed = 0;
 
@@ -2597,12 +2654,17 @@ function revealKpContent(container: HTMLElement): void {
     };
 
     const tick = (): void => {
+        if (!container.isConnected || !followsChatTail(chatHistory)) {
+            paint(totalLength);
+            kpRevealFrames.delete(container);
+            return;
+        }
         const elapsed = performance.now() - startedAt;
         const target = Math.min(totalLength, Math.round((elapsed / duration) * totalLength));
         if (target > revealed) {
             revealed = target;
             paint(revealed);
-            if (chatHistory) chatHistory.scrollTop = chatHistory.scrollHeight;
+            followNewBubble(chatHistory, container.closest(".message") || container, true);
         }
         if (revealed >= totalLength) {
             kpRevealFrames.delete(container);
@@ -2638,6 +2700,10 @@ function showKpReply(element: HTMLElement, metadata?: Record<string, unknown>): 
     const header = element.querySelector<HTMLElement>(".message-header");
     if (!header) return;
     header.querySelector(".message-target-badge")?.remove();
+    header.querySelector(".message-team")?.remove();
+    if (typeof metadata?.team_name === "string") {
+        header.querySelector(".message-sender")?.insertAdjacentHTML("afterend", teamBadge(metadata.team_name));
+    }
     element.querySelector(".kp-quotes")?.remove();
     const quotes: KpQuote[] = Array.isArray(metadata?.reply_quotes)
         ? metadata.reply_quotes.filter(q => q && typeof q.id === "string" && q.id
@@ -2685,6 +2751,8 @@ function showKpReply(element: HTMLElement, metadata?: Record<string, unknown>): 
 }
 
 function replaceThinkingMessage(messageId: string | number, newContent: string, processingTime: number, tokenCount: number | null, cacheHitRate: number | null = null, knowledgeUsage?: KnowledgeUsage, replyTo = ""): void {
+    const chatHistory = document.getElementById("chatHistory");
+    const follow = chatHistory && followsChatTail(chatHistory);
     stopThinkingElapsedTimer(String(messageId));
     const targetMessage = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${String(messageId)}"]`)
         || document.querySelector<HTMLElement>(`.message[data-id="${messageId}"]`);
@@ -2727,8 +2795,8 @@ function replaceThinkingMessage(messageId: string | number, newContent: string, 
         if (knowledgeElement) metaContainer?.appendChild(knowledgeElement);
     }
 
-    const chatHistory = document.getElementById("chatHistory");
-    if (chatHistory) chatHistory.scrollTop = chatHistory.scrollHeight;
+    if (chatHistory && follow) followNewBubble(chatHistory, targetMessage, true);
+    else if (chatHistory) countUnread(true);
 }
 
 function processingTimeText(processingTime: number, tokenCount: number | null = null, cacheHitRate: number | null = null): string {
@@ -2840,8 +2908,9 @@ function moveThinkingMessageToEnd(messageId: string | number): void {
     const chatHistory = document.getElementById("chatHistory");
     const targetMessage = document.querySelector<HTMLElement>(`.message.thinking.kp-message[data-ai-request-id="${String(messageId)}"]`);
     if (!chatHistory || !targetMessage || targetMessage.parentElement !== chatHistory) return;
+    const follow = followsChatTail(chatHistory);
     chatHistory.appendChild(targetMessage);
-    chatHistory.scrollTop = chatHistory.scrollHeight;
+    if (follow) chatHistory.scrollTop = chatHistory.scrollHeight;
 }
 
 function getCurrentChatMessages(): ChatMessage[] {
@@ -2870,6 +2939,8 @@ function getCurrentChatMessages(): ChatMessage[] {
 
 const CHAT_PAGE_SIZE = 50;
 interface ChatWindowState {
+    unread: number;
+    unreadKp: number;
     roomId: string;
     userId: string;
     host: HTMLElement;
@@ -2882,6 +2953,38 @@ interface ChatWindowState {
     onScroll: () => void;
 }
 let chatWindow: ChatWindowState | null = null;
+
+function followsChatTail(host: HTMLElement): boolean {
+    return !chatWindow?.unread && host.scrollHeight - host.clientHeight - host.scrollTop < 40;
+}
+
+// A long reply opens at its beginning. Short replies continue to follow the tail.
+function followNewBubble(host: HTMLElement, bubble: Element, kp: boolean): void {
+    const bottom = host.scrollHeight - host.clientHeight;
+    const start = host.scrollTop + bubble.getBoundingClientRect().top - host.getBoundingClientRect().top - 8;
+    host.scrollTop = kp ? Math.max(host.scrollTop, Math.min(bottom, start)) : bottom;
+}
+
+function clearUnread(): void {
+    if (chatWindow) chatWindow.unread = chatWindow.unreadKp = 0;
+    const button = document.getElementById("chatUnread");
+    if (button) button.hidden = true;
+}
+
+function countUnread(kp: boolean): void {
+    const s = chatWindow;
+    const button = document.getElementById("chatUnread");
+    if (!s || !sameChat(s) || !button) return;
+    s.unread++;
+    if (kp) s.unreadKp++;
+    button.textContent = "↓ " + s.unread + " 条新消息" + (s.unreadKp ? " · " + s.unreadKp + " 条 KP 回复" : "");
+    button.hidden = false;
+    button.onclick = () => {
+        if (!sameChat(s)) return;
+        clearUnread();
+        s.host.scrollTop = s.host.scrollHeight;
+    };
+}
 let feedbackObserver: IntersectionObserver | null = null;
 const deferredFeedback = new WeakMap<Element, () => void>();
 
@@ -2900,6 +3003,7 @@ function observeFeedback(element: HTMLElement, start: () => void): void {
 }
 
 function disposeChatWindow(): void {
+    clearUnread();
     if (chatWindow) chatWindow.host.removeEventListener("scroll", chatWindow.onScroll);
     chatWindow = null;
     feedbackObserver?.disconnect();
@@ -3008,9 +3112,7 @@ function renderChatMessages(messages: ChatMessage[], before: string | null = nul
         const overlap = old.mounted.length - start;
         if (start >= 0 && overlap <= tail.length && (before || !start && old.more.hidden)
             && old.mounted.slice(start).every((m,i) => m.id && JSON.stringify(m) === JSON.stringify(tail[i]))) {
-            const follow = host.scrollHeight - host.scrollTop - host.clientHeight < 60;
             for (const m of tail.slice(overlap)) renderRoomMessage(m);
-            if (follow) host.scrollTop = host.scrollHeight;
             return;
         }
     }
@@ -3025,7 +3127,11 @@ function renderChatMessages(messages: ChatMessage[], before: string | null = nul
     const s: ChatWindowState = {
         roomId: String(getCurrentRoom()?.id || ""), userId: String(getCurrentUserId()), host, more,
         cursor: before, backlog: unique.slice(0, -CHAT_PAGE_SIZE), mounted: tail, ids,
-        onScroll: () => { if (host.scrollTop <= 12 && !more.hidden && !more.disabled) void loadEarlier(s); },
+        unread: 0, unreadKp: 0,
+        onScroll: () => {
+            if (s.unread && host.scrollHeight - host.scrollTop - host.clientHeight < 8) clearUnread();
+            if (host.scrollTop <= 12 && !more.hidden && !more.disabled) void loadEarlier(s);
+        },
     };
     chatWindow = s;
     more.onclick = () => void loadEarlier(s);
@@ -3051,6 +3157,65 @@ function trimChatTail(s: ChatWindowState): void {
     updateHistoryButton(s);
 }
 
+function canVoiceNarration(room: Room | null): boolean {
+    return !!room && room.kp_control === "human_assisted" && room.ai_kp_enabled !== false
+        && !room.archived && !room.invisible_view && !chatReadOnly
+        && !!room.members?.some(m => String(m.user_id) === String(getCurrentUserId())
+            && m.is_active !== false && m.status !== "removed" && m.kp_seat);
+}
+
+function attachKeeperVoiceAction(element: HTMLElement, message: ChatMessage): void {
+    const room = getCurrentRoom();
+    const meta = message.metadata || {};
+    if (!room || !message.id || message.type !== "kp" || meta.voice || meta.server_narration
+        || meta.aiRequestId || meta.bag_request || meta.ooc || meta.private || meta.kp_only || meta.dark
+        || meta.revealed_to || !["narrator", "npc"].includes(String(meta.kp_speak_mode || ""))) return;
+    const host = element.querySelector<HTMLElement>(".message-meta") || element;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-sm btn-link p-0 ms-2 keeper-voice-action";
+    button.hidden = !canVoiceNarration(room);
+    button.textContent = "配音";
+    button.title = "为这条公开发言生成可重播的配音";
+    button.onclick = async event => {
+        event.stopPropagation();
+        const uid = String(getCurrentUserId());
+        const current = () => room.id === getCurrentRoom()?.id && String(getCurrentUserId()) === uid
+            && canVoiceNarration(getCurrentRoom());
+        if (!current() || button.disabled) return;
+        button.disabled = true;
+        button.textContent = "配音中…";
+        try {
+            const result = await TrpgApi.post<{ok?: boolean; message?: string}>(
+                `/api/plugins/investigator-book/keeper/${encodeURIComponent(room.id)}`,
+                {action: "voice_message", message_id: message.id}, {headers: {"X-Book-User": uid}},
+            );
+            if (!current()) return;
+            if (!result.ok) throw new Error(result.message || "配音不可用，请检查语音设置和主持席位");
+            if (button.isConnected) await window.reloadRoomMessages?.();
+        } catch (error) {
+            if (current()) showNotification(error instanceof Error ? error.message : "配音失败", "warning");
+        } finally {
+            button.disabled = false;
+            button.textContent = "配音";
+        }
+    };
+    host.append(button);
+}
+
+function showKeeperVoiceActions(allowed: boolean): void {
+    document.querySelectorAll<HTMLButtonElement>("#chatHistory .keeper-voice-action").forEach(b => b.hidden = !allowed);
+}
+
+window.addEventListener("trpg:room-members-rendered", () => showKeeperVoiceActions(canVoiceNarration(getCurrentRoom())));
+window.addEventListener("trpg:kp_changed", event => {
+    const change = (event as CustomEvent).detail;
+    const room = getCurrentRoom();
+    if (!room || change?.room_id !== room.id || change.kp_revision < (room.kp_revision ?? 0)) return;
+    const uid = String(getCurrentUserId());
+    if (!change.active_kp_ids?.some((id: unknown) => String(id) === uid)) showKeeperVoiceActions(false);
+});
+
 function renderRoomMessage(message: ChatMessage | null, animate = false): void {
     if (!message) return;
     const live = chatBatchRendering === 0;
@@ -3072,9 +3237,10 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
         if (card) {
             const chatHistory = document.getElementById("chatHistory");
             if (chatHistory) {
-                const follow = live && chatHistory.scrollHeight - chatHistory.scrollTop - chatHistory.clientHeight < 64;
+                const follow = live && followsChatTail(chatHistory);
                 chatHistory.appendChild(card);
                 if (follow) chatHistory.scrollTop = chatHistory.scrollHeight;
+                else if (live) countUnread(false);
             }
         }
         return;
@@ -3097,6 +3263,8 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
         displayMessage = { ...displayMessage, content: `${displayMessage.content}${attachmentMarkdown}` };
     }
     const badgeParts: string[] = [];
+    if (message.type === "player" && metadata.ooc === true) badgeParts.push('<span class="message-target-badge">OOC</span>');
+    if (message.type === "player" && typeof metadata.team_name === "string") badgeParts.push(teamBadge(metadata.team_name));
     if (metadata.ai_controlled === true) {
         badgeParts.push(
             `<span class="message-ai-badge${metadata.ai_player === true ? " is-player" : ""}">${metadata.ai_player === true ? "AI 玩家" : "AI 代打"}</span>`,
@@ -3136,6 +3304,7 @@ function renderRoomMessage(message: ChatMessage | null, animate = false): void {
         // KP 消息带语音片段时挂上小喇叭按钮；实时到达的消息按站点/个人设置自动播放。
         if (type === "kp") {
             window.TrpgVoice?.attachMessageButton(messageElement, displayMessage, animate);
+            attachKeeperVoiceAction(messageElement, displayMessage);
             // 只给 KP 叙事回复挂「太长/太短/跑题/正好」，其它消息一律没有这排按钮。
             attachMessageFeedbackBar(messageElement, displayMessage);
         }
@@ -3224,6 +3393,7 @@ function applyResourceStateToMember(member: RoomMember, metadata: Record<string,
 }
 
 function clearChatMessages(): void {
+    readingPanel.clear();
     disposeChatWindow();
     // 离开 / 房间被删除时，输入中提示与思考计时器属于房内临时态，先清掉它们。
     thinkingTimers.forEach((timerId) => window.clearInterval(timerId));
@@ -3252,6 +3422,7 @@ function initWebSocket(): void {
             const room = getCurrentRoom();
             if (room && !room.invisible_view) {
                 socket?.emit("join_room", { room_id: room.id });
+                readingPanel.schedule();
                 if (connectedOnce) void window.reloadRoomMessages?.(true);
             }
             // 不在房间内时（房间列表）重连后补拉一次，修复掉线期间错过的人数变化。
@@ -3289,9 +3460,32 @@ function initWebSocket(): void {
             handleIncomingMessage(data);
             void window.refreshRoomUsage?.();
         });
-        socket.on("room_messages_changed", () => { void window.reloadRoomMessages?.(); });
+        socket.on("room_messages_changed", data => {
+            const id = (data as {room_id?: string})?.room_id;
+            if (!id || id === getCurrentRoom()?.id) void window.reloadRoomMessages?.();
+        });
+        socket.on("reading_changed", data => {
+            if ((data as {room_id?: string})?.room_id === getCurrentRoom()?.id) readingPanel.changed();
+        });
+        socket.on("joint_collecting", data => {
+            const item = data as {room_id: string; ms: number; sender: string};
+            if (item?.room_id === getCurrentRoom()?.id && !document.getElementById("jointActionCountdown")) {
+                showNotification(item.sender + " 正在行动，" + Math.ceil(item.ms / 1000) + " 秒内可补充行动", "info");
+            }
+        });
         socket.on("user_typing", (data) => handleUserTyping(data));
+        for (const name of ["kp_request", "kp_changed", "keeper_changed", "book_changed"]) {
+            socket.on(name, (payload) => {
+                if ((payload as {room_id?:string})?.room_id !== getCurrentRoom()?.id) return;
+                if (name === "kp_request") showNotification("有新 KP 申请，请在成员栏审批", "info");
+                if (name === "keeper_changed") void window.refreshRoomUsage?.();
+                if (name === "kp_changed") window.TrpgImmersive?.refreshState?.();
+                window.dispatchEvent(new CustomEvent("trpg:" + name, { detail: payload }));
+                if (name === "book_changed" || name === "kp_changed") void window.refreshCurrentRoomMembers?.();
+            });
+        }
         socket.on("room_members_changed", () => {
+            readingPanel.changed();
             void window.refreshCurrentRoomMembers?.();
             window.refreshRoomAiChanges?.();
         });
@@ -3399,12 +3593,14 @@ function disconnectSocket(): void {
 }
 
 function joinSocketRoom(roomId: string): void {
+    readingPanel.schedule();
     // 换房时清空上一房间的投掷桌与降级记忆，并恢复当前房间的待投掷请求。
     window.TrpgDiceTable?.onRoomChanged();
     if (socket?.connected && roomId && !getCurrentRoom()?.invisible_view) socket.emit("join_room", { room_id: roomId });
 }
 
 function leaveSocketRoom(roomId: string): void {
+    readingPanel.clear();
     clearTypingIndicator();
     if (socket?.connected && roomId) socket.emit("leave_room", { room_id: roomId });
 }
@@ -3528,10 +3724,6 @@ function handleIncomingMessage(data: unknown): void {
     if (incoming.message) {
         const aiRequestId = typeof incoming.message.metadata?.aiRequestId === "string" ? incoming.message.metadata.aiRequestId : null;
         if (aiRequestId) clearThinkingMessage(aiRequestId);
-        const waiting = incoming.message.joint_window;
-        if (waiting && waiting.ms > 0 && !document.getElementById("jointActionCountdown")) {
-            showNotification(`${incoming.message.sender_name || "队友"} 正在行动，${Math.ceil(waiting.ms / 1000)} 秒内可发送同行行动`, "info");
-        }
         renderRoomMessage(incoming.message, true);
         return;
     }

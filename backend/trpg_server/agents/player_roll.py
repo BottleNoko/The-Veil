@@ -56,7 +56,7 @@ class PendingRoll:
     resolver: Callable[[], dict[str, Any]]
     created_at: float
     expires_at: float
-    state: str = "pending"  # pending/rolled/awaiting_confirm/finished/cancelled/timeout/forced
+    state: str = "pending"  # pending/rolled/awaiting_confirm/finished/cancelled/timeout/forced/failed
     result: dict[str, Any] | None = None
     rolled_at: float | None = None
     # 0=关闭，-1=无限，N=可重投 N 次。
@@ -133,6 +133,8 @@ def _result_snapshot(result: dict[str, Any]) -> dict[str, Any]:
         "success_level": dice.get("success_level"),
         "summary": result.get("summary") if isinstance(result, dict) else "",
         "check_name": dice.get("check_name"),
+        "check_reason": dice.get("check_reason"),
+        "check_adjustment": dice.get("check_adjustment"),
         "difficulty": dice.get("difficulty"),
         "target": dice.get("target"),
         "roller": dice.get("roller"),
@@ -396,6 +398,36 @@ def wait_for_player_roll(
     return result
 
 
+def _combat_rejection(tool_name, result):
+    # A failed attack roll is a valid outcome. A refused action never took place.
+    if tool_name == "keeper.check":
+        return result.get("error", "") if isinstance(result, dict) else "点名检定未能结算"
+    if tool_name not in ("combat.attack", "combat.shoot"):
+        return ""
+    if not isinstance(result, dict) or not result:
+        return "战斗结算未返回结果，请核对战斗记录。"
+    if result.get("error"):
+        return "战斗行动未结算：" + str(result["error"])
+    return ""
+
+
+def _reject_combat(pending, result):
+    """Called under the request lock, before a failed action can appear as rolled."""
+    message = _combat_rejection(pending.tool_name, result)
+    if not message:
+        return None
+    pending.result = {"error": message, "summary": message, "request_id": pending.request_id}
+    pending.state = "failed"
+    pending.rolling = False
+    _remove(pending.request_id)
+    pending.event.set()
+    _emit("player_dice_cancelled", {"room_id": pending.room_id, "request_id": pending.request_id,
+                                    "reason": "resolve_failed", "state": "failed", "summary": message})
+    _log(pending.room_dir, message, actor=pending.roller_name, room_id=pending.room_id, level="warning",
+         工具=pending.tool_name, 请求ID=pending.request_id)
+    return pending.result, "resolve_failed"
+
+
 def create_roll_request(
     context: Any,
     plan: dict[str, Any],
@@ -414,10 +446,9 @@ def create_roll_request(
     结算走 :func:`resolve_roll` / :func:`submit_faces`。超时后自动结算并清理。
     """
     room_id = str(getattr(context, "room_id", "") or "")
-    if not room_id or _BROADCASTER is None:
-        # 无 Socket 环境（测试/脚本）无法驱动前端，直接结算。
-        resolver()
-        return None, ""
+    if not room_id or (_BROADCASTER is None and tool_name != "keeper.check"):
+        # Explicit keeper requests can be polled even without a live socket.
+        return None, _combat_rejection(tool_name, resolver())
     existing = _active_pending(room_id)
     if existing is not None:
         return None, "pending"
@@ -425,6 +456,9 @@ def create_roll_request(
     now = time.time()
     timeout = wait_timeout_seconds(context)
     mode, limit = reroll_config_for_context(context)
+    # Combat attack resolvers commit HP, ammunition and turn order immediately.
+    if tool_name in ("combat.attack", "combat.shoot"):
+        mode, limit = "off", 0
     pending = PendingRoll(
         request_id=request_id,
         room_id=room_id,
@@ -508,6 +542,8 @@ def _expire(request_id: str) -> None:
                 pending.state = "timeout"
                 try:
                     pending.result = _annotate(pending.resolver(), request_id, auto=True)
+                    if _reject_combat(pending, pending.result):
+                        return
                     pending.confirmed = True
                 except Exception:  # noqa: BLE001 - 自动结算失败也必须结束等待
                     resolve_failed = True
@@ -517,6 +553,8 @@ def _expire(request_id: str) -> None:
             elif pending.state in ("rolled", "awaiting_confirm"):
                 pending.state = "timeout"
                 pending.confirmed = True
+            else:
+                return
         if resolve_failed:
             _emit(
                 "player_dice_cancelled",
@@ -645,6 +683,8 @@ def resolve_roll(room_id: str, request_id: str, user_id: Any, *, force: bool = F
         if str(user_id) != pending.roller_user_id:
             return None, "forbidden"
         result = pending.resolver()
+        if rejected := _reject_combat(pending, result):
+            return rejected
         pending.result = _annotate(result, request_id, auto=False)
         pending.rolled_at = time.time()
         pending.state = "awaiting_confirm" if pending.reroll_limit != 0 else "rolled"
@@ -771,6 +811,8 @@ def submit_faces(
             except (TypeError, ValueError):
                 logger.warning("Invalid dice faces for request %s: %s", request_id, faces)
                 return None, "invalid_faces"
+        if rejected := _reject_combat(pending, result):
+            return rejected
         pending.rolled_at = time.time()
         pending.state = "awaiting_confirm" if pending.reroll_limit != 0 else "rolled"
         pending.rolling = False
@@ -935,6 +977,8 @@ def force_roll(room_id: str, request_id: str, *, operator: str = "") -> tuple[di
     with pending.lock:
         if pending.state == "pending":
             pending.result = _annotate(pending.resolver(), request_id, auto=True)
+            if rejected := _reject_combat(pending, pending.result):
+                return rejected
             pending.rolled_at = time.time()
         elif pending.result is None:
             return None, "not_rolled"

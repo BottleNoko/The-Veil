@@ -1,5 +1,6 @@
 """自动存档与后台调度：关键帧、节点写入、定时存档、非活跃房间回收。"""
 from flask import current_app
+from trpg_server.agents.room_state import node_state
 from pathlib import Path
 from trpg_server.json_store import read_json
 from trpg_server.json_store import write_json_atomic
@@ -49,7 +50,7 @@ def _write_room_autosave(room_dir, room_id, messages, *, username=None, user_id=
     _keyframe_for_autosave(room_dir)
     nodes_dir = room_dir / "nodes"
     nodes_dir.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(nodes_dir / autosave["filename"], autosave)
+    write_json_atomic(nodes_dir / autosave["filename"], dict(autosave, state=node_state(room_dir)))
     write_json_atomic(room_dir / "autosave.json", autosave)
     automatic_nodes = []
     for node_file in nodes_dir.glob("autosave-*.json"):

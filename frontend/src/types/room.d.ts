@@ -1,4 +1,8 @@
 interface RoomMember {
+    kp_seat?: "primary" | "assistant" | null;
+    kp_suspended?: boolean;
+    has_seen_kp_view?: boolean;
+    team_name?: string;
     nickname?: string;
     user_id?: string | number;
     username?: string;
@@ -60,6 +64,7 @@ interface CharacterRuntimeState {
 }
 
 interface RoomUsage {
+    sources?: Record<string, { requests: number; prompt_tokens: number; completion_tokens: number; total_tokens: number }>;
     models?: Record<string, { requests: number; total_tokens: number; costs: Record<string, number>; elapsed_ms?: number; timed_requests?: number }>;
     room_id?: string;
     requests: number;
@@ -115,6 +120,11 @@ interface RoomInterludeState {
 }
 
 interface Room {
+    kp_control?: "ai" | "manual" | "human_assisted";
+    kp_revision?: number;
+    dialogue_epoch?: string | null;
+    can_manage_kp_seats?: boolean;
+    kp_requests?: { user_id: string | number; username: string; requested_seat: string; created_at: string }[];
     id: string;
     code?: string;
     room_code?: string;
@@ -181,6 +191,7 @@ interface Room {
 }
 
 interface RoomHouseRules {
+    multiplayer_pace?: "off" | "standard" | "relaxed";
     action_suggestions_enabled?: boolean;
     // 留空（null）表示沿用管理员设置页配置的默认阈值。
     dice_critical_threshold?: number | null;
@@ -320,7 +331,7 @@ interface RoomConsoleOpenOptions {
 }
 
 interface ChatMessage {
-    joint_window?: {id: string; ms: number};
+    joint_window?: {id: string; ms: number; reading?: boolean};
     id?: string;
     role?: string;
     type?: string;

@@ -2,11 +2,11 @@
 from flask import current_app
 from flask import request
 from flask import session
-from trpg_server import room_interlude
+from trpg_server import room_clock, room_interlude
 from trpg_server.json_store import read_json
 from trpg_server.responses import error_response
 from trpg_server.responses import success_response
-from trpg_server.room_ops.access import _can_access, _can_manage, _denied, _require_login
+from trpg_server.room_ops.access import _can_access, _can_direct as _can_manage, _denied, _require_login
 from trpg_server.room_ops.autosave import _write_room_autosave
 from trpg_server.room_ops.blueprint import bp
 from trpg_server.room_ops.log import logger
@@ -32,7 +32,7 @@ def save_room_autosave(room_id):
         username=session.get("username"),
         user_id=session.get("user_id"),
     )
-    return success_response(autosave, "Room autosave saved successfully")
+    return success_response(filter_payload_messages(autosave, info), "Room autosave saved successfully")
 
 @bp.route("/api/rooms/<room_id>/autosave", methods=["GET"])
 def load_room_autosave(room_id):
@@ -99,12 +99,12 @@ def request_room_interlude(room_id):
             info,
             actor=session.get("username"),
             actor_id=session.get("user_id"),
-            source=str(data.get("source") or "player"),
+            # AI 和控制台各有内部入口，玩家不能自称由 KP 发起。
+            source="player",
             reason=str(data.get("reason") or ""),
         )
     except room_interlude.InterludeError as exc:
         return error_response("Interlude request failed", exc.status, exc.message)
-    _emit_interlude_updated(room_id, info)
     return success_response(_interlude_payload(info) | {"request": record}, "Interlude requested")
 
 @bp.route("/api/rooms/<room_id>/interlude/start", methods=["POST"])
@@ -117,7 +117,12 @@ def start_room_interlude(room_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_manage(info):
         return _denied(room_id)
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True) if request.get_data() else {}
+    if not isinstance(data, dict):
+        return error_response("Interlude start failed", 400, "幕间参数格式错误")
+    # 旧版指令不传 request_id，可直接进入。按钮确认必须对应当前这条提议。
+    if "request_id" in data and not isinstance(data["request_id"], str):
+        return error_response("Interlude start failed", 409, "幕间提议无效，请刷新后再确认")
     credit_events = data.get("credit_events") if isinstance(data.get("credit_events"), list) else []
     try:
         outcome = room_interlude.start_interlude(
@@ -126,10 +131,14 @@ def start_room_interlude(room_id):
             actor=session.get("username"),
             actor_id=session.get("user_id"),
             credit_events=credit_events,
+            request_id=data.get("request_id"),
+            can_manage=_can_manage,
         )
     except room_interlude.InterludeError as exc:
         return error_response("Interlude start failed", exc.status, exc.message)
-    _emit_interlude_updated(room_id, info)
+    except (OSError, room_clock.ClockError):
+        logger.exception("Interlude storage unavailable for room %s", room_id)
+        return error_response("Interlude storage unavailable", 503, "存档暂时不可用，请先核对幕间状态，稍后重试。")
     return success_response(
         {
             **_interlude_payload(info),

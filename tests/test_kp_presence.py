@@ -230,3 +230,16 @@ def test_card_change_does_not_inherit_previous_subroom(ctx):
     assert travel.bound_details(rt, state) == state["details"]
     rt.room_info["members"][0]["character_card"] = {"id": "new", "name": "新角色"}
     assert not travel.bound_details(rt, state)
+
+
+def test_investigation_override_keeps_confirmed_room_and_witness(town):
+    save_narrative_state(town.directory, {"location": "105", "party_locations": {"1": "105", "2": "105"}})
+    _turn(town, town.a, "我进入办公室", "你走进办公室。地毯上有泥印。")
+    _turn(town, town.a, "我看看门边", "马丁抬头看向你。")
+    town.answer = "地毯靠近桌脚的部分有两枚泥印。"
+    response = town.a.post("/api/chat", json={"room_id": "r-1", "content": "我侦查成功", "world_override": True})
+    assert response.status_code == 200 and "泥印" in response.json["content"]
+    _turn(town, town.a, "我检查地毯", "那是一串细小的爪印。")
+    frame = _frame(town.calls[-1])
+    assert frame["局部位置"] == "办公室" and frame["已确认可见NPC"] == ["马丁"]
+    assert frame["已确认在场调查员"] == ["韩川"] and frame["同一地点但不同局部"] == ["沈知还"]

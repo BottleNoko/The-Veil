@@ -8,7 +8,20 @@
 
 这一版增加了调查员手册、地图同步和语音支持。KP 会区分不同调查员与 NPC 的交谈经历，按剧情时间执行有依据的约定，记录抓捕、释放与设伏结果。启用[调查员手册插件](data/plugins/investigator-book/README.md)后，可在「证据」页查看 KP 密函。对于同场已听过的回答，KP 会优先补充变化，保留主动要求的复述。
 
-此标签保存本地开发源码，未包含构建产物、实例配置、玩家数据及私有模组。源码使用 Node.js 安装依赖并构建前端，依次运行 `npm ci` 和 `npm run build:frontend`。Python 环境与启动方式见[部署说明](DEPLOYMENT.md)。下文的预编译发行包和自动更新指向上游项目，使用本分支时请以存档标签为准。
+仓库保存本地开发源码，未包含构建产物、实例配置、玩家数据及私有模组。源码使用 Node.js 安装依赖并构建前端，依次运行 `npm ci` 和 `npm run build:frontend`。Python 环境与启动方式见[部署说明](DEPLOYMENT.md)。下文的预编译发行包和自动更新指向上游项目，需要真人 KP 功能请使用本仓库的 `main` 分支。
+
+### 真人 KP 与守密人手册
+
+建房时可以勾选「建房后我直接担任 KP」，也可以在成员栏点「我要做 KP」。就任后，输入栏右上方的调查员手册会变为守密人手册。AI 可以私下提供建议，世界树变更由在席 KP 确认。退席后玩家界面不再显示主持资料。
+
+|阶段|规格|开发与测试|独立审查|
+|---|---|---|---|
+|1 · 主副 KP、发言与手册|[规格](docs/human-kp-p1/SPEC.md)|[记录](docs/human-kp-p1/TASKS.md)|[审查](docs/human-kp-p1/REVIEW.md)|
+|2 · AI 参谋、纸条与控场|[规格](docs/human-kp-p2/SPEC.md)|[记录](docs/human-kp-p2/TASKS.md)|[审查](docs/human-kp-p2/REVIEW.md)|
+|3 · 记账建议与沉浸控制|[规格](docs/human-kp-p3/SPEC.md)|[记录](docs/human-kp-p3/TASKS.md)|[审查](docs/human-kp-p3/REVIEW.md)|
+|4 · 紫焰密文书签|[规格](docs/human-kp-p4/SPEC.md)|[记录](docs/human-kp-p4/TASKS.md)|[审查](docs/human-kp-p4/REVIEW.md)|
+
+下载本分支源码后，可直接在浏览器打开[书签蜕变预览](tests/tools/human_kp_p4_preview.html)，保留项目目录结构即可。预览使用模拟房间，无需启动服务。
 
 ---
 

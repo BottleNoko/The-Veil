@@ -262,7 +262,7 @@ def test_coc_check_tool_uses_room_house_rule_thresholds(tmp_path):
     )
     context = AgentRequestContext(room_id="room-1", room_dir=room_dir, agent_id="kp")
 
-    result = execute_roll_coc_check({"skill": "\u4fa6\u5bdf", "target": 60}, context)
+    result = execute_roll_coc_check({"skill": "\u4fa6\u5bdf", "target": 60, "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     assert result["critical_threshold"] == 5
     assert result["fumble_threshold"] == 70
@@ -278,7 +278,7 @@ def test_coc_check_tool_uses_admin_default_thresholds(tmp_path):
     config_dir = _write_admin_dice_config(tmp_path, 7, 88)
     context = AgentRequestContext(room_id="room-1", room_dir=room_dir, agent_id="kp", config_dir=config_dir)
 
-    result = execute_roll_coc_check({"skill": "\u4fa6\u5bdf", "target": 60}, context)
+    result = execute_roll_coc_check({"skill": "\u4fa6\u5bdf", "target": 60, "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     assert result["critical_threshold"] == 7
     assert result["fumble_threshold"] == 88
@@ -340,7 +340,7 @@ def test_room_check_reveals_bound_trigger_in_same_round_on_success(tmp_path, mon
     context = _context_with_check_trigger(tmp_path)
     monkeypatch.setattr("trpg_server.agents.tools.dice.random.randint", lambda low, high: 30)
 
-    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "trigger_id": 3}, context)
+    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "trigger_id": 3, "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     assert result["success"] is True
     assert result["direct_message"]["type"] == "trigger"
@@ -352,7 +352,7 @@ def test_room_check_withholds_bound_trigger_when_check_fails(tmp_path, monkeypat
     context = _context_with_check_trigger(tmp_path)
     monkeypatch.setattr("trpg_server.agents.tools.dice.random.randint", lambda low, high: 90)
 
-    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "trigger_id": 3}, context)
+    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "trigger_id": 3, "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     assert result["success"] is False
     assert "direct_message" not in result
@@ -363,7 +363,7 @@ def test_room_check_without_trigger_id_keeps_original_behaviour(tmp_path, monkey
     context = _context_with_check_trigger(tmp_path)
     monkeypatch.setattr("trpg_server.agents.tools.dice.random.randint", lambda low, high: 30)
 
-    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查"}, context)
+    result = execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     assert "direct_message" not in result
     assert "trigger_note" not in result
@@ -389,7 +389,7 @@ def test_room_check_result_is_written_to_room_log(tmp_path, monkeypatch):
     context = _context_with_check_trigger(tmp_path)
     monkeypatch.setattr("trpg_server.agents.tools.dice.random.randint", lambda low, high: 30)
 
-    execute_roll_room_check({"player_name": "testplayer", "name": "侦查"}, context)
+    execute_roll_room_check({"player_name": "testplayer", "name": "侦查", "reason": "光线昏暗，辨认窗台的痕迹"}, context)
 
     from trpg_server.room_log import read_room_log
 
@@ -991,7 +991,7 @@ def test_attack_check_during_combat_points_kp_at_combat_tool(tmp_path):
         },
     )
 
-    result = execute_roll_coc_check({"skill": "格斗", "target": 50}, context)
+    result = execute_roll_coc_check({"skill": "格斗", "target": 50, "reason": "对方试图躲开这次攻击"}, context)
 
     hint = str(result.get("combat_turn_hint") or "")
     assert "combat.attack" in hint
@@ -1004,7 +1004,7 @@ def test_non_combat_check_while_combat_active_has_no_hint(tmp_path):
         {"active": True, "round": 1, "turn": 0, "order": ["杨修文"], "combatants": {}},
     )
 
-    result = execute_roll_coc_check({"skill": "聆听", "target": 50}, context)
+    result = execute_roll_coc_check({"skill": "聆听", "target": 50, "reason": "雨声盖住了脚步声"}, context)
 
     assert "combat_turn_hint" not in result
 
@@ -1017,6 +1017,6 @@ def test_attack_check_outside_combat_has_no_hint(tmp_path):
     )
     context = AgentRequestContext(room_id="room-calm", room_dir=room_dir, agent_id="kp")
 
-    result = execute_roll_coc_check({"skill": "格斗", "target": 50}, context)
+    result = execute_roll_coc_check({"skill": "格斗", "target": 50, "reason": "对方试图躲开这次攻击"}, context)
 
     assert "combat_turn_hint" not in result

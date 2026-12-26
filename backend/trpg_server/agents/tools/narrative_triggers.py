@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from trpg_server.agents import scene_handouts
 from trpg_server.agents.narrative.runtime import NarrativeRuntime
 from trpg_server.agents.tools.base import AgentTool
+from trpg_server.room_clock import room_lock
 
 
 def _runtime(context: Any) -> NarrativeRuntime:
@@ -16,17 +18,30 @@ def _runtime(context: Any) -> NarrativeRuntime:
 
 
 def list_available(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
-    return _runtime(context).list_available_triggers()
+    runtime = _runtime(context)
+    result = runtime.list_available_triggers()
+    result["triggers"].extend(scene_handouts.available(runtime, context))
+    return result
 
 
 def request_trigger(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     trigger_id = arguments.get("trigger_id") or arguments.get("trigger")
     if not trigger_id:
         return {"error": "trigger_id is required"}
+    with room_lock(context.room_dir):
+        runtime = _runtime(context)
+        if runtime.resolver().trigger(trigger_id) is None:
+            result = scene_handouts.request(runtime, context, str(trigger_id).strip(), arguments)
+            if result is not None:
+                return result
+        return _graph_request(runtime, trigger_id, arguments)
+
+
+def _graph_request(runtime, trigger_id, arguments):
     condition_met = arguments.get("condition_met")
     if condition_met is not None:
         condition_met = bool(condition_met)
-    return _runtime(context).request_trigger(
+    return runtime.request_trigger(
         trigger_id,
         condition_met=condition_met,
         check_id=arguments.get("check_id"),

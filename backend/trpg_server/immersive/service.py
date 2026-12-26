@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from trpg_server.immersive.music import apply_director
 from trpg_server.immersive.music import current_payload as live_music_payload
 from trpg_server.immersive.music import load_state as load_music_state
 from trpg_server.immersive.music import plan_music
+from trpg_server.immersive.music import set_ambient
 from trpg_server.room_log import log_room_event
 
 logger = logging.getLogger(__name__)
@@ -760,6 +762,14 @@ def set_music_directive(
     return plan
 
 
+def set_ambient_directive(*, room_id: str, room_dir: Path, profile: str, intensity: str, scene: str):
+    plan = dict(kind="ambient", room_id=room_id, profile=profile, intensity=intensity,
+                scene=scene, section=0, seed=room_id)
+    set_ambient(room_dir, plan)
+    broadcast.emit("immersive_music", plan)
+    return plan
+
+
 def generate_illustration_now(
     *,
     room_id: str,
@@ -774,8 +784,13 @@ def generate_illustration_now(
     config_dir: Path | str | None = None,
     scenario_id: str = "",
     house_rules: dict[str, Any] | None = None,
+    scenarios_dir: Path | str | None = None,
+    prompt_override: str = "",
+    fingerprint: str = "",
+    commit_guard=None,
 ) -> dict[str, Any]:
     """立即生成一张配图（手动触发），返回结果并广播。"""
+    writes = [] if commit_guard else None
     payload = generate_now(
         room_dir=room_dir,
         room_id=room_id,
@@ -789,21 +804,28 @@ def generate_illustration_now(
         config_dir=config_dir,
         scenario_id=scenario_id,
         house_rules=house_rules,
+        scenarios_dir=scenarios_dir,
+        prompt_override=prompt_override,
+        fingerprint=fingerprint,
+        deferred_writes=writes,
     )
-    payload["kind"] = "illustration"
-    payload["status"] = "ready"
-    broadcast.emit("immersive_illustration", payload)
-    _room_log(
-        room_dir,
-        room_id,
-        f"手动配图：{scene}（{payload.get('provider')}）",
-        level="warning" if payload.get("degraded") else "info",
-        provider=payload.get("provider"),
-        degraded=payload.get("degraded"),
-        error=payload.get("error") or "-",
-        cache_hit=bool(payload.get("cache_hit")),
-        reuse_source=payload.get("reuse_source") or "-",
-    )
+    with commit_guard() if commit_guard else nullcontext():
+        for write in writes or ():
+            write()
+        payload["kind"] = "illustration"
+        payload["status"] = "ready"
+        broadcast.emit("immersive_illustration", payload)
+        _room_log(
+            room_dir,
+            room_id,
+            f"手动配图：{scene}（{payload.get('provider')}）",
+            level="warning" if payload.get("degraded") else "info",
+            provider=payload.get("provider"),
+            degraded=payload.get("degraded"),
+            error=payload.get("error") or "-",
+            cache_hit=bool(payload.get("cache_hit")),
+            reuse_source=payload.get("reuse_source") or "-",
+        )
     return payload
 
 
@@ -831,6 +853,7 @@ def immersive_status(
         "music_engine_reason": engine_reason,
         "audio_blocks": blocks,
         "ambient_audio": bool(blocks.get("ambient")),
+        "ambient_plan": music.get("ambient_plan") if blocks.get("ambient") and switches["music"] else None,
         "external_music": {
             "providers": str(settings.get("music_external_providers") or ""),
             "license_allow": str(settings.get("music_external_license_allow") or ""),

@@ -59,11 +59,11 @@ def test_confirmed_party_receives_one_arrival_and_quotes(town, second_text):
     ids = [a["id"] for a in actions]
     assert ids == [first["id"], second["id"]]
     town.answer = "你们两个人走进邮局。门口有一盏灯。"
-    result = ask(town.b, "伪造的目的地", [], joint_ids=ids)
+    result = ask(town.b, "伪造的目的地", [], joint_ids=ids, defer_narration=True)
     assert "一盏灯" in result and len(town.calls) == 1
     assert result.count("韩川、沈知还已抵达邮局") == 1
     assert "2人" in town.calls[0]
-    assert save(town.b, result)["metadata"]["reply_to_name"] == "韩川、沈知还"
+    assert save(town.b, result, kind="ai_reply")["metadata"]["reply_to_name"] == "韩川、沈知还"
     state = load_narrative_state(town.directory)
     assert state["visit_log"] == ["105"]
     assert state["party_locations"] == {"1": "105", "2": "105"}

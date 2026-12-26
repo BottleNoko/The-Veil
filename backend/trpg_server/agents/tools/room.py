@@ -603,6 +603,7 @@ def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[s
     # Scene and module IDs are both shown in the manifest. An explicit ID takes
     # precedence over optional search terms, which often paraphrase the text.
     compact = "_scenario_reads" in getattr(context, "tool_state", {})
+    graph = bool(getattr(context, "tool_state", {}).get("graph_enabled"))
     words = query.casefold().split()
     ranked = []
     for module in _scenario_modules(scenario):
@@ -635,14 +636,17 @@ def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[s
         # The complete index is already in the static prompt. Never let it
         # displace the answer when the provider's tool result limit is applied.
         result = {"matches": candidates, "active_scene_id": info.get("active_scene_id")}
-        if not candidates:
+        if graph and (not candidates or not scene_id or len(ranked) != 1):
+            result["hint"] = ("图谱房间请用 room.get_scenario_context 传 scene_id 读取一处原文。"
+                              "当前地点可发的资料由 trigger.list_available 列出，不能拿资料编号当线索。")
+        elif not candidates:
             result["hint"] = "未命中。请按静态目录中的正确编号定位，勿反复改写同一搜索。"
         elif not scene_id or len(ranked) != 1:
             result["hint"] = "需要原文时直接按 id 调 room.get_scenario_module，无需再查目录。"
         trigger_scene = scene_id
         if scene_id and ranked:
             trigger_scene = str(ranked[0][1].get("scene_id") or scene_id)
-        result["triggers"] = [
+        result["triggers"] = [] if graph else [
             public_trigger_item(t) if map_layer else t
             for t in iter_scenario_trigger_catalog(scenario, scene_id=trigger_scene or None)
             if isinstance(t, dict)
@@ -663,7 +667,7 @@ def get_room_scenario_context(arguments: dict[str, Any], context: Any) -> dict[s
             "entity_manifest": _entity_manifest(scenario),
         },
         "matches": candidates[:max_items],
-        "triggers": [
+        "triggers": [] if graph else [
             public_trigger_item(item) if map_layer else item
             for item in iter_scenario_trigger_catalog(scenario, scene_id=scene_id or None)
             if isinstance(item, dict)

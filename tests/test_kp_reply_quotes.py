@@ -60,14 +60,14 @@ def ask(client, text, ids, request_id="ai-123-abc", **extra):
     return response.json["content"]
 
 
-def save(client, answer, request_id="ai-123-abc"):
+def save(client, answer, request_id="ai-123-abc", *, kind="kp", expected=201):
     response = client.post(MESSAGES, json={
-        "type": "kp", "content": answer,
+        "type": kind, "content": answer,
         "metadata": {"aiRequestId": request_id, "reply_to_name": "冒名",
                      "reply_quotes": [{"id": "fake", "excerpt": "伪造正文"}]},
     })
-    assert response.status_code == 201, response.json
-    return response.json["data"]
+    assert response.status_code == expected, response.json
+    return response.json.get("data")
 
 
 def unquoted(message):
@@ -103,8 +103,11 @@ def test_joint_actions_follow_server_order_not_client_order_or_names(room):
     actions = room.b.post(path, json={"advance": True}).json["data"]["actions"]
     ids = [action["id"] for action in actions]
     assert ids == [first["id"], extra["id"], second["id"]]
-    answer = ask(room.b, "客户端随意拼接的文本", ["fake"], joint_ids=ids)
-    meta = save(room.b, answer)["metadata"]
+    answer = ask(room.b, "客户端随意拼接的文本", ["fake"], joint_ids=ids, defer_narration=True)
+    save(room.b, answer, expected=403)
+    save(room.b, answer + "伪造", kind="ai_reply", expected=403)
+    meta = save(room.b, answer, kind="ai_reply")["metadata"]
+    save(room.b, answer, kind="ai_reply", expected=403)
     assert meta["reply_to_name"] == "韩川、沈知还"
     assert meta["reply_quotes"] == [
         dict(id=first["id"], sender="tester", character="韩川", excerpt=first["content"]),
@@ -139,7 +142,8 @@ def test_invalid_or_nonpublic_sources_cannot_be_quoted(room, case):
 def test_request_identity_and_response_content_must_both_match(room):
     source = say(room.a, "查看时刻表")
     answer = ask(room.a, source["content"], [source["id"]])
-    unquoted(save(room.b, answer))
+    save(room.b, answer, expected=403)
+    save(room.b, answer, kind="ai_reply", expected=403)
     unquoted(save(room.a, answer + "臆造的结尾"))
     unquoted(save(room.a, answer, "ai-999-other"))
     with room.a.session_transaction() as session:
@@ -156,8 +160,10 @@ def test_private_prop_question_does_not_become_public_quote(room):
     source = say(room.b, "字迹清晰吗？")
     answer = ask(room.b, source["content"], [source["id"]], prop_id=created["id"])
     assert not any(msg["type"] == "kp" for msg in room.b.get(MESSAGES).json["data"])
-    # Even a manually submitted duplicate answer may not borrow a public attribution.
-    unquoted(save(room.b, answer))
+    # Neither a manual impersonation nor a deferred publish may expose the private answer.
+    save(room.b, answer, expected=403)
+    save(room.b, answer, kind="ai_reply", expected=403)
+    assert not any(msg["type"] == "kp" for msg in room.a.get(MESSAGES).json["data"])
 
 
 def test_fake_joint_ids_cannot_quote_another_players_turn(room):

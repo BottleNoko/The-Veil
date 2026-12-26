@@ -1,0 +1,135 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'">
+<link rel="stylesheet" href="book.css">
+<input id="claimKpOnCreate" type="checkbox">
+<div id="chatComposer" style="position:fixed;bottom:16px;width:800px">
+  <input id="chatInput"><button id="sendButton">发送</button>
+</div>
+<output id="result">pending</output>
+<script>const LATEX_SANITIZE_ATTRS = [];</script>
+<script src="chat.js"></script>
+<script src="rooms.js"></script>
+<script src="book.js"></script>
+<script>
+(async () => {
+  const failures = [];
+  const check = (ok, label) => { if (!ok) failures.push(label); };
+  const tick = () => new Promise(resolve => setTimeout(resolve, 20));
+  const turns = [], posts = [], listeners = {};
+  window.io = () => ({on(name, fn) { listeners[name] = fn; }, emit() {}});
+  window.readingPanel = {schedule() {}, changed() {}};
+  window.showNotification = () => {};
+  window.currentUser = {user_id: 2, username: 'user2'};
+  const me = {user_id: 2, room_role: 'member'};
+  const room = window.currentRoom = {id: 'r', kp_control: 'ai', kp_revision: 1, members: [me]};
+  window.TrpgApi = {
+    get: async () => ({success: true, data: []}),
+    post: async (url, body) => { posts.push(body); return {success: true, data: null}; },
+    requestWithResponse: async (url, {body}) => {
+      turns.push(body);
+      return {response: {ok: true, status: 200}, data: {success: true, content: '铁门打开了。'}};
+    }
+  };
+  const claim = document.querySelector('#claimKpOnCreate');
+  await openCreateRoomModal();
+  claim.checked = true;
+  await openCreateRoomModal();
+  check(!claim.checked, 'claim reset');
+
+  await window.sendWorldOverride('铁门已经打开');
+  isAIThinking = true;
+  await window.sendWorldOverride('窗户已经打开');
+  isAIThinking = false;
+  await sendToAI(document.querySelector('#chatInput'), document.querySelector('#sendButton'));
+  check(turns.length === 2 && turns.every(t => t.defer_narration && t.world_override), 'direct and queued override');
+  const replies = posts.filter(row => row.type !== 'player');
+  check(replies.length === 2 && replies.every((row, i) =>
+    row.type === 'ai_reply' && row.metadata.aiRequestId === turns[i].ai_request_id), 'server publish');
+
+  const snapshot = {
+    primary: true, npcs: [], world: {nodes: [], memo: '密封备忘', clocks: {}, flags: {}},
+    assets: {clues: [], props: [], objects: [], materials: [
+      {id: 1, visibility: 'kp_only', display_name: '暗门背后的秘密'},
+      {id: 2, visibility: 'player_visible', display_name: '公开的地图'}
+    ]},
+    players: [{user_id: '3', card: {name: '甲', skills: [{name: '聆听', value: 70}]}, clues: [], intel: []},
+              {user_id: '4', card: {name: '乙', skills: {侦查: 83, 攀爬: 0}}, clues: [], intel: []}]
+  };
+  let keeperReads = 0;
+  window.fetch = async url => {
+    if (url.includes('/keeper/')) {
+      keeperReads++;
+      return {ok: true, json: async () => structuredClone(snapshot)};
+    }
+    return {ok: true, json: async () => ({doc: {notes: [], clues: [], drafts: {}}, shared: [], rev: 1})};
+  };
+  window.refreshCurrentRoomMembers = () => {};
+  room.kp_control = 'human_assisted';
+  me.kp_seat = 'primary';
+  initWebSocket();
+  const book = window.TrpgAppPlugins['investigator-book'].mountBook();
+  await tick();
+  const root = document.querySelector('#ivbook');
+  const click = name => [...root.querySelectorAll('button')].find(b => b.textContent === name).click();
+  click('守密人手册');
+  click('宽屏');
+  click('线索道具');
+  check(!root.textContent.includes('暗门背后的秘密') && root.textContent.includes('发放 · 公开的地图'),
+        'only public materials can be distributed');
+  click('玩家信息');
+  check(/聆听\s+70/.test(root.textContent) && /侦查\s+83/.test(root.textContent) &&
+        /攀爬\s+0/.test(root.textContent) && !root.textContent.includes('undefined'), 'skill shapes');
+  const skills = root.querySelectorAll('.iv-list article')[1].querySelector('details details');
+  const filter = skills.querySelector('input');
+  filter.value = '侦查';
+  filter.dispatchEvent(new Event('input'));
+  check(skills.textContent.includes('侦查') && !skills.textContent.includes('攀爬'), 'skill search');
+
+  click('世界树');
+  const memo = root.querySelector('.iv-list textarea');
+  memo.value = '编辑中的备忘';
+  memo.dispatchEvent(new Event('input', {bubbles: true}));
+  const intact = () => !root.hidden && root.classList.contains('iv-wide') &&
+    root.classList.contains('iv-open') && memo.isConnected && memo.value === '编辑中的备忘';
+  const seats = (ids, revision = room.kp_revision + 1) =>
+    listeners.kp_changed({room_id: 'r', active_kp_ids: ids, kp_revision: revision});
+  const render = () => window.dispatchEvent(new CustomEvent('trpg:room-members-rendered', {detail: {room}}));
+  const sync = () => { room.kp_revision++; render(); };
+  listeners.kp_changed({room_id: 'elsewhere', active_kp_ids: []});
+  check(intact(), 'room scope');
+  seats([2, 3]);
+  sync();
+  await tick();
+  check(intact(), 'approval keeps editor');
+  me.kp_seat = 'assistant';
+  seats(['2', '3']);
+  sync();
+  await tick();
+  check(intact(), 'transfer keeps editor');
+  const canEnd = () => [...root.querySelectorAll('button')].some(b => b.textContent.includes('标记结局') && !b.hidden);
+  check(!canEnd(), 'demotion removes ending control');
+  me.kp_seat = 'primary';
+  seats([2]);
+  sync();
+  await tick();
+  check(intact() && canEnd(), 'promotion updates control in place');
+  seats([], room.kp_revision - 1);
+  check(intact(), 'older revocation cannot interrupt a newer seat');
+  seats([]);
+  check(root.hidden && !memo.isConnected && !root.textContent.includes('密封备忘'), 'immediate purge before room refresh');
+  const previousReads = keeperReads;
+  render();
+  await tick();
+  check(keeperReads === previousReads && !root.classList.contains('iv-keeper') &&
+        !root.textContent.includes('密封备忘'), 'stale member render cannot restore keeper data');
+  room.kp_revision += 2;
+  seats([2], room.kp_revision);
+  render();
+  await tick();
+  check(root.classList.contains('iv-keeper') && keeperReads === previousReads + 1, 'fresh grant reloads keeper data');
+  book.unmount();
+  return failures.join(', ') || 'PASS';
+})().then(value => document.querySelector('#result').textContent = value)
+    .catch(error => document.querySelector('#result').textContent = String(error.stack || error));
+</script>

@@ -2,7 +2,7 @@
 
 权限遵循项目既有分层：
 - 站点级开关/预算/生图平台/导演配置：权限节点 ``settings.general``（管理员）；
-- 房间内手动配乐/配图：房主或房间管理员（复用 ``routes.rooms._can_manage``）；
+- 房间内手动配乐/配图：真人主持时仅在席 KP，其余模式沿用房间管理权限；
 - 普通成员只读状态与图片，不触发任何高成本调用。
 
 「生图模型平台表」（``immersive.image_platforms``）是外部生图的唯一真相：
@@ -18,6 +18,7 @@ from urllib.parse import quote, urlparse
 import requests
 from flask import Blueprint, Response, current_app, request, send_file, session, stream_with_context
 
+from trpg_server import keeper_ambience, keeper_extensions as ext, room_clock, room_kp
 from trpg_server.immersive import audit, director, external_music, image_platforms
 from trpg_server.immersive.config import (
     DIRECTOR_FALLBACKS,
@@ -37,11 +38,7 @@ from trpg_server.immersive.illustration import (
     resolve_image_path,
     usage_snapshot,
 )
-from trpg_server.immersive.service import (
-    generate_illustration_now,
-    immersive_status,
-    set_music_directive,
-)
+from trpg_server.immersive.service import immersive_status
 from trpg_server.permission_config import is_role_allowed, permission_config_path
 from trpg_server.responses import error_response, success_response
 from trpg_server.routes.rooms import _can_access, _can_manage, _find_room
@@ -86,13 +83,46 @@ def _migrate_quietly() -> None:
         logger.exception("immersive image platform legacy migration failed")
 
 
-def _room_or_error(room_id):
+@bp.after_request
+def room_cache_policy(response):
+    if request.view_args and "room_id" in request.view_args:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _room_or_error(room_id, *, write=False):
     room_dir, info = _find_room(room_id)
     if not room_dir:
         return None, None, error_response("Room not found", 404, "Room not found")
-    if not _can_manage(info):
+    if not _can_access(info) or (room_kp.is_human_kp_mode(info)
+                                and request.headers.get("X-Book-User") != str(session.get("user_id"))):
         return None, None, error_response("Permission denied", 403, "Permission denied")
+    if write:
+        try:
+            keeper_ambience.authorize(info, session["user_id"], direct=True)
+        except ext.Refusal as exc:
+            return None, None, error_response(str(exc), exc.status, exc.code)
     return room_dir, info, None
+
+
+def _directive(room_id, action, success):
+    login_error = _require_login()
+    if login_error:
+        return login_error
+    room_dir, _, error = _room_or_error(room_id, write=True)
+    if error:
+        return error
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Invalid request", 400)
+    try:
+        result = keeper_ambience.execute(room_dir, dict(data, action=action), direct=True)
+    except ext.Refusal as exc:
+        return error_response(str(exc), exc.status, exc.code)
+    except Exception:
+        logger.warning("Immersive service unavailable room=%s action=%s", room_id, action)
+        return error_response("沉浸服务暂不可用，请稍后重试", 502, "ambience_failed")
+    return success_response(result, success)
 
 
 def _platform_payload(settings: dict) -> dict[str, object]:
@@ -136,6 +166,8 @@ def get_immersive_config():
         payload.update(_platform_payload(settings))
     if room_id:
         room_dir, info = _find_room(room_id)
+        if room_dir and not _can_access(info):
+            return error_response("Permission denied", 403, "Permission denied")
         if room_dir:
             rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
             payload["switches"] = resolve_room_switches(settings, rules)
@@ -350,9 +382,9 @@ def get_room_immersive_state(room_id):
     login_error = _require_login()
     if login_error:
         return login_error
-    room_dir, info = _find_room(room_id)
-    if not room_dir:
-        return error_response("Room not found", 404, "Room not found")
+    room_dir, info, error = _room_or_error(room_id)
+    if error:
+        return error
     settings = _settings()
     rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
     model_available = music_model_available(_config_dir())
@@ -369,42 +401,14 @@ def get_room_immersive_state(room_id):
     state["config"] = public_settings(settings)
     state["audio_block_options"] = audio_block_options(model_available)
     state["music_model_available"] = model_available
-    # 前端据此显示/隐藏「手动配乐」「立即配图」等高成本入口（仅房主/房间管理员）。
-    state["can_manage"] = bool(_can_manage(info))
+    can_direct = room_kp.is_room_kp(info, session["user_id"]) if room_kp.is_human_kp_mode(info) else _can_manage(info)
+    state["can_manage"] = bool(can_direct and not info.get("archived") and room_kp.ai_available(info))
     return success_response(state, "Room immersive state loaded")
 
 
 @bp.route("/api/immersive/rooms/<room_id>/music", methods=["POST"])
 def post_room_music(room_id):
-    login_error = _require_login()
-    if login_error:
-        return login_error
-    room_dir, info, error = _room_or_error(room_id)
-    if error:
-        return error
-    settings = _settings()
-    rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
-    switches = resolve_room_switches(settings, rules)
-    if not switches["music"]:
-        return error_response("Music is disabled for this room", 403, "Music disabled")
-    payload = request.get_json(silent=True) or {}
-    profile = str(payload.get("profile") or "").strip().lower() or None
-    intensity = str(payload.get("intensity") or "").strip().lower() or None
-    if profile is not None and profile not in PROFILES:
-        return error_response(f"profile must be one of {list(PROFILES)}", 400, "Invalid profile")
-    if intensity is not None and intensity not in INTENSITIES:
-        return error_response(f"intensity must be one of {list(INTENSITIES)}", 400, "Invalid intensity")
-    plan = set_music_directive(
-        room_id=str(info.get("id") or room_id),
-        room_dir=room_dir,
-        settings=settings,
-        profile=profile,
-        intensity=intensity,
-        scene=str(payload.get("scene") or "手动指令")[:48],
-        scenario_id=str(info.get("scenario_id") or ""),
-    )
-    logger.info("immersive music manual room=%s user_id=%s profile=%s intensity=%s", room_id, session.get("user_id"), plan.get("profile"), plan.get("intensity"))
-    return success_response(plan, "Music directive applied")
+    return _directive(room_id, "ambience_music", "Music directive applied")
 
 
 # ---------------------------------------------------------------- 外链曲库（P3）
@@ -448,11 +452,13 @@ def post_external_music_search(room_id):
     login_error = _require_login()
     if login_error:
         return login_error
-    room_dir, info, error = _room_or_error(room_id)
+    room_dir, info, error = _room_or_error(room_id, write=True)
     if error:
         return error
     settings = _settings()
     rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
+    if not resolve_room_switches(settings, rules)["music"]:
+        return error_response("配乐已关闭", 403, "music_disabled")
     payload = request.get_json(silent=True) or {}
     profile, intensity, scene, tags, force = _room_payload_params(payload)
     result = external_music.search_and_select(
@@ -470,12 +476,15 @@ def post_external_music_search(room_id):
         force=force,
     )
     if result.get("status") == "selected":
-        external_music.publish_selection(
-            result,
-            room_dir=room_dir,
-            room_id=str(info.get("id") or room_id),
-            settings=settings,
-        )
+        with room_clock.room_lock(room_dir):
+            _, fresh, error = _room_or_error(room_id, write=True)
+            if error:
+                return error
+            settings = _settings()
+            if (ext.version(fresh) != ext.version(info) or
+                    external_music.resolve_engine(settings, fresh.get("house_rules"))[0] != "external"):
+                return error_response("席位、分支或配置已变化", 409, "ambience_stale")
+            external_music.publish_selection(result, room_dir=room_dir, room_id=str(info["id"]), settings=settings)
     status_code = 200 if result.get("ok") else 409
     return success_response(result, "External music searched") if status_code == 200 else error_response(
         str(result.get("reason") or "No playable track"), 409, "External music unavailable"
@@ -589,45 +598,7 @@ def get_external_music_audio(room_id, track_key):
 
 @bp.route("/api/immersive/rooms/<room_id>/illustration", methods=["POST"])
 def post_room_illustration(room_id):
-    login_error = _require_login()
-    if login_error:
-        return login_error
-    room_dir, info, error = _room_or_error(room_id)
-    if error:
-        return error
-    settings = _settings()
-    rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
-    switches = resolve_room_switches(settings, rules)
-    if not switches["illustration"]:
-        return error_response("Illustration is disabled for this room", 403, "Illustration disabled")
-    payload = request.get_json(silent=True) or {}
-    profile = str(payload.get("profile") or settings.get("music_default_profile") or "daily")
-    intensity = str(payload.get("intensity") or settings.get("music_default_intensity") or "medium")
-    if profile not in PROFILES:
-        profile = "daily"
-    if intensity not in INTENSITIES:
-        intensity = "medium"
-    scene = str(payload.get("scene") or "手动场景")[:120]
-    turn_raw = payload.get("turn")
-    turn_index = turn_raw if isinstance(turn_raw, int) else 0
-    result = generate_illustration_now(
-        room_id=str(info.get("id") or room_id),
-        room_dir=room_dir,
-        settings=settings,
-        scene=scene,
-        profile=profile,
-        intensity=intensity,
-        turn_index=turn_index,
-        force=True,
-        config_dir=_config_dir(),
-        scenario_id=str(info.get("scenario_id") or ""),
-        house_rules=info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {},
-    )
-    logger.info(
-        "immersive illustration manual room=%s user_id=%s provider=%s degraded=%s",
-        room_id, session.get("user_id"), result.get("provider"), result.get("degraded"),
-    )
-    return success_response(result, "Illustration generated")
+    return _directive(room_id, "ambience_illustration", "Illustration generated")
 
 
 @bp.route("/api/immersive/rooms/<room_id>/illustration/download", methods=["GET"])
@@ -723,9 +694,9 @@ def get_room_history(room_id):
     login_error = _require_login()
     if login_error:
         return login_error
-    room_dir, info = _find_room(room_id)
-    if not room_dir:
-        return error_response("Room not found", 404, "Room not found")
+    room_dir, info, error = _room_or_error(room_id)
+    if error:
+        return error
     settings = _settings()
     rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
     state = immersive_status(

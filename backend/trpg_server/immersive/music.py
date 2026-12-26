@@ -186,6 +186,13 @@ def current_payload(room_dir: Path | None, room_id: str = "") -> dict[str, Any] 
     return result
 
 
+def set_ambient(room_dir: Path, plan: dict[str, Any]) -> None:
+    """Replace only the ambient layer. Leave the score, section and shared playhead intact."""
+    state = load_state(room_dir)
+    state["ambient_plan"] = plan
+    _save_state(room_dir, state)
+
+
 def plan_music(
     *,
     room_dir: Path | None,
@@ -294,6 +301,7 @@ def plan_music(
     score = director_score or auto_score
 
     new_state = dict(state)
+    new_state.pop("ambient_plan", None)
     new_state.update(
         {
             "profile": current_profile,

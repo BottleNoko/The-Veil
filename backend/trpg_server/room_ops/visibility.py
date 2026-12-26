@@ -12,18 +12,12 @@ from typing import Any, Mapping
 from flask import session
 
 from trpg_server.props import policy as props_policy
-from trpg_server.room_ops.access import _find_member, _is_elevated, _room_permission
-from trpg_server.room_ops.constants import ROOM_ROLE_ADMIN, ROOM_ROLE_OWNER
 from trpg_server.room_ops.storage import _read_messages
 
 
 def viewer_is_kp(info: Mapping[str, Any] | None, viewer_id: Any = None) -> bool:
-    """站点管理员，或该房间的房主/房管，视为 KP 视角。"""
-    if _is_elevated():
-        return True
-    uid = session.get("user_id") if viewer_id is None else viewer_id
-    member = _find_member(info or {}, user_id=uid, active_only=True)
-    return _room_permission(member, info or {}) in {ROOM_ROLE_OWNER, ROOM_ROLE_ADMIN}
+    from trpg_server.room_kp import is_room_kp
+    return is_room_kp(info or {}, session.get("user_id") if viewer_id is None else viewer_id)
 
 
 def visible_messages(
@@ -53,6 +47,9 @@ def filter_payload_messages(
     """
     if not isinstance(payload, Mapping):
         return payload
+    payload = {k:v for k,v in payload.items()
+               if k not in ("state", "kp_history", "keeper_extensions", "kp_whispers", "kp_copilot",
+                            "kp_bookkeeper", "keeper_suggestions", "suggestions_epoch")}
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return dict(payload)

@@ -144,29 +144,20 @@ def _font_state(settings: Mapping[str, Any]) -> tuple[bool, str | None]:
 
 def _permission_state(info: Mapping[str, Any], settings: Mapping[str, Any]) -> tuple[bool, str | None]:
     """返回 ``(can_export, reason)``；调用方已确认用户可进入房间。"""
-    if _is_elevated():
-        return True, None
-    member = _find_member(info, user_id=session.get("user_id"), active_only=True)
-    role = _room_permission(member, info)
-    if role in {ROOM_ROLE_OWNER, ROOM_ROLE_ADMIN}:
-        return True, None
-    if _as_bool(settings.get("members_can_export"), True):
+    if viewer_is_kp(info) or _as_bool(settings.get("members_can_export"), True):
         return True, None
     return False, "members_disabled"
 
 
 def _can_use_job(info: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
-    """导出产物只对发起人可见；房主/管理员可查看房间内全部任务。
+    """KP 可查看全部任务，普通发起人只可读取自己以玩家视角创建的任务。
 
     导出文档按发起人的道具可见性生成，若允许任意成员按 export_id 下载，
     就等于把发起人视角里的定向道具卡转交给了别人（B2）。
     """
-    if _is_elevated():
+    if viewer_is_kp(info):
         return True
-    member = _find_member(info, user_id=session.get("user_id"), active_only=True)
-    if _room_permission(member, info) in {ROOM_ROLE_OWNER, ROOM_ROLE_ADMIN}:
-        return True
-    return str(job.get("creator_id") or "") == str(session.get("user_id"))
+    return not job.get("keeper_view") and str(job.get("creator_id") or "") == str(session.get("user_id"))
 
 
 def _load_room(room_id: str):
@@ -271,7 +262,7 @@ def create_room_log_export(room_id):
 
     store = get_store()
     store.cleanup(int(settings.get("keep_exports_days") or 0))
-    job = store.create(room_id, options, session.get("user_id"))
+    job = store.create(room_id, options, session.get("user_id"), keeper_view=viewer_is_kp(info))
     store.start(
         current_app._get_current_object(),
         room_dir,

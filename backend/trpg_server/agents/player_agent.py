@@ -99,6 +99,7 @@ def _card_summary(member: dict[str, Any]) -> str:
 
 
 def _room_context(room_dir, info: dict[str, Any], member: dict[str, Any]) -> str:
+    from trpg_server.room_kp import is_human_kp_mode, public_dialogue, sealed_message
     messages = read_json(room_dir / "messages.json", default=[])
     messages = messages if isinstance(messages, list) else []
     recent = []
@@ -107,7 +108,8 @@ def _room_context(room_dir, info: dict[str, Any], member: dict[str, Any]) -> str
             continue
         msg_type = str(message.get("type") or "")
         # 定向道具卡只对收件人可见，AI 玩家回合不读取，避免跨角色泄露。
-        if msg_type == "prop":
+        if msg_type == "prop" or sealed_message(message) or (
+                is_human_kp_mode(info) and not public_dialogue(message)):
             continue
         content = str(message.get("content") or "").strip()
         if not content:
@@ -117,6 +119,8 @@ def _room_context(room_dir, info: dict[str, Any], member: dict[str, Any]) -> str
     others = []
     for row in info.get("members") or []:
         if not isinstance(row, dict) or row.get("is_active") is False:
+            continue
+        if row.get("kp_seat") or row.get("kp_suspended") or row.get("status") == "removed":
             continue
         if str(row.get("user_id")) == str(member.get("user_id")):
             continue
@@ -253,8 +257,6 @@ def run_player_turn(
             "user_name": str(member.get("username") or ""),
             "allow_checks": True,
             "no_dedupe_tools": [
-                "check.roll_room_check",
-                "dice.roll_coc_check",
                 "san.roll_sanity_check",
                 "sanity.roll_sanity_check",
                 "dice.roll",

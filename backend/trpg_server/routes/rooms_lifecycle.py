@@ -209,6 +209,9 @@ def create_room():
         "created_at": now,
         "updated_at": now,
     }
+    from trpg_server import room_kp
+    info.update(kp_control=room_kp.kp_control_of(info), kp_requests=[])
+
     if scenario_id is not None:
         # manual 下剧本只作玩家自查资料，不驱动任何 AI 能力。
         info["scenario_id"] = scenario_id
@@ -248,7 +251,11 @@ def create_room():
     with card_binding_lock():
         conflict = _find_card_conflict(member.get("character_card"))
         if not conflict:
-            _write_room(room_dir, info)
+            from trpg_server.room_clock import room_lock
+            with room_lock(room_dir):
+                if data.get("claim_kp") is True:
+                    room_kp.grant(room_dir, info, member)
+                _write_room(room_dir, info)
     if conflict:
         return _card_in_use_response(conflict)
     _write_messages(room_dir, [])
@@ -270,7 +277,7 @@ def create_room():
     data = _room_summary(info)
     data["messages"] = []
     data["usage"] = load_room_usage(room_dir, str(room_id))
-    if info.get("ai_kp_enabled", True) and room_mode != "manual":
+    if room_kp.kp_control_of(info) == "ai":
         from trpg_server.agents.fish import prepare_room
         prepare_room()
     return success_response(data, "Room created successfully", 201)
@@ -917,6 +924,13 @@ def archive_room(room_id):
     room_dir, info = _find_room(room_id)
     if not room_dir:
         return error_response("Room not found", 404, "Room not found")
+    # Serialize the final card write and snapshot with in-flight keeper rulings.
+    from trpg_server.room_clock import room_lock
+    with room_lock(room_dir):
+        return _archive_locked(room_id, room_dir, _read_room(room_dir))
+
+
+def _archive_locked(room_id, room_dir, info):
     if not _can_manage(info):
         return _denied(room_id)
     if info.get("archived"):
@@ -976,6 +990,19 @@ def get_room_archive(room_id):
         return error_response("Room archive not found", 404, "Room archive not found")
     if not _archive_visible(archive):
         return _denied(room_id)
+    from trpg_server.room_ops.visibility import filter_payload_messages, viewer_is_kp
+    from trpg_server.room_log import filter_room_log_for_viewer
+    _, current = _find_room(room_id)
+    viewer = current or archive
+    archive = filter_payload_messages(archive, viewer)
+    if not viewer_is_kp(viewer):
+        if isinstance(archive.get("console_log"), list):
+            archive["console_log"] = filter_room_log_for_viewer(archive["console_log"], is_dm=False)
+        elif isinstance(archive.get("console_log"), dict):
+            log = archive["console_log"]
+            log["entries"] = filter_room_log_for_viewer(log.get("entries", []), is_dm=False)
+        if archive.get("kp_control") == "human_assisted":
+            archive.pop("ai_history", None)
     if isinstance(archive.get("ai_history"), list):
         # Private map observations stay in the server-side archive, including on
         # completed campaigns. Keep the player-facing transcript unchanged.

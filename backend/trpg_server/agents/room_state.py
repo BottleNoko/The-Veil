@@ -61,6 +61,15 @@ def load_room_state(room_dir: Path) -> dict[str, Any]:
     return _normalize_state(read_json(_state_path(room_dir), default={}))
 
 
+def node_state(room_dir: Path) -> dict[str, Any]:
+    """A rewind never copies, restores or resurrects private collaboration data."""
+    state = read_json(_state_path(room_dir), default={})
+    if not isinstance(state, dict):
+        return {}
+    state.pop("keeper_extensions", None)
+    return state
+
+
 def save_room_state(room_dir: Path, state: dict[str, Any]) -> dict[str, Any]:
     """整份写入房间状态；写锁与其他房间状态写入共用 ``room_lock``。
 

@@ -73,6 +73,12 @@ def execute_social_check(arguments: dict[str, Any], context: Any) -> dict[str, A
     target_skill = arguments.get("target_skill")
     try:
         member = _member(info, arguments, context)
+        guard = getattr(context, "tool_state", {}).get("scene_check_guard")
+        if callable(guard):
+            blocked = guard({"player_name": member.get("username") or arguments.get("player_name"),
+                             "name": arguments.get("name")})
+            if blocked:
+                return {"ok": False, "error": blocked}
         result = room_rules.roll_social_check(
             context.room_dir,
             info,

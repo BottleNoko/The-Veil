@@ -164,4 +164,4 @@ def guard_recollection(text, bundle, state):
 
 def asks_for_progress(text):
     # An identical "what happens next?" must advance from the latest turn, never replay an old answer.
-    return bool(re.search(r"接下来|然后呢|然后发生|继续|推进剧情|快进|等到|现在是几|现在在哪|剧情到|剧情在", text))
+    return bool(re.search(r"接下来|然后呢|然后发生|继续|推进剧情|过剧情|推进结局|进行结局|快进|等到|现在是几|现在在哪|剧情到|剧情在", text))

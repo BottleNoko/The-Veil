@@ -1,0 +1,195 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'">
+<link rel="stylesheet" href="book.css">
+<div id="chatComposer" style="position:fixed;bottom:16px;right:10px;width:90vw">
+ <select id="keeperVoice"><option value="narrator">KP 旁白</option><option value="npc">NPC</option></select>
+ <textarea id="chatInput"></textarea><button id="sendButton">发送</button>
+ <button id="diceRollButton" hidden>投掷</button>
+</div>
+<div id="propEditorModal" hidden>
+ <details><summary>起草</summary><textarea id="propDraftClues"></textarea><button id="propDraftRun">生成</button></details>
+ <div id="propEditorFields"></div><input id="propEditorTitle">
+</div>
+<div id="combatPanel" hidden><div id="combatOrder"></div><div id="combatLog"></div><div id="combatActions"></div></div>
+<output id="result">pending</output>
+<script>
+const LATEX_SANITIZE_ATTRS = [], DiceDegradation = {effectiveLevel: () => 'text'};
+function diceWatchTheme() {}
+</script>
+<script src="chat.js"></script>
+<script src="rooms.js"></script>
+<script src="diceTable.js"></script>
+<script src="combat.js"></script>
+<script src="prop-editor.js"></script>
+<script src="book.js"></script>
+<script>
+(async () => {
+ const failures=[],writes=[],outs=[],listeners={},doc={notes:[],clues:[],drafts:{}};
+ const check=(ok,label)=>{if(!ok)failures.push(label)};
+ const tick=()=>new Promise(resolve=>setTimeout(resolve,22));
+ const $=sel=>document.querySelector(sel);
+ const root=()=>$('#ivbook');
+ const click=(label,box=root())=>{
+   const b=[...box.querySelectorAll('button')].find(b=>b.textContent===label);
+   if(!b||b.disabled)throw Error('missing button '+label);
+   for(let d=b.closest('details');d;d=d.parentElement.closest('details'))d.open=true;
+   b.click();
+ };
+ const field=(label,box=root())=>[...box.querySelectorAll('label')].find(n=>n.firstElementChild.textContent===label)
+       ?.querySelector('input,textarea,select');
+ const fill=(node,value)=>{node.value=value;node.dispatchEvent(new Event('input',{bubbles:true}))};
+ const last=()=>writes.at(-1);
+ const body='仅参谋可见 <b>草稿</b>', secret='递纸条密语', privateNote='秘密备忘';
+ const silent=()=>!outs.some(([url])=>url.endsWith('/messages')||url==='/api/chat');
+ const members=[{user_id:2,kp_seat:'assistant'}, {user_id:3,kp_seat:'primary'},
+   {user_id:4,character_card:{id:'4',name:'米亚'}}, {user_id:5,control_mode:'ai',character_card:{id:'5',name:'艾伦'}}];
+ const room=window.currentRoom={id:'r',kp_control:'human_assisted',kp_revision:1,dialogue_epoch:1,members};
+ window.currentUser={user_id:2};
+ const battle={active:true,id:'c',round:1,turn:0,current:'陌生人',npc_turn:true,weapons:[{name:'手枪'}],
+  order:[{name:'陌生人',hp:27,max_hp:27,dex:85,status:'active'},{name:'米亚',is_player:true,hp:10,max_hp:10,dex:60,status:'active'}]};
+ const ext={advisor:[],notes:[],whispers:[{uid:'4',sender:'米亚',card:'4',can_reply:true,seen_by_kp:0,
+  created:'2026-12-27T12:00',body:secret,id:'w'}],bag_requests:[{message_id:'m1',content:'【背包】使用',sender:'米亚'},
+    {message_id:'m2',content:'【背包】消耗',sender:'米亚'}],ai_enabled:true};
+ const snapshot={extensions:ext,npcs:[{id:'n',title:'不公开的真名',state:{public_name:'陌生人'}}],
+  world:{nodes:[],clocks:{},flags:{}},assets:{clues:[],props:[],objects:[],materials:[]},
+  players:members.slice(2).reverse().map(m=>({user_id:String(m.user_id),card:m.character_card,controlled:m.control_mode==='ai',clues:[],intel:[]}))};
+ const author={id:'note',author_id:'2',author_name:'KP',created_at:'2026-12-27T12:00'};
+ let own=[],resolveDraft,drafts=0,resolveCombat,queued=false;
+ window.alert=t=>failures.push('alert '+t);
+ window.confirm=()=>true;
+ window.io=()=>({on(k,fn){listeners[k]=fn}, emit(){}});
+ window.readingPanel={schedule(){},changed(){}};
+ window.refreshCurrentRoomMembers=()=>{};
+ window.refreshRoomUsage=()=>{};
+ window.showNotification=()=>{};
+ window.bootstrap={Modal:class{
+   constructor(el){this.el=el}
+   show(){this.el.hidden=false}
+   hide(){this.el.hidden=true;this.el.dispatchEvent(new Event('hidden.bs.modal'))}
+ }};
+ window.TrpgPropApi={templates:async()=>[{id:'a',name:'纸片',fields:[{key:'body',label:'正文'}]}],
+  draft:()=>{drafts++;return new Promise(r=>resolveDraft=r)}};
+ window.TrpgApi={
+   get:async(url,opts)=>{
+    if(!url.endsWith('/combat'))return {success:true,data:[]};
+    check(opts.headers['X-Book-User']===String(currentUser.user_id),'combat header');
+    if(queued)return new Promise(r=>{resolveCombat=r;queued=false});
+    return {success:true,data:members[0].kp_seat?battle:{active:false}};
+   },
+   post:async(...args)=>{outs.push(args);return {success:true,data:{summary:'侦查成功',roll:12}}}
+ };
+ window.fetch=async(url,options)=>{
+   const kp=url.includes('/keeper/');
+   const res=v=>({ok:true,json:async()=>structuredClone(v)});
+   check(options.cache==='no-store'&&options.headers['X-Book-User']===String(currentUser.user_id),'book guard');
+   if(!options.body)return res(kp?snapshot:{doc,rev:0,shared:[],whispers:own});
+   const data=JSON.parse(options.body);writes.push(data);
+   switch(data.action||data.op){
+    case 'advisor':ext.advisor.push({...author,question:data.question,answer:body});break;
+    case 'clear_advisor':ext.advisor=[];break;
+    case 'read_whisper':ext.whispers[0].seen_by_kp=1;break;
+    case 'note':ext.notes.push({...author,text:data.text});break;
+    case 'delete_note':ext.notes=[];break;
+    case 'combat_start':ext.combat=battle;break;
+    case 'combat_end':ext.combat=null;break;
+    case 'bag_approve':case 'bag_reject':ext.bag_requests.shift();break;
+    case 'send-kp-note':own=[{body:data.body,created:'2026-12-27T12:00',seen_by_kp:0}];break;
+   }
+   return res({ok:true});
+ };
+ initWebSocket();
+ const book=window.TrpgAppPlugins['investigator-book'].mountBook();
+ await tick();
+ await triggerAiControlledTeammates();
+ check(!outs.length,'never auto-activate');
+ click('守密人手册');
+ click('AI 辅助');
+ check(root().querySelector('[data-unread="1"]')&&root().textContent.includes(secret),'unread');
+ const pane=$('#ivbook .iv-pane').getBoundingClientRect();
+ check(pane.width<=innerWidth+1&&pane.left>=-1,'fits viewport '+innerWidth);
+ check(innerWidth>700||$('#ivbook .iv-width').offsetWidth===0,'mobile toggle');
+ click('检定建议');
+ check(field('向参谋提问').value.includes('难度')&&!writes.length,'no automatic request');
+ click('私下提问'); await tick();
+ check(last().action==='advisor'&&last().rules&&root().textContent.includes(body)&&!$('.iv-advice p b'),'escaped advice');
+ click('转密函');await tick();
+ check(field('私人观察').value===body&&writes.length===1,'draft only');
+ click('放弃草稿');click('AI 辅助');click('标记已读');await tick();
+ check(!root().querySelector('[data-unread]')&&last().id==='w','read');
+ click('回复密函');await tick();
+ check(field('收件人').value==='4'&&!field('私人观察').value,'recipient');
+ fill(field('私人观察'),'只回给米亚');click('密封发出');await tick();
+ check(last().action==='intel'&&last().recipient_card==='4'&&last().user_id==='4','sealed reply');
+ click('AI 辅助');fill(field('共享备忘'),privateNote);click('发送悄悄话');await tick();
+ check(root().textContent.includes(privateNote)&&last().action==='note','note');
+ click('删除留言');await tick();
+ check(!root().textContent.includes(privateNote)&&last().action==='delete_note','own delete');
+ click('玩家信息');
+ const roll=field('技能或属性').closest('details');
+ fill(field('技能或属性'),'侦查');fill(field('难度',roll),'hard');fill(field('奖惩骰'),'-2');click('推送骰桌');await tick();
+ check(last().action==='request_check'&&last().user_id==='4'&&last().bonus_dice===-2&&last().difficulty==='hard','check');
+ click('让 TA 行动一轮');await tick();
+ check(outs.length===1&&outs[0][0]==='/api/rooms/r/members/5/ai-act'&&outs[0][2].headers['X-Book-User']==='2','manual turn');
+ click('线索道具');click('批准结算');await tick();
+ check(last().action==='bag_approve'&&last().message_id==='m1','approve');
+ click('驳回');await tick();check(last().action==='bag_reject'&&last().message_id==='m2','reject');
+ click('NPC 信息');click('设为参战 NPC');
+ check(field('NPC 公开称呼').value==='陌生人','mask true name');
+ fill(field('DEX'),'85');click('开始战斗');await tick();
+ check(last().action==='combat_start'&&last().npcs[0].dex===85&&last().player_ids.includes('4'),'start');
+ click('世界树');fill(field('NPC 公开称呼'),'援军');click('拉入战斗');await tick();
+ check(last().action==='combat_add'&&last().npc.name==='援军','join');
+ click('射击');await tick();
+ check(last().action==='combat_act'&&last().actor==='陌生人'&&last().target==='米亚'&&last().weapon==='手枪','npc shoots');
+ click('下一回合');await tick();check(last().action==='combat_next'&&last().id==='c','next');
+ click('结束战斗');await tick();check(last().action==='combat_end','end');
+ click('AI 辅助');click('填入聊天框');
+ check($('#chatInput').value===body&&silent(),'chat draft never published');
+ click('守密人手册');click('去道具工坊');await tick();
+ check($('#propDraftClues').value===body&&!$('#propEditorModal').hidden&&drafts===0,'prop draft only');
+ $('#propDraftRun').click();await tick();
+ check(drafts===1,'explicit prop generation');
+ check($('#combatOrder').textContent.includes('27/27'),'keeper combat projection');
+ queued=true;TrpgCombat.refresh();
+ members[0].kp_seat=null;
+ listeners.kp_changed({room_id:'r',kp_revision:2,active_kp_ids:['3']});
+ check(!$('#chatInput').value&&!$('#propDraftClues').value&&$('#propEditorModal').hidden&&root().hidden,'sync purge');
+ resolveDraft({title:body,fields:{body}});resolveCombat({success:true,data:battle});
+ await tick();
+ check(!$('#propEditorTitle').value&&!$('#propEditorFields').children.length&&!$('#combatOrder').textContent,'late responses discarded');
+ room.kp_revision=2;
+ const switchUser=id=>{window.currentUser={user_id:id};window.dispatchEvent(new CustomEvent('trpg:user-changed'))};
+ switchUser(4);await tick();
+ TrpgDiceTable.init();await tick();
+ const request={room_id:'r',request_id:'k1',tool_name:'keeper.check',state:'pending',
+   roller:{user_id:'4',username:'米亚'},plan:{mode:'percentile',check:{name:'侦查',target:60}},physics:false};
+ listeners.player_dice_request(request);
+ check(!$('#diceRollButton').hidden,'requested player sees button');
+ await TrpgDiceTable.handleRollCommand('roll');
+ check(outs.at(-2)[0].endsWith('/k1/roll')&&outs.at(-1)[0].endsWith('/k1/complete')&&$('#diceRollButton').hidden,'/roll completion');
+ listeners.player_dice_request({...request,request_id:'k2',physics:true});
+ $('#diceRollButton').click();await tick();
+ check(outs.at(-1)[0].endsWith('/k2/faces')&&outs.at(-1)[1].fallback,'text table uses fallback without a 3D renderer');
+ click('调查员手册');click('笔记');
+ fill($('.iv-slips textarea'),secret);click('递交纸条');await tick();
+ check(last().op==='send-kp-note'&&last().body===secret&&$('.iv-slips').textContent.includes(secret),'sent slip');
+ own[0].seen_by_kp=1;listeners.book_changed({room_id:'r'});await tick();
+ check($('.iv-slips').textContent.includes('KP 已读'),'receipt');
+ fill($('.iv-slips textarea'),'新分支不保留这张草稿');
+ own=[];room.dialogue_epoch++;window.dispatchEvent(new CustomEvent('trpg:room-meta'));await tick();
+ check(!$('.iv-slips textarea').value&&!root().textContent.includes(secret),'epoch reset');
+ switchUser(3);await tick();click('守密人手册');click('AI 辅助');click('清空问答');await tick();
+ check(last().action==='clear_advisor'&&!root().textContent.includes(body),'clear history');
+ ext.ai_enabled=false;listeners.keeper_changed({room_id:'r'});await tick();
+ check(!field('向参谋提问')&&root().textContent.includes('已关闭 AI'),'manual');
+ switchUser(4);await tick();
+ check(!root().textContent.includes(secret)&&!root().classList.contains('iv-keeper'),'account boundary');
+ check(writes.every(d=>!['save','share'].includes(d.op))&&silent(),'no book or public writes');
+ check(![body,privateNote,secret,'米亚','不公开的真名'].some(t=>JSON.stringify(localStorage).includes(t)),'no private browser cache');
+ book.unmount();
+ return failures.join(', ')||'PASS';
+})().then(value=>document.querySelector('#result').textContent=value)
+   .catch(error=>document.querySelector('#result').textContent=String(error.stack||error));
+</script>

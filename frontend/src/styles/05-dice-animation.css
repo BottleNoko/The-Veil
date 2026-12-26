@@ -189,6 +189,17 @@
     opacity: 0.9;
 }
 
+.dice-inline-reason,
+#pendingDiceReason {
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+}
+
+.dice-inline-reason { padding: 4px 14px 10px; }
+#pendingDiceReason { margin-bottom: 8px; }
+
 /* 骰桌区域贴边铺满，避免桌面四周出现一圈非桌面的留白/描边 */
 .dice-inline-surface {
     position: relative;

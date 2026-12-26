@@ -20,6 +20,7 @@
 .combat-panel-head {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     justify-content: space-between;
     gap: 12px;
     padding: 10px 14px;
@@ -75,10 +76,12 @@
 
 .combat-panel-body {
     display: grid;
-    grid-template-columns: minmax(180px, 220px) minmax(0, 1fr);
+    grid-template-columns: minmax(158px, 35%) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     gap: 12px;
     padding: 12px 14px;
-    max-height: 336px;
+    max-height: min(336px, 43dvh);
+    overflow: auto;
 }
 
 .combat-panel-body[hidden] {
@@ -87,6 +90,9 @@
 
 .combat-order {
     display: flex;
+    min-height: 0;
+    min-width: 0;
+    overscroll-behavior: contain;
     flex-direction: column;
     gap: 6px;
     overflow-y: auto;
@@ -94,6 +100,8 @@
 }
 
 .combat-order-row {
+    flex: none;
+    min-width: 0;
     padding: 8px 10px;
     border: 1px solid var(--border-subtle);
     border-radius: 10px;
@@ -117,10 +125,55 @@
     font-size: 0.86rem;
     font-weight: 600;
     color: var(--color-text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+    white-space: normal;
 }
+
+.combat-rank {
+    margin-right: .55em;
+    font-size: .75rem;
+    color: var(--color-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.combat-roster-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    font-size: .81rem;
+    background: var(--color-panel-muted);
+    color: var(--color-text);
+    padding: 5px 10px;
+    cursor: pointer;
+}
+
+.combat-roster-button:hover { border-color: var(--color-primary); }
+#combatRoster {
+    width: min(680px, 94vw);
+    max-width: none;
+    max-height: 84dvh;
+    padding: 0;
+    color: var(--color-text);
+    background: var(--color-bg, #151b21);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    margin: auto;
+}
+#combatRoster[open] { display: flex; flex-direction: column; }
+#combatRoster::backdrop { background: rgba(0, 0, 0, .56); }
+#combatRosterList {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 8px;
+    padding: 12px;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+#combatRosterList .combat-order-row { min-width: 0; }
 
 .combat-order-row.is-player .combat-order-name {
     color: var(--color-primary);
@@ -189,6 +242,9 @@
 
 .combat-main {
     display: flex;
+    min-height: 0;
+    overflow: auto;
+    overflow-wrap: anywhere;
     flex-direction: column;
     gap: 8px;
     min-width: 0;
@@ -818,18 +874,25 @@ body.theme-coc .world-override-sigil-layer--inner {
 }
 
 @media (max-width: 860px) {
+    .combat-panel-kicker { display: none; }
+    .combat-panel-head { gap: 6px; padding: 6px 9px; }
     .combat-panel-body {
-        grid-template-columns: 1fr;
-        max-height: 420px;
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto auto;
+        overflow-y: auto;
+        max-height: min(420px, 44dvh);
     }
 
     .combat-order {
         flex-direction: row;
+        align-items: flex-start;
         overflow-x: auto;
-        overflow-y: hidden;
+        max-height: 18dvh;
+        overscroll-behavior-y: auto;
     }
 
     .combat-order-row {
-        min-width: 152px;
+        flex-basis: 158px;
     }
+    .combat-main { overflow: visible; }
 }

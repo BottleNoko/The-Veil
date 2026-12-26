@@ -63,7 +63,7 @@ interface ImmersiveDirectorMeta {
 }
 
 interface ImmersiveMusicPlan {
-    kind?: "music";
+    kind?: "music" | "ambient";
     room_id?: string;
     profile: ImmersiveProfile;
     intensity: ImmersiveIntensity;
@@ -316,6 +316,7 @@ interface ImmersiveRoomState {
     audio_blocks?: ImmersiveAudioBlocksState;
     audio_block_options?: ImmersiveAudioBlockOption[];
     ambient_audio?: boolean;
+    ambient_plan?: ImmersiveMusicPlan | null;
     music_model_available?: boolean;
     illustration_trigger?: "off" | "important" | "turn_interval" | "frequent";
 }

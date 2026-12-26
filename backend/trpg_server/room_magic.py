@@ -139,19 +139,9 @@ def learn_spell(
 
 
 def _apply_hp(room_dir: Any, info: dict[str, Any], member: dict[str, Any], delta: Any) -> dict[str, int]:
-    card = room_rules.member_card(member)
-    state = member.setdefault("character_state", {})
-    derived = room_rules.derive_card(card)
-    max_hp = _as_int(state.get("max_hp") or derived.get("maxHp") or card.get("maxHp"), 1) or 1
-    before = _as_int(state.get("current_hp", card.get("currentHp")), max_hp)
-    after = max(0, min(max_hp, before + _as_int(delta)))
-    state["max_hp"] = max_hp
-    state["current_hp"] = after
-    state["pending_persist"] = True
-    card["currentHp"] = after
-    card["current_hp"] = after
+    result = room_rules.adjust_member_hp(member, delta)
     room_rules.save_room_info(room_dir, info)
-    return {"before": before, "after": after, "delta": after - before}
+    return result
 
 
 def _apply_mp(room_dir: Any, info: dict[str, Any], member: dict[str, Any], delta: Any) -> dict[str, int]:

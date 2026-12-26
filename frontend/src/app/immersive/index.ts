@@ -468,11 +468,13 @@ namespace TrpgImmersiveModule {
 
     async function loadState(roomId: string): Promise<void> {
         loadingRoomId = roomId;
+        const uid = String(window.currentUser?.user_id || "");
         try {
             const response = await TrpgApi.get<ApiResponse<ImmersiveRoomState>>(
                 `/api/immersive/rooms/${encodeURIComponent(roomId)}/state`,
+                { headers: { "X-Book-User": uid } },
             );
-            if (loadingRoomId !== roomId) return;
+            if (loadingRoomId !== roomId || uid !== String(window.currentUser?.user_id || "")) return;
             const state = response.success ? response.data || null : null;
             lastState = state;
             applyAmbientAvailability(state);
@@ -490,6 +492,7 @@ namespace TrpgImmersiveModule {
             }
             TrpgImmersiveIllustrationModule.applyState(state);
             applyMusicSource(resolveMusicSource(state), state);
+            if (state.ambient_plan) onMusicEvent(state.ambient_plan);
         } catch (error) {
             console.warn("读取沉浸状态失败，配乐与配图保持静默", error);
         }
@@ -537,6 +540,10 @@ namespace TrpgImmersiveModule {
         const roomId = roomIdOf(currentRoom);
         if (!roomId) return;
         if (plan.room_id && String(plan.room_id) !== roomId) return;
+        if (plan.kind === "ambient") {
+            if (ambientAllowed) window.TrpgImmersiveAmbient?.apply(plan);
+            return;
+        }
         const music = window.TrpgImmersiveMusic;
         const bgm = window.TrpgBgm;
         const source = resolveMusicSource(lastState);

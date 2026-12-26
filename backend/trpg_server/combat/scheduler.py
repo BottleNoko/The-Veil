@@ -216,7 +216,11 @@ class TurnScheduler:
         events.extend(self.end_turn(combat))
 
         index = turn
-        for _ in range(len(order)):
+        # A keeper can have an NPC forfeit its next turn once. Allow a full lap
+        # when every remaining candidate forfeits, without looping on incapacitated actors.
+        skipped = sum(bool(row.get("kp_skip_next")) for row in combat.get("combatants", {}).values()
+                      if isinstance(row, dict))
+        for _ in range(len(order) * (2 if skipped else 1)):
             index += 1
             if index >= len(order):
                 index = 0
@@ -228,6 +232,11 @@ class TurnScheduler:
             if isinstance(party, dict) and not self.ruleset.is_incapacitated(party):
                 combat["turn"] = index
                 events.extend(self.start_turn(combat))
+                if party.pop("kp_skip_next", False):
+                    events.append(f"{candidate} 跳过本回合。")
+                    party["actions_remaining"] = 0
+                    events.extend(self.end_turn(combat))
+                    continue
                 return events
 
         # 全场都无法行动：停在当前位，交给调用方结束战斗。

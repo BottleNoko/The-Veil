@@ -32,6 +32,8 @@ _ADDRESS = re.compile(r"(?:向|跟|找|(?<![核比校])对(?!照|比|应)|和|�
                       r"\s*[,，]?\s*(?:低声|轻声|小声|大声|悄悄|继续|又|再|开口)*地?"
                       r"(?:询问|问(?!题|卷)|打听|搭话|对话|交谈|说(?!法|辞|明书))")
 _ASK_DIRECT = re.compile(r"(?:询问|追问|盘问|审问|问问|问一下|问一问|问)(?:了|一下)?[\s：:]*")
+_TELL_DIRECT = re.compile(r"^\s*(?:我(?:们)?(?:想|要|决定|继续|再|也|直接|主动)?)?"
+                          r"(?:(?:把|将)[^，。！？\n]{1,64}?)?(?:告诉|告知)(?:了)?(?!我|你|大家|所有人)")
 _NAME_LIKE = re.compile(r"^(?:老|小)[一-龥]{1,2}(?:[，：:“、\s]|$)|^[一-龥]{1,6}(?:先生|女士|小姐)")
 
 
@@ -42,7 +44,7 @@ def _npc_names(node):
 
 
 def asking_about_people(text):
-    return bool((_ASK.search(text) or "找" in text or _ADDRESS.search(text))
+    return bool((_ASK.search(text) or "找" in text or _ADDRESS.search(text) or _TELL_DIRECT.match(text))
                 and not _REMOTE.search(text) and not _RECAP.search(text))
 
 
@@ -90,7 +92,7 @@ def inquiry_guard(text, runtime, user_id, dialogue=None):
     if not runtime or _RECAP.search(text) or text.startswith("【联合行动】"):
         return None
     address = _ADDRESS.search(text)
-    direct = _ASK_DIRECT.search(text)
+    direct = _TELL_DIRECT.match(text) or _ASK_DIRECT.search(text)
     if not address and not direct:
         return None
     if _REMOTE.search(text[:(direct or address).end()]):
@@ -152,6 +154,18 @@ def inquiry_guard(text, runtime, user_id, dialogue=None):
             return "你想找的人目前还没确认在场。要先找找看吗？"
         return None
     matches = [npc for n, npc in candidates if n == size]
+    if dialogue:
+        # A generic scripted "警察" elsewhere must not hide an officer already
+        # speaking here. Two distinct local actors still need clarification.
+        from trpg_server.agents import kp_roles
+        job = kp_roles.address(target, exact)
+        if job and job[1] == size and (local := dialogue.local_job(job[0])):
+            if len(local) > 1 or any(npc.id != local[0].get("id")
+                                     and npc_presence(runtime, npc, dialogue.place, dialogue) == "present"
+                                     for npc in matches):
+                return "你指的是哪一位？请再描述一下想找的人。"
+            dialogue.selected = local[0]
+            return None
     if len(matches) != 1:
         return "你指的是哪一位？请再描述一下想找的人。"
     location = _speaker_location(runtime, user_id)
@@ -337,7 +351,7 @@ def review(text, request, history, bundle, state, verbosity, *, stationary=False
             return "还不能确认对方在场，请先确认交谈对象。", {"npc_conflict"}
         for person in runtime.bundle.nodes_of("npc"):
             for name in _npc_names(person):
-                if name not in text:
+                if name not in text or (dialogue and dialogue.speaking_as(name)):
                     continue
                 if (f"【NPC:{name}】" in text or f"【NPC：{name}】" in text or
                         re.search(r"(?:^|[。！？\n】])\s*" + re.escape(name) + r"(?:开口|回答|答道|说[道：:]|点头|走来)", text)):
@@ -348,7 +362,7 @@ def review(text, request, history, bundle, state, verbosity, *, stationary=False
         if entry.get("alive") is False or entry.get("status") in ("dead", "死亡"):
             node = bundle.node(key) if bundle else None
             name = (node.title if node else entry.get("name")) or ""
-            if name:
+            if name and not (dialogue and dialogue.speaking_as(name)):
                 dead.append(name)
     issues, lines = set(), []
     limit = _BUDGET.get(verbosity, 600)

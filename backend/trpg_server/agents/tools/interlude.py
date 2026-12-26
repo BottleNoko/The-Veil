@@ -22,6 +22,11 @@ def _require_room(context: Any):
 
 def request_interlude_tool(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
     room_dir, info = _require_room(context)
+    pending = info.get("interlude_request")
+    if (isinstance(pending, dict) and pending.get("id") and pending.get("source") == "ai"
+            and not (info.get("interlude") or {}).get("active")):
+        getattr(context, "tool_state", {})["interlude_proposed"] = True
+        return {"status": "requested", "message": "提议仍在等待房主或房间管理员确认，不再重复提交。"}
     try:
         record = request_interlude(
             room_dir,
@@ -33,6 +38,7 @@ def request_interlude_tool(arguments: dict[str, Any], context: Any) -> dict[str,
         )
     except InterludeError as exc:
         return {"error": exc.message}
+    getattr(context, "tool_state", {})["interlude_proposed"] = True
     return {
         "status": "requested",
         "message": "已登记进入幕间的提议；必须由房主或房间管理员确认后才会进入幕间。",

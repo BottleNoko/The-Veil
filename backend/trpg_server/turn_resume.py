@@ -1,4 +1,5 @@
 """In-process, session-bound replay for a single threaded-worker Flask deployment."""
+import json
 import time
 from threading import Lock
 from uuid import uuid4
@@ -14,29 +15,113 @@ _LIMIT = 128
 _UNPUBLISHED = object()
 
 
+def _discovery(result):
+    story = result.get("structured_output") or {}
+    return bool(result.get("direct_message") or result.get("direct_messages")
+                or story.get("next_scene") or story.get("triggered_files"))
+
+
+def _begin_reading(directory, info, text, **options):
+    # The reply is already durable. A missing map or a malformed old checkpoint
+    # must never turn it into a failed request and prompt a duplicate generation.
+    from trpg_server.room_ops import joint_turns
+    try:
+        joint_turns.begin_reading(directory, info, session.get("user_id"), text, **options)
+    except Exception:
+        current_app.logger.exception("Could not start multiplayer reading time")
+
+
+def pending_narration(info, request_id, content):
+    """Rebuild a deferred server reply without trusting browser text or attribution.
+
+    Called under room_lock. saved_narration consumes the same entry after append.
+    """
+    from trpg_server.room_kp import kp_control_of
+    if (not isinstance(request_id, str) or kp_control_of(info) != "ai"
+            or info.get("archived") or info.get("ai_kp_enabled") is False):
+        return None
+    key = (session.get("user_id"), session.get(SESSION_TOKEN_KEY), str(info["id"]), request_id)
+    with _lock:
+        entry = current_app.extensions.get("veil_turns", {}).get(key)
+        if not entry or not entry[5] or time.monotonic() - entry[0] > _TTL:
+            return None
+        epoch, answer, _, role, revision = entry[5]
+        if (epoch != info.get("dialogue_epoch") or revision != info.get("kp_revision", 0)
+                or content != answer):
+            return None
+        sources = entry[3]
+        result = json.loads(entry[1])
+    if sources:
+        from trpg_server.room_ops.storage import _read_messages
+        directory, _ = find_room(info["id"])
+        if not directory or not sources.quotes(_read_messages(directory)):
+            return None
+    meta = dict(aiRequestId=request_id, roleId=role, server_narration=True)
+    for dst, src in (("tokenCount", "token_count"), ("promptTokens", "prompt_tokens"),
+                     ("completionTokens", "completion_tokens"), ("cachedTokens", "cached_tokens"),
+                     ("cacheHitRate", "cache_hit_rate"), ("cacheKey", "cache_key"),
+                     ("knowledgeUsage", "knowledge_usage")):
+        if src in result:
+            meta[dst] = result[src]
+    if isinstance(result.get("voice"), dict):
+        meta.update(voice=result["voice"], voice_segments=result["voice"].get("segments", []))
+    return {"type": "kp", "content": answer, "metadata": meta}
+
+
+def saved_narration(directory, info, message):
+    """Only the matching, once-persisted answer may open a client-posted round."""
+    meta = message.get("metadata") or {}
+    request_id = meta.get("aiRequestId")
+    if not isinstance(request_id, str) or meta.get("private") or meta.get("revealed_to"):
+        return
+    key = (session.get("user_id"), session.get(SESSION_TOKEN_KEY), str(info["id"]), request_id)
+    with _lock:
+        turns = current_app.extensions.get("veil_turns", {})
+        entry = turns.get(key)
+        if not entry or not entry[5] or time.monotonic() - entry[0] > _TTL:
+            return
+        epoch, answer, options, role, revision = entry[5]
+        if epoch != info.get("dialogue_epoch") or answer != message.get("content"):
+            return
+        turns[key] = (*entry[:5], None)
+    if role == "kp":
+        _begin_reading(directory, info, answer, **options)
+
+
 def _public_reply(rid, request_id, data, sources, result, started, epoch):
     """Commit public dice and narration together, even if the POST client went offline.
 
-    Only the original successful request can enter this path. Openings, direct or
-    recipient-limited payloads and special tools retain their existing UI paths.
+    Only reader-bound scene handouts can accompany this public turn. Other
+    special payloads retain their existing UI paths.
     """
     if (not sources or not sources.answer or not result.get("success") or result.get("error")
-            or result.get("direct_message") or result.get("direct_messages")
             or data.get("prop_id") or data.get("scenario_start") or data.get("world_override")
             or (data.get("role_id") or "kp") != "kp"):
         return None
+    handouts = result.get("direct_messages") or []
+    if result.get("direct_message") and result["direct_message"] not in handouts:
+        return None
+    for msg in handouts:
+        if not isinstance(msg, dict) or msg.get("type") != "trigger" or not msg.get("content"):
+            return None
+        meta = msg.get("metadata")
+        if not isinstance(meta, dict) or meta.get("scene_handout") is not True:
+            return None
+        if meta.get("revealed_to") != [session["user_id"]]:
+            return error_response("现场资料的收件人已改变", 409)
     tools = result.get("tool_messages") or []
     for tool in tools:
         if not isinstance(tool, dict) or tool.get("type") != "dice" or not tool.get("content"):
             return None
         meta = tool.get("metadata") or {}
-        if (not isinstance(meta, dict) or meta.get("check_type") != "room"
+        if (not isinstance(meta, dict) or meta.get("check_type") not in ("room", "coc")
                 or any(k in meta for k in ("private", "revealed_to", "target_role", "prop_id"))):
             return None
 
     from trpg_server.media_defaults import normalize_avatar
     from trpg_server.room_clock import room_lock
     from trpg_server.room_mode import ai_kp_enabled
+    from trpg_server.room_ops import teams
     from trpg_server.room_ops.storage import _configured_role, _read_messages, _timestamp, _write_messages
 
     directory, _ = find_room(rid)
@@ -53,6 +138,8 @@ def _public_reply(rid, request_id, data, sources, result, started, epoch):
             return error_response("房间成员资格已变更", 403)
         if info.get("archived") or info.get("dialogue_epoch") != epoch:
             return error_response("房间已归档或回档，请确认当前记录", 409)
+        if info.get("kp_control") == "human_assisted":
+            return error_response("真人 KP 正在主持", 409, "human_kp_active")
         if not ai_kp_enabled(info):
             return error_response("房间已关闭 AI 主持人", 409)
         messages = _read_messages(directory)
@@ -68,18 +155,24 @@ def _public_reply(rid, request_id, data, sources, result, started, epoch):
             "knowledgeUsage": result.get("knowledge_usage"), "reply_quotes": quotes,
             "reply_to_name": "、".join(dict.fromkeys(q["character"] or q["sender"] for q in quotes)),
         }
+        teams.mark_message(meta, info, find_active_member(info, session.get("user_id")))
         voice = result.get("voice")
         if isinstance(voice, dict):
             meta.update(voice=voice, voice_segments=voice.get("segments", []))
         posted.append(dict(common, id=uuid4().hex, type="kp", sender_name=meta["senderName"],
                            avatar=normalize_avatar(role.get("avatar")), content=sources.answer, metadata=meta))
-        response = jsonify({**result, "posted_messages": posted})
+        for handout in handouts:
+            posted.append(dict(handout, **common, id=uuid4().hex))
+        # The browser renders posted_messages and would save direct_messages a second time.
+        response = jsonify({**result, "posted_messages": posted, "direct_message": None, "direct_messages": []})
         _write_messages(directory, [*messages, *posted])
+        _begin_reading(directory, info, sources.answer, discovery=_discovery(result))
     socket = current_app.extensions.get("socketio")
     if socket:
         try:
             for message in posted:
-                socket.emit("new_message", {"room_id": rid, "message": message}, room=rid)
+                channel = f"user:{session['user_id']}" if message["type"] == "trigger" else rid
+                socket.emit("new_message", {"room_id": rid, "message": message}, room=channel)
         except Exception:
             current_app.logger.exception("Public turn saved, live delivery unavailable")
     return response
@@ -134,9 +227,11 @@ def run_once(data, generate):
         _, info = find_room(rid)
         if not info or not can_access(info, session["user_id"], session.get("role")):
             return error_response("无法恢复此房间的请求", 403)
+        if info.get("kp_control") == "human_assisted":
+            return error_response("真人 KP 正在主持", 409, "human_kp_active")
         if cached is None:
             return success_response(message="主持人仍在生成回复", status=202)
-        _, body, status, _, posted_epoch = cached
+        _, body, status, _, posted_epoch, _ = cached
         if posted_epoch is not _UNPUBLISHED:
             if not find_active_member(info, session["user_id"]):
                 return error_response("房间成员资格已变更", 403)
@@ -147,13 +242,18 @@ def run_once(data, generate):
     g.kp_sources = None
     sources = None
     posted_epoch = _UNPUBLISHED
+    pending_reading = None
     try:
         publish = data.get("publish_reply") is True
-        epoch = (find_room(rid)[1] or {}).get("dialogue_epoch") if publish else None
+        # A synchronous generation, replay or draft has no public reading phase.
+        # Openings and public turns with attachments are saved by the browser.
+        public = publish or data.get("scenario_start") is True or data.get("defer_narration") is True
+        initial = (find_room(rid)[1] or {}) if public else {}
+        epoch = initial.get("dialogue_epoch")
         response = current_app.make_response(generate())
-        if response.status_code == 200 and g.kp_sources and response.is_json:
+        result = (response.get_json() or {}) if response.status_code == 200 and response.is_json else {}
+        if result and g.kp_sources:
             sources = g.kp_sources
-            result = response.get_json() or {}
             sources.answer = str(result.get("content") or "").strip()
             if publish:
                 committed = _public_reply(rid, request_id, data, sources, result, now, epoch)
@@ -161,6 +261,13 @@ def run_once(data, generate):
                     response = current_app.make_response(committed)
                     if response.status_code == 200:
                         posted_epoch = epoch
+        # Authorized world overrides reach here only after the turn pipeline's
+        # permission check. They use the same one-shot receipt as other public replies.
+        if (public and posted_epoch is _UNPUBLISHED and response.status_code == 200 and result.get("success")
+                and result.get("content") and not result.get("error") and not data.get("prop_id")):
+            options = dict(opening=data.get("scenario_start") is True, discovery=_discovery(result))
+            pending_reading = (epoch, str(result["content"]).strip(), options,
+                               str(data.get("role_id") or "kp"), initial.get("kp_revision", 0))
         body, status = response.get_data(), response.status_code
         if status != 200:
             sources = None
@@ -171,4 +278,4 @@ def run_once(data, generate):
         raise
     finally:
         with _lock:
-            entries[key] = (time.monotonic(), body, status, sources, posted_epoch)
+            entries[key] = (time.monotonic(), body, status, sources, posted_epoch, pending_reading)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -88,7 +89,7 @@ def load_room_info(room_dir: Any) -> dict[str, Any]:
     return attach_view(info) if isinstance(info, dict) else {}
 
 
-def save_room_info(room_dir: Any, info: dict[str, Any], *, invitation_change=False) -> None:
+def save_room_info(room_dir: Any, info: dict[str, Any], *, invitation_change=False, team_change=False) -> None:
     """房间 ``info.json`` 的唯一整份写入口。
 
     写入方通常先读后改再整份写回；这里在房间锁内重读磁盘，把期间被时钟推进过的
@@ -98,12 +99,33 @@ def save_room_info(room_dir: Any, info: dict[str, Any], *, invitation_change=Fal
 
     with room_clock.room_lock(room_dir):
         room_clock.preserve_stored_clock(room_dir, info)
+        stored = read_json(Path(room_dir) / "info.json", default={}) or {}
+        from trpg_server.room_kp import preserve_transition
+        preserve_transition(info, stored)
+        # 慢请求仍可能拿着进入幕间前的成员快照。禁止抹掉已提交的成长和待写回记录。
+        settled = (stored.get("interlude") or {}).get("settlement") or {}
+        if settled.get("growth_done") and not ((info.get("interlude") or {}).get("settlement") or {}).get("growth_done"):
+            raise RuleOperationError("幕间已完成结算，请刷新房间后再操作", code="stale_interlude", status=409)
         if not invitation_change:
             # A delayed gameplay save must never resurrect an old link or restore spent slots.
-            stored = read_json(Path(room_dir) / "info.json", default={}) or {}
             for key in ("invite_token", "invitation"):
                 if key in stored:
                     info[key] = stored[key]
+        # A slow KP turn, card edit or chat save may contain a stale member list.
+        # Only the self-service team route changes teams. Leaving clears the seat.
+        prior = {str(m.get("user_id")): m.get("team_name") for m in stored.get("members", [])}
+        for member in info.get("members", []):
+            uid = str(member.get("user_id"))
+            if member.get("kp_seat"):
+                member["kp_suspended"] = bool(member.get("character_card"))
+            if not team_change and uid in prior:
+                if prior[uid]:
+                    member["team_name"] = prior[uid]
+                else:
+                    member.pop("team_name", None)
+            if (member.get("is_active") is False or member.get("status") == "removed"
+                    or not (member.get("character_card") or {}).get("name")):
+                member.pop("team_name", None)
         # 预设角色卡：房间内的一切数值变化都先落到成员的卡面上，这里在落盘前把它
         # 镜像回房间副本（``preset_characters[].sheet``）。放在唯一写入口，扣 SAN、
         # 掉 HP、技能成长这些改动点不需要各自记得同步；剧本记录永远不在这里。
@@ -235,6 +257,22 @@ def member_card(member: dict[str, Any]) -> dict[str, Any]:
 def member_display_name(member: dict[str, Any]) -> str:
     card = member.get("character_card") if isinstance(member.get("character_card"), dict) else {}
     return str(card.get("name") or member.get("character_name") or member.get("username") or "未命名角色")
+
+
+def adjust_member_hp(member: dict[str, Any], delta: Any) -> dict[str, int]:
+    """更新角色卡及房间状态的 HP 镜像，由调用者连同本次变更记录一次落盘。"""
+    card = member_card(member)
+    state = member.setdefault("character_state", {})
+    derived = derive_card(card)
+    max_hp = _as_int(state.get("max_hp") or derived.get("maxHp") or card.get("maxHp"), 1) or 1
+    before = _as_int(state.get("current_hp", card.get("currentHp")), max_hp)
+    after = max(0, min(max_hp, before + _as_int(delta)))
+    state["max_hp"] = max_hp
+    state["current_hp"] = after
+    state["pending_persist"] = True
+    card["currentHp"] = after
+    card["current_hp"] = after
+    return {"before": before, "after": after, "delta": after - before}
 
 
 def apply_natural_healing(
@@ -605,6 +643,16 @@ def record_growth_mark_for_check(
     )
 
 
+def _save_rule_change(room_dir, info, message, *, after_save, **details):
+    """幕间批量结算和背包转交由调用方统一保存，落盘成功后才发布数值变化。"""
+    log_change = partial(_log, room_dir, info, message, **details)
+    if after_save is not None:
+        after_save.append(log_change)
+    else:
+        save_room_info(room_dir, info)
+        log_change()
+
+
 def apply_san_change(
     room_dir: Any,
     info: dict[str, Any],
@@ -617,6 +665,7 @@ def apply_san_change(
     actor_id: Any = None,
     source: str = "rule",
     extra: dict[str, Any] | None = None,
+    after_save: list[Callable[[], None]] | None = None,
 ) -> dict[str, Any]:
     """直接修改 SAN（房间控制台专用）：夹紧范围、写镜像、留结构化记录。"""
     card = member_card(member)
@@ -700,14 +749,14 @@ def apply_san_change(
             },
         )
 
-    save_room_info(room_dir, info)
-    _log(
+    _save_rule_change(
         room_dir,
         info,
         f"SAN {before} → {after}（{applied:+d}）",
         actor=actor,
         actor_id=actor_id,
         source=source,
+        after_save=after_save,
         target=member_display_name(member),
         reason=record["reason"],
     )
@@ -764,6 +813,7 @@ def apply_skill_change(
     actor: Any = None,
     actor_id: Any = None,
     source: str = "rule",
+    after_save: list[Callable[[], None]] | None = None,
 ) -> dict[str, Any]:
     """修改房间快照里的技能值，登记到统一待写回队列。"""
     card = member_card(member)
@@ -806,14 +856,14 @@ def apply_skill_change(
     )
     # 克苏鲁神话上升会压低理智上限：立即重算派生值并把超出的现有 SAN 压回。
     sync_derived_stats(member, source=source, record_id=record["id"])
-    save_room_info(room_dir, info)
-    _log(
+    _save_rule_change(
         room_dir,
         info,
         f"技能「{record['skill']}」{before} → {after}",
         actor=actor,
         actor_id=actor_id,
         source=source,
+        after_save=after_save,
         target=member_display_name(member),
         reason=record["reason"],
     )
@@ -1114,8 +1164,10 @@ def add_item(
     actor: Any = None,
     actor_id: Any = None,
     source: str = "item",
+    after_save: list[Callable[[], None]] | None = None,
+    transfer_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """向房间快照中的角色卡追加物品 / 武器，并留下变更记录。"""
+    """向房间快照追加物品。转交时复用来源卡字段，双方变更与回执由调用方统一提交。"""
     from trpg_server import weapon_catalog
 
     card = member_card(member)
@@ -1179,6 +1231,11 @@ def add_item(
             changed = False
         card["equipment"] = equipment
 
+    if transfer_fields and existing is None:
+        item.clear()
+        item.update(copy.deepcopy(transfer_fields))
+        if normalized_kind == "item":
+            item["quantity"] = amount
     record = {
         "id": f"item-{uuid4().hex}",
         "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1209,17 +1266,9 @@ def add_item(
         },
     )
 
-    save_room_info(room_dir, info)
-    _log(
-        room_dir,
-        info,
-        f"获得{'武器' if normalized_kind == 'weapon' else '物品'}「{item_name}」×{amount}",
-        actor=actor,
-        actor_id=actor_id,
-        source=source,
-        target=member_display_name(member),
-        reason=record["reason"],
-    )
+    _save_rule_change(room_dir, info, f"获得{'武器' if normalized_kind == 'weapon' else '物品'}「{item_name}」×{amount}",
+                      after_save=after_save, actor=actor, actor_id=actor_id, source=source,
+                      target=member_display_name(member), reason=record["reason"])
     return {
         "player_name": member_display_name(member),
         "item": item,
@@ -1271,6 +1320,7 @@ def remove_item(
     actor: Any = None,
     actor_id: Any = None,
     source: str = "item",
+    after_save: list[Callable[[], None]] | None = None,
 ) -> dict[str, Any]:
     """从房间快照移除物品 / 武器，与 :func:`add_item` 共用留痕与写回队列。"""
     card = member_card(member)
@@ -1347,17 +1397,9 @@ def remove_item(
         },
     )
 
-    save_room_info(room_dir, info)
-    _log(
-        room_dir,
-        info,
-        f"移除{'武器' if normalized_kind == 'weapon' else '物品'}「{item_name}」×{removed}",
-        actor=actor,
-        actor_id=actor_id,
-        source=source,
-        target=member_display_name(member),
-        reason=record["reason"],
-    )
+    _save_rule_change(room_dir, info, f"移除{'武器' if normalized_kind == 'weapon' else '物品'}「{item_name}」×{removed}",
+                      after_save=after_save, actor=actor, actor_id=actor_id, source=source,
+                      target=member_display_name(member), reason=record["reason"])
     return {
         "player_name": member_display_name(member),
         "item": item,
@@ -1578,6 +1620,8 @@ def _log(
     reason: Any = None,
 ) -> None:
     details: dict[str, Any] = {"操作者": actor or "未知", "操作者ID": actor_id or ""}
+    if source == "keeper":
+        details["audience"] = "dm"
     if target:
         details["目标玩家"] = target
     if reason:

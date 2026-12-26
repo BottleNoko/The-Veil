@@ -31,7 +31,8 @@ class ReplySources:
             meta = source.get("metadata") or {}
             if (source.get("type") != "player" or str(source.get("sender_id")) != uid
                     or not isinstance(meta, dict) or meta.get("chat_target") != "kp"
-                    or meta.get("target_role") or meta.get("prop_id")):
+                    or any(row.get(k) for row in (source, meta) for k in
+                           ("target_role", "prop_id", "private", "revealed_to", "private_intel", "kp_only"))):
                 return []
             text = str(source.get("content") or "").strip()
             originals.append(text)

@@ -22,6 +22,8 @@ ROOM_VISIBILITY_PUBLIC = "public"
 ROOM_VISIBILITIES = {ROOM_VISIBILITY_PRIVATE, ROOM_VISIBILITY_PUBLIC}
 
 HOUSE_RULE_DEFINITIONS = {
+    "multiplayer_pace": {"type": "enum", "default": "standard",
+                         "values": ["off", "standard", "relaxed"], "ai_prompt": False},
     "action_suggestions_enabled": {"type": "boolean", "default": False, "ai_prompt": True},
     # 骰娘大成功/大失败阈值（全房间统一）。留空表示沿用管理员设置页配置的全局默认值。
     "dice_critical_threshold": {"type": "nullable_integer", "default": None, "min": 0, "max": 100, "ai_prompt": False},
@@ -74,7 +76,24 @@ HOUSE_RULE_DEFINITIONS = {
     "narrative_guard": {"type": "nullable_enum", "default": None, "values": ["off", "shadow", "enforce"], "ai_prompt": False},
     # KP 上下文注入：full=静态层注入当前场景原文（摘要只当索引）；lean=只注入摘要（旧行为）；
     # off=连叙述指令都不注入，完全回到旧提示词。默认 full，老房间无需重新保存即生效。
-    # 三个 KP 开关是核心房规（不带 scope），前端按 group=ai_kp 单独渲染成「AI 主持」区块。
+    # KP 开关是核心房规（不带 scope），前端按 group=ai_kp 单独渲染成「AI 主持」区块。
+    "kp_bookkeeper_mode": {
+        "type": "enum", "default": "manual", "values": ["manual", "after_kp", "after_player"],
+        "ai_prompt": False, "group": "ai_kp", "group_label": "AI 主持",
+        "group_label_i18n": {"zh-CN": "AI 主持", "en-US": "AI Keeper"},
+        "label": "真人 KP 记账建议",
+        "label_i18n": {"zh-CN": "真人 KP 记账建议", "en-US": "Bookkeeping suggestions"},
+        "description": "仅在真人主持时生效。分析公开发言会消耗 Token，变更须由 KP 逐项确认。",
+        "description_i18n": {
+            "zh-CN": "仅在真人主持时生效。分析公开发言会消耗 Token，变更须由 KP 逐项确认。",
+            "en-US": "Human-led rooms only. Analysis of public speech uses tokens. A Keeper must approve each change.",
+        },
+        "option_labels": {
+            "manual": {"zh-CN": "手动分析", "en-US": "Manual"},
+            "after_kp": {"zh-CN": "KP 发言后", "en-US": "After Keeper speech"},
+            "after_player": {"zh-CN": "玩家发言后", "en-US": "After player speech"},
+        },
+    },
     "kp_context_injection": {
         "type": "enum",
         "default": "full",

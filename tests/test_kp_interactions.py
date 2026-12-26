@@ -3,9 +3,9 @@ import json
 from types import SimpleNamespace
 import pytest
 
-from test_dialogue_turn import dialogue, MARTIN
+from test_dialogue_turn import dialogue, MARTIN, public_turn
 from test_hint_guard import _reset_response_caches
-from test_kp_reply_quotes import ask, room, save, say
+from test_kp_reply_quotes import room, say
 from trpg_server import room_rules
 from trpg_server.agents import kp_interactions as interactions, turn_pipeline
 from trpg_server.agents.narrative.state_store import load_narrative_state, save_narrative_state
@@ -22,9 +22,7 @@ def respond(dialogue, text, reply, client=None):
     source = say(client, text)
     mid = f"ai-converse-{len(dialogue.calls)+1}"
     dialogue.reply = reply
-    answer = ask(client, text, [source["id"]], mid)
-    save(client, answer, mid)
-    return answer
+    return public_turn(dialogue, client, source, mid)
 
 
 def instructions(dialogue):

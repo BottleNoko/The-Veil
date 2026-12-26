@@ -35,6 +35,7 @@ def partial_delivery(info: Mapping[str, Any], raw: Any) -> PartialDelivery | Non
             return None
         ids[int(value)] = None
 
+    from trpg_server.room_kp import is_room_kp
     members = set()
     managers = []
     for member in info.get("members") or []:
@@ -44,7 +45,7 @@ def partial_delivery(info: Mapping[str, Any], raw: Any) -> PartialDelivery | Non
         if not uid.isascii() or not uid.isdigit() or len(uid) > 20:
             continue
         members.add(int(uid))
-        if member.get("room_role") in ("owner", "admin"):
+        if is_room_kp(info, uid):
             managers.append(int(uid))
     recipients = [uid for uid in ids if uid in members]
     skipped = [uid for uid in ids if uid not in members]
@@ -255,16 +256,19 @@ def filter_messages(
     *,
     is_kp: bool = False,
 ) -> list[Mapping[str, Any]]:
-    """按收件人过滤消息列表；只处理 ``type == "prop"``，其余原样保留。"""
+    """按收件人过滤消息列表，密函和秘密备注永不进入聊天流。"""
+    from trpg_server.room_kp import sealed_message
+
     result: list[Mapping[str, Any]] = []
     for message in messages or []:
         if not isinstance(message, Mapping):
             continue
-        if str(message.get("type") or "") == "prop" and not message_visible_to(
-            message.get("metadata") if isinstance(message.get("metadata"), Mapping) else None,
-            user_id,
-            is_kp=is_kp,
-        ):
+        meta = message.get("metadata") or {}
+        if sealed_message(message):
+            continue
+        if not is_kp and any(row.get("private") or row.get("kp_only") for row in (message, meta)):
+            continue
+        if not all(message_visible_to(row, user_id, is_kp=is_kp) for row in (message, meta)):
             continue
         result.append(message)
     return result

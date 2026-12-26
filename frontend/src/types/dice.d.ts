@@ -41,6 +41,8 @@ interface DiceRollMeta {
     success?: boolean | null;
     success_level?: string | null;
     check_name?: string | null;
+    check_reason?: string | null;
+    check_adjustment?: string | null;
     difficulty?: string | null;
     target?: number | null;
     roller?: string | { user_id?: string | number | null; username?: string } | null;
@@ -65,7 +67,13 @@ interface DicePlan {
     candidates: number[];
     groups?: DiceGroupSpecLike[];
     selected?: { group: number; index: number } | null;
-    check?: { name?: string | null; difficulty?: string | null; target?: number | null } | null;
+    check?: {
+        name?: string | null;
+        difficulty?: string | null;
+        target?: number | null;
+        reason?: string | null;
+        adjustment?: string | null;
+    } | null;
 }
 
 interface DiceResultSnapshot {
@@ -80,6 +88,8 @@ interface DiceResultSnapshot {
     success_level?: string | null;
     summary?: string;
     check_name?: string | null;
+    check_reason?: string | null;
+    check_adjustment?: string | null;
     difficulty?: string | null;
     target?: number | null;
     roller?: string | { user_id?: string | number | null; username?: string } | null;
@@ -111,7 +121,7 @@ interface DiceRequestPayload {
     request_id: string;
     tool_name?: string;
     roller?: { user_id: string | number; username: string };
-    check?: { name?: string | null; difficulty?: string | null; target?: number | null } | null;
+    check?: DicePlan["check"];
     plan: DicePlan;
     /** 可选的加值骰清单：空数组或缺失 = 本次投掷没有可选项（老流程不变）。 */
     options?: DiceBonusOption[];

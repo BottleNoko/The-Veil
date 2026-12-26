@@ -7,6 +7,7 @@ from flask import current_app, request, session
 from flask_socketio import disconnect, emit, join_room, leave_room
 
 from trpg_server.logging_config import user_action_text
+from trpg_server import room_kp as kp
 from trpg_server.room_access import ROOM_MEMBER_REMOVED, can_access, find_room
 from trpg_server.room_log import log_room_event, set_room_log_broadcaster
 from trpg_server.security import (
@@ -106,14 +107,13 @@ def register_socket_events(socketio):
     # 每次 create_app 都会通过 init_app 重建底层 server，因此事件必须重新绑定；
     # 已注册标记会让第二个 app（测试/多实例）丢失全部 Socket 处理器。
     # 房间日志实时广播：新增条目推送给房间内在线用户，驱动内嵌 Web 控制台。
-    # audience="dm" 的条目（暗投/秘密骰）只推给房主与房管，不广播给普通玩家。
+    # audience="dm" 的条目（暗投/秘密骰）仅发往当前具备守密人权限的成员。
     def _broadcast_room_log(room_id, entry):
         payload = {"room_id": room_id, "type": "append", "entry": entry}
         if str(entry.get("audience") or "all") == "dm":
             _, info = find_room(room_id)
             dm_ids = []
             if info:
-                creator_id = str(info.get("creator_id") or "")
                 for member in info.get("members") or []:
                     if not isinstance(member, dict):
                         continue
@@ -122,7 +122,7 @@ def register_socket_events(socketio):
                     uid = member.get("user_id")
                     if uid is None:
                         continue
-                    if str(uid) == creator_id or member.get("room_role") in ("owner", "admin"):
+                    if kp.is_room_kp(info, uid):
                         dm_ids.append(uid)
             for uid in dm_ids:
                 socketio.emit("room_console_log", payload, room=f"user:{uid}")
@@ -169,14 +169,12 @@ def register_socket_events(socketio):
         room_id = str(payload.get("room_id") or "").strip()
         if not room_id:
             return
-        if event != "combat_updated" or not payload.get("active"):
-            socketio.emit(event, payload, room=room_id)
-            return
         _room_dir, info = find_room(room_id)
         if not isinstance(info, dict):
-            socketio.emit(event, payload, room=room_id)
             return
-        if str(resolve_settings(info).ruleset_id or "").strip().lower() != "dnd5e":
+        human = kp.is_human_kp_mode(info)
+        if not human and (event != "combat_updated" or not payload.get("active")
+                          or str(resolve_settings(info).ruleset_id or "").strip().lower() != "dnd5e"):
             socketio.emit(event, payload, room=room_id)
             return
         creator_id = str(info.get("creator_id") or "").strip()
@@ -194,14 +192,18 @@ def register_socket_events(socketio):
             if not uid_key or uid_key in seen_uids:
                 continue
             seen_uids.add(uid_key)
-            is_mgr = (bool(creator_id) and uid_key == creator_id) or member.get("room_role") in ("owner", "admin")
+            is_mgr = kp.is_room_kp(info, uid_key)
             if is_mgr:
                 socketio.emit(event, payload, room=f"user:{uid}")
             else:
+                # NPC defence animations contain exact skill values. Keep them at the KP desk.
+                if human and event != "combat_updated":
+                    continue
                 if player_payload is None:
-                    player_payload = _redact_combat_payload_for_player(payload)
+                    from trpg_server.combat.visibility import player_view
+                    player_payload = player_view(payload) if human else _redact_combat_payload_for_player(payload)
                 socketio.emit(event, player_payload, room=f"user:{uid}")
-        if creator_id and creator_id not in seen_uids:
+        if creator_id and creator_id not in seen_uids and not kp.is_human_kp_mode(info):
             socketio.emit(event, payload, room=f"user:{creator_id}")
 
     combat.register_broadcaster(_broadcast_combat)
@@ -239,7 +241,7 @@ def register_socket_events(socketio):
             if not uid_key or uid_key in seen_uids:
                 continue
             seen_uids.add(uid_key)
-            is_mgr = (bool(creator_id) and uid_key == creator_id) or member.get("room_role") in ("owner", "admin")
+            is_mgr = kp.is_room_kp(info, uid_key)
             if not flow_access.flow_visible_to(flow, user_id=uid, manager=is_mgr, info=info):
                 continue
             if is_mgr:
@@ -263,7 +265,7 @@ def register_socket_events(socketio):
                 filtered["reaction_options"] = []
                 filtered.pop("target_ac", None)
             socketio.emit(event, filtered, room=f"user:{uid}")
-        if creator_id and creator_id not in seen_uids:
+        if creator_id and creator_id not in seen_uids and not kp.is_human_kp_mode(info):
             socketio.emit(event, payload, room=f"user:{creator_id}")
 
     workflow_engine.register_broadcaster(_broadcast_workflow)
@@ -492,7 +494,28 @@ def register_socket_events(socketio):
         # 只允许在当前已加入的房间内发言；缺省不再广播到所有在线用户。
         if room_id and is_user_in_room(session.get("user_id"), room_id):
             message = payload.get("message", payload)
-            meta = message.get("metadata") if isinstance(message, dict) else None
+            if not isinstance(message, dict) or message.get("type") in ("private_intel", "kp_notes"):
+                return
+            if message.get("type") == "kp":
+                directory, info = find_room(room_id)
+                if not info:
+                    return
+                if not kp.is_room_kp(info, session["user_id"]):
+                    if kp.kp_control_of(info) != "ai":
+                        return
+                    from trpg_server.room_ops.storage import _read_messages
+                    # The browser may relay only the already committed public AI reply.
+                    saved = next((m for m in reversed(_read_messages(directory))
+                                  if m.get("id") == message.get("id") and m.get("type") == "kp"
+                                  and (m.get("metadata") or {}).get("server_narration")), None)
+                    if not saved:
+                        return
+                    message = saved
+                    payload = {"room_id": room_id, "message": message}
+            meta = message.get("metadata")
+            if any(isinstance(row, dict) and any(row.get(k) for k in
+                   ("private_intel", "kp_notes", "private", "revealed_to", "kp_only")) for row in (message, meta)):
+                return
             if isinstance(meta, dict) and ("reply_quotes" in meta or "reply_to_name" in meta):
                 from trpg_server.turn_resume import reply_sources
                 sources = reply_sources(room_id, message)

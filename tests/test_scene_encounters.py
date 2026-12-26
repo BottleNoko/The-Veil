@@ -2,10 +2,10 @@
 import pytest
 from test_hint_guard import _reset_response_caches
 
-from test_dialogue_turn import dialogue, _assert_addressee
+from test_dialogue_turn import dialogue, _assert_addressee, public_turn
 from test_post_office_travel import ctx, _town
 from test_post_office_turn import town
-from test_kp_reply_quotes import room, ask, say, save
+from test_kp_reply_quotes import room, say
 from trpg_server.agents import kp_continuity as kp, scene_travel as travel
 from trpg_server.agents.kp_dialogue import Dialogue
 from trpg_server.agents.narrative.model import NarrativeNode
@@ -43,9 +43,8 @@ def _turn(room, client, text, answer=None):
     request_id = "ai-encounter-" + source["id"]
     room.answer = answer or "不应进入模型。"
     count = len(room.calls)
-    output = ask(client, text, [source["id"]], request_id)
+    output = public_turn(room, client, source, request_id)
     assert len(room.calls) == count + (answer is not None), output
-    save(client, output, request_id)
     return output
 
 

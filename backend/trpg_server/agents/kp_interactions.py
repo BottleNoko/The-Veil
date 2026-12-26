@@ -130,7 +130,9 @@ def pacing(request, *, arrival=False, person=False, repeated=False, joint=False)
     if _INTENSE.search(request):
         return "动作紧迫，短句交代眼前阻力、可观察的即时后果。遇到未决检定就停。"
     if person:
-        return "以对方当下的意图和已知范围作答，先给一句符合其身份的台词，必要时加一个动作。听过传闻不等于亲见；沉默或说谎要有动机。"
+        return ("以对方当下的意图和已知范围作答，先给一句符合其身份的台词，必要时加一个动作。"
+                "普通问答、澄清和补充姓名直接接话。只有新增诉求遇到实质阻力、主动行骗或施压才考虑社交检定。"
+                "听过传闻不等于亲见；沉默或说谎要有动机。")
     if _TENSE.search(request) or arrival:
         return "先交代空间或可感知的变化，必要时用一处有来源的声音或光影形成反差，给玩家留白。关键发现可展开，不为营造恐怖虚构线索、异象或感受。"
     if len(request) < 36 and _ROUTINE.search(request):

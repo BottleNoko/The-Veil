@@ -333,6 +333,7 @@ def interlude_decay(
     *,
     steps: int = 1,
     reason: str = "幕间",
+    save: bool = True,
 ) -> dict[str, Any]:
     """幕间习惯恐惧 −1（房间时钟在幕间开始时调用一次）。
 
@@ -373,7 +374,7 @@ def interlude_decay(
         if removed:
             detail += ("；" if detail else "") + "已消除：" + "、".join(removed)
         summaries.append(f"{_member_label(target)}：{detail or '无有效记录'}")
-    if changed:
+    if changed and save:
         _save(room_dir, info)
     return {
         "members": summaries,

@@ -44,7 +44,8 @@ def start(ctx, line, **extra):
 
 
 def roll(ctx, name="斗殴", player="甲"):
-    return dice.execute_roll_room_check(dict(player_name=player, name=name, difficulty="regular"), ctx)
+    return dice.execute_roll_room_check(dict(player_name=player, name=name, difficulty="regular",
+                                             reason="对方正在挣脱，能否控制住他尚不确定"), ctx)
 
 
 def test_custody_is_neither_prose_nor_another_players_roll(ctx):

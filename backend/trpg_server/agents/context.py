@@ -35,6 +35,8 @@ class AgentRequestContext:
         if not self.room_dir:
             return {}
         state = load_room_state(self.room_dir)
+        # Keep private collaboration data outside public prompts, tools and cache keys.
+        state.pop("keeper_extensions", None)
         actor = self.tool_state.get("scene_actor")
         if actor and state.get("narrative"):
             from trpg_server.agents.scene_travel import focus

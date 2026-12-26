@@ -69,6 +69,7 @@ class RoomLogExportStore:
         room_id: str,
         options: Mapping[str, Any] | None,
         creator_id: Any,
+        *, keeper_view: bool = False,
     ) -> dict[str, Any]:
         export_id = uuid.uuid4().hex
         job = {
@@ -82,6 +83,7 @@ class RoomLogExportStore:
             "updated_at": time.time(),
             "trace_id": uuid.uuid4().hex,
             "creator_id": str(creator_id or ""),
+            "keeper_view": keeper_view,
             "options": normalize_options(options),
         }
         with self._lock:

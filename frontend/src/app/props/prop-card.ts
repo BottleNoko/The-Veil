@@ -49,6 +49,10 @@ interface Window {
     }
 
     function isKp(): boolean {
+        if (global.currentRoom?.kp_control === "human_assisted") {
+            return !!global.currentRoom.members?.some(m => m.kp_seat && m.is_active !== false &&
+                m.status !== "removed" && String(m.user_id) === String(global.currentUser?.user_id));
+        }
         if (["ADMIN", "OWNER"].includes(String(global.currentUser?.role || ""))) return true;
         const room = global.currentRoom;
         if (!room) return false;

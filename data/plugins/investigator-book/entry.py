@@ -3,7 +3,10 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from flask import current_app, Blueprint, abort, jsonify, request, session
+from flask import after_this_request, current_app, Blueprint, abort, jsonify, request, session
+from trpg_server import keeper_extensions as ext, room_clock, room_kp
+from trpg_server.responses import error_response
+from trpg_server.room_ops.storage import _read_room
 from trpg_server.room_access import rooms_dir, find_room, find_active_member
 from trpg_server.agents.tools import private_intel
 
@@ -25,6 +28,7 @@ def database():
     CREATE INDEX IF NOT EXISTS byroom ON shares(room);
     """)
     private_intel.ensure_inbox(db)
+    ext.ensure_whispers(db)
     return db
 
 
@@ -107,7 +111,8 @@ def discovered(directory, info, member, card):
         return []
     state = load_narrative_state(directory)
     ids = state.get("revealed_clues") or []
-    if not ids:
+    objects = state.get("keeper_objects", {})
+    if not ids and not objects:
         return []
     try:
         descriptor, _ = load_scenario_by_id(Path(scenarios), info["scenario_id"], info.get("scenario_version"))
@@ -129,6 +134,18 @@ def discovered(directory, info, member, card):
                 identities.setdefault(str(key), set()).add(str(actor.get("user_id")))
     mine = {key for key, users in identities.items() if users == {str(member["user_id"])}}
     result = []
+    for scene in bundle.nodes:
+        for obj in scene.objects:
+            key = f'{scene.id}/{obj.get("id")}'
+            if key not in objects or obj.get("visibility") == "kp_only":
+                continue
+            audience = objects[key]
+            if audience and str(member["user_id"]) not in audience:
+                continue
+            title, text = obj.get("name") or "场景物件", obj.get("summary") or ""
+            if not assert_no_kp_only(title + " " + text, bundle):
+                result.append(dict(id="paper-object-" + key, ref=title, text=text,
+                                   delivery="指定调查员" if audience else "全房间"))
     for cid in dict.fromkeys(ids):
         if cid in owners and not owners[cid].intersection(mine):
             continue
@@ -191,6 +208,7 @@ def personal_status(directory, room, member, card):
 
 @bp.route("/book/<room>", methods=["GET","POST"])
 def book(room):
+    after_this_request(private)
     identify()
     uid = str(session["user_id"])
     card = request.args.get("card","")
@@ -198,12 +216,37 @@ def book(room):
         abort(400)
     scope = (uid,room,card)
     directory, info = find_room(room)
-    member = find_active_member(info, uid)
-    inbox_scope = private_intel.book_scope(member, room, info, card)
-    branch_prefix = "intel:" + private_intel.branch(info or {}) + ":"
     post = request.method == "POST"
     if post and (not request.is_json or (request.content_length or 0)>3000000):
         abort(413)
+    payload = request.get_json() if post else {}
+    if not isinstance(payload, dict):
+        abort(400)
+    # Deliberately outside personal note revision handling. Acquire the room lock
+    # before opening a SQLite transaction, in the same order as the keeper view.
+    if payload.get("op") == "send-kp-note":
+        if not directory:
+            abort(403)
+        with room_clock.room_lock(directory):
+            info = _read_room(directory)
+            if not ext.whisper_scope(info, uid, card):
+                abort(403)
+            if info.get("archived"):
+                return error_response("房间已归档，无法递纸条", 409, "room_archived")
+            try:
+                with closing(database()) as db, db:
+                    ext.send_whisper(db, info, uid, card, payload.get("body"))
+            except ext.Refusal as exc:
+                return error_response(str(exc), exc.status, exc.code)
+            ext.announce(info)
+            return jsonify(ok=True)
+    # Resolve all GET scopes from one locked snapshot before opening books.sqlite.
+    if not post and directory:
+        with room_clock.room_lock(directory):
+            info = _read_room(directory)
+    member = find_active_member(info, uid)
+    inbox_scope = private_intel.book_scope(member, room, info, card)
+    branch_prefix = "intel:" + private_intel.branch(info or {}) + ":"
     with closing(database()) as db, db:
         if post:
             db.execute("BEGIN IMMEDIATE")
@@ -213,9 +256,6 @@ def book(room):
         rev = row["rev"] if row else 0
         doc = json.loads(row["body"]) if row else {"notes":[],"clues":[],"drafts":{}}
         if post:
-            payload = request.get_json()
-            if not isinstance(payload, dict):
-                abort(400)
             op = payload.get("op")
             if op != "read-intel" and payload.get("rev") != rev:
                 return jsonify(stale=True),409
@@ -269,10 +309,91 @@ def book(room):
                    AND (clue NOT LIKE 'intel:%' OR clue LIKE ?) ORDER BY id DESC""",
                 (uid, room, branch_prefix + "%"))]
         sealed = private_intel.inbox(db, inbox_scope) if not post else []
+        sent = ext.sent_whispers(db, info, uid, card) if not post and directory else []
     result = dict(doc=doc, rev=rev, shared=shared)
     if not post:
+        result["whispers"] = sent
         result["private_intel"] = sealed
         result["personal"] = personal_status(directory, room, member, card) if member else None
         result["handouts"] = handouts(directory, info, uid) if member else []
         result["discoveries"] = discovered(directory, info, member, card) if member else []
     return private(jsonify(result))
+
+
+@bp.route("/keeper/<room>", methods=["GET", "POST"])
+def keeper_book(room):
+    from trpg_server import keeper, keeper_actions, keeper_ambience, keeper_bookkeeper, keeper_copilot
+    from trpg_server import room_rules, room_interlude
+    from trpg_server.agents.narrative.runtime import NarrativeRuntimeError
+    from trpg_server.room_ops.access import _emit_room_members_changed
+    from trpg_server.routes.room_narrative import _open_runtime
+
+    # Plugin route proxy dispatches views without blueprint hooks.
+    after_this_request(private)
+    identify()
+    uid = session["user_id"]
+    directory, _ = find_room(room)
+    if not directory:
+        abort(404)
+    data = request.get_json(silent=True) if request.method == "POST" else {}
+    action = data.get("action") if isinstance(data, dict) else None
+    if action in ("advisor", "analyze_suggestions", *keeper_ambience.ACTIONS):
+        try:
+            if action in keeper_ambience.ACTIONS:
+                return jsonify(ok=True, result=keeper_ambience.execute(directory, data))
+            if action == "analyze_suggestions":
+                return jsonify(ok=True, **keeper_bookkeeper.analyze(directory, uid))
+            keeper_copilot.ask(directory, uid, data)
+        except ext.Refusal as exc:
+            return error_response(str(exc), exc.status, exc.code)
+        except Exception:
+            current_app.logger.warning("Keeper service unavailable for room %s", room)
+            return error_response("服务暂不可用，请稍后重试", 502, "keeper_service_failed")
+        return jsonify(ok=True)
+    with room_clock.room_lock(directory):
+        info = _read_room(directory)
+        if not room_kp.is_human_kp_mode(info) or not room_kp.is_room_kp(info, uid):
+            abort(403)
+        if request.method == "POST" and info.get("archived"):
+            return error_response("房间已归档，守密人手册只读", 409, "room_archived")
+        if request.method == "GET":
+            runtime = _open_runtime(room)[0] if info.get("scenario_id") else None
+            with closing(database()) as db:
+                return jsonify(keeper.snapshot(directory, info, runtime, db, personal_status))
+        if not isinstance(action, str):
+            abort(400)
+        if action == "ending" and not room_kp.is_primary_kp(info, uid):
+            abort(403)
+        recipients, result = [], {}
+        try:
+            if action in ("apply_suggestions", "dismiss_suggestion"):
+                result = keeper_bookkeeper.settle(directory, info, data)
+            elif action == "clear_advisor":
+                keeper_copilot.clear(directory)
+            elif action in ("note", "delete_note"):
+                ext.manage_notes(directory, info, data)
+            elif action == "read_whisper":
+                with closing(database()) as db, db:
+                    recipients = ext.read_whisper(db, info, data.get("id"))
+            elif action == "request_check":
+                result = keeper_actions.request_check(directory, info, data)
+            elif action in ("bag_approve", "bag_reject"):
+                recipients = keeper_actions.settle_bag(directory, info, data)
+            elif action.startswith("combat_"):
+                from trpg_server.routes.combat import keeper_action
+                keeper_action(directory, info, data)
+            else:
+                runtime = _open_runtime(room)[0] if info.get("scenario_id") else None
+                with closing(database()) as db, db:
+                    recipients = keeper.change(directory, info, runtime, db, data)
+        except ext.Refusal as exc:
+            return error_response(str(exc), exc.status, exc.code)
+        except (ValueError, KeyError, TypeError, NarrativeRuntimeError, room_rules.RuleOperationError,
+                room_clock.ClockError, room_interlude.InterludeError) as exc:
+            return jsonify(error=str(exc)), 400
+        ext.announce(info)
+        if action in ("ending", "bag_approve"):
+            _emit_room_members_changed(room)
+        if recipients and action in ("intel", "reveal", "item", "san", "hp", "read_whisper", "bag_approve"):
+            room_kp.emit(info, "book_changed", recipients)
+        return jsonify(ok=True, **result)

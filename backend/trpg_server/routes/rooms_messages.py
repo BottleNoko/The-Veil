@@ -1,9 +1,10 @@
 """房间消息、触发与节点路由：消息读写、剧本触发、角色记录、存档节点。"""
-from flask import request
+from trpg_server import room_kp as kp
+from flask import current_app, request
 from flask import session
 from trpg_server import room_interlude
-from trpg_server.room_ops import joint_turns, reply_quotes
-from trpg_server.turn_resume import reply_sources
+from trpg_server.room_ops import joint_turns, reply_quotes, teams
+from trpg_server.turn_resume import reply_sources, saved_narration
 from trpg_server.agents.trigger_system import find_trigger_definition
 from trpg_server.agents.trigger_system import record_trigger
 from trpg_server.agents.trigger_system import validate_trigger
@@ -25,9 +26,9 @@ from trpg_server.room_log import log_room_event
 from trpg_server.room_ops.access import (
     _can_access,
     _can_manage,
-    _can_manage_members,
     _denied,
     _find_member,
+    _is_active_member,
     _is_elevated,
     _require_login,
 )
@@ -68,9 +69,7 @@ def get_room_messages(room_id):
     if not _can_access(info):
         return _denied(room_id)
 
-    member = _find_member(info, user_id=session.get("user_id"), active_only=True)
-    is_kp = _is_elevated() or str((member or {}).get("room_role") or "") in {"owner", "admin"}
-    messages = visible_messages(room_dir, info, session.get("user_id"), is_kp=is_kp)
+    messages = visible_messages(room_dir, info, session["user_id"])
     limit = request.args.get("message_limit", type=int)
     if limit is not None:
         page = chat_page(messages, limit, request.args.get("before_message"))
@@ -96,64 +95,119 @@ def create_room_message(room_id):
     if not content:
         return error_response("Please provide message content", 400, "No message content")
 
-    member = _find_member(info, user_id=session["user_id"], active_only=True)
-    if not member:
-        return _denied(room_id)
-    message_type = str(data.get("type") or "player")
-    # 同一角色不能同时被 AI 与真人操作：托管期间只允许 AI 回合写入，
-    # 真人必须先收回控制权再发言。AI 回合由服务端直接落库，不走本路由。
-    from trpg_server.room_ops.ai_players import ai_controlled
+    from trpg_server.room_clock import room_lock
+    with room_lock(room_dir):
+        from trpg_server.room_ops.storage import _read_room
+        info = _read_room(room_dir)
+        member = _find_member(info, user_id=session["user_id"], active_only=True)
+        if not member:
+            return _denied(room_id)
+        message_type = str(data.get("type") or "player")
+        # 同一角色不能同时被 AI 与真人操作：托管期间只允许 AI 回合写入，
+        # 真人必须先收回控制权再发言。AI 回合由服务端直接落库，不走本路由。
+        from trpg_server.room_ops.ai_players import ai_controlled
 
-    if message_type == "player" and ai_controlled(member):
-        return error_response(
-            "该角色当前由 AI 托管，请先收回控制权再发言",
-            409,
-            "ai_controlled",
-        )
-    metadata = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
-    metadata.pop("reply_quotes", None)
-    if message_type == "kp":
-        metadata.pop("reply_to_name", None)
-    metadata.pop("speaker_character", None)
-    if message_type == "player" and metadata.get("chat_target") == "kp":
-        character = (member.get("character_card") or {}).get("name")
-        if character:
-            metadata["speaker_character"] = str(character).strip()[:64]
-    message = {
-        "id": uuid4().hex,
-        "type": message_type,
-        "sender_id": member["user_id"],
-        "sender_name": member["username"],
-        "avatar": member["avatar"],
-        "content": content,
-        "time": data.get("time") or time.strftime("%H:%M"),
-        "created_at": _timestamp(),
-        "metadata": metadata,
-    }
-    if message["type"] == "kp":
-        role = _configured_role((message.get("metadata") or {}).get("roleId") or data.get("role_id") or "kp")
-        message["sender_id"] = None
-        message["sender_name"] = data.get("sender_name") or role.get("name") or "KP"
-        message["avatar"] = normalize_avatar(data.get("avatar") or role.get("avatar"))
-    elif message["type"] == "dice":
-        message["sender_id"] = None
-        message["sender_name"] = data.get("sender_name", "骰娘")
-        message["avatar"] = ""
-    elif message["type"] == "system":
-        message["sender_id"] = None
-        message["sender_name"] = data.get("sender_name", "系统")
-        message["avatar"] = ""
-    elif message["type"] == "trigger":
-        message["sender_id"] = None
-        message["sender_name"] = data.get("sender_name") or "触发器"
-        message["avatar"] = normalize_avatar(data.get("avatar"))
+        if message_type == "kp" and not kp.is_room_kp(info, session["user_id"]):
+            return _denied(room_id)
+        if message_type == "ai_reply":
+            from trpg_server.turn_resume import pending_narration
+            meta = data.get("metadata") or {}
+            data = pending_narration(info, meta.get("aiRequestId") if isinstance(meta, dict) else None, content)
+            if data is None:
+                return _denied(room_id)
+            message_type, content = data["type"], data["content"]
+        if message_type == "player" and ai_controlled(member) and not kp.kp_seat_of(member):
+            return error_response(
+                "该角色当前由 AI 托管，请先收回控制权再发言",
+                409,
+                "ai_controlled",
+            )
+        metadata = dict(data["metadata"]) if isinstance(data.get("metadata"), dict) else {}
+        if kp.is_human_kp_mode(info):
+            # Top-level privacy flags would be discarded when constructing the stored row.
+            # Never turn a private submission into public context for a later analysis.
+            if not kp.public_payload({**data, "metadata": {}}):
+                return error_response("请通过手册收发私密内容", 400, "private_message")
+            for key in ("voice", "voice_segments"):
+                metadata.pop(key, None)  # Only the guarded voice action may stamp a message.
+            for key in ("ooc", "command"):
+                if data.get(key):
+                    metadata[key] = True
+            if message_type == "player" and kp.is_room_kp(info, member["user_id"]):
+                metadata["ooc"] = True  # A seated keeper's player card is suspended.
+        teams.mark_message(metadata, info, member if message_type in ("player", "kp") else None)
+        metadata.pop("reply_quotes", None)
+        if message_type == "kp":
+            metadata.pop("reply_to_name", None)
+            mode = metadata.setdefault("kp_speak_mode", "narrator")
+            if mode not in ("narrator", "npc") or (mode == "npc" and not metadata.get("npc_id")):
+                return error_response("请指定 NPC", 400, "invalid_kp_speaker")
+            if mode == "npc":
+                from trpg_server.agents.narrative.state_store import load_narrative_state
+                npc = load_narrative_state(room_dir).get("npc_state", {}).get(str(metadata["npc_id"]), {})
+                data["sender_name"] = str(data.get("sender_name") or npc.get("public_name") or "神秘人")[:64]
+        else:
+            metadata.pop("kp_speak_mode", None)
+            metadata.pop("npc_id", None)
+        metadata.pop("speaker_character", None)
+        if message_type == "player" and metadata.get("chat_target") == "kp":
+            character = (member.get("character_card") or {}).get("name")
+            if character:
+                metadata["speaker_character"] = str(character).strip()[:64]
+        message = {
+            "id": uuid4().hex,
+            "type": message_type,
+            "sender_id": member["user_id"],
+            "sender_name": member["username"],
+            "avatar": member.get("avatar", ""),
+            "content": content,
+            "time": data.get("time") or time.strftime("%H:%M"),
+            "created_at": _timestamp(),
+            "metadata": metadata,
+        }
+        if message["type"] == "kp":
+            role = _configured_role((message.get("metadata") or {}).get("roleId") or data.get("role_id") or "kp")
+            message["sender_id"] = None
+            message["sender_name"] = data.get("sender_name") or role.get("name") or "KP"
+            message["avatar"] = normalize_avatar(data.get("avatar") or role.get("avatar"))
+        elif message["type"] == "dice":
+            message["sender_id"] = None
+            message["sender_name"] = data.get("sender_name", "骰娘")
+            message["avatar"] = ""
+        elif message["type"] == "system":
+            message["sender_id"] = None
+            message["sender_name"] = data.get("sender_name", "系统")
+            message["avatar"] = ""
+        elif message["type"] == "trigger":
+            message["sender_id"] = None
+            message["sender_name"] = data.get("sender_name") or "触发器"
+            message["avatar"] = normalize_avatar(data.get("avatar"))
 
-    sources = reply_sources(room_id, message) if message_type == "kp" else None
-    if sources:
-        reply_quotes.save_reply(room_dir, message, sources)
-    else:
-        append_message(room_dir, message)
-    _write_room(room_dir, info)
+        if kp.sealed_message(message):
+            return error_response("请通过手册收发私密内容", 400, "private_message")
+        bag_request = message_type == "player" and kp.is_human_kp_mode(info) and content.startswith("【背包】")
+        if bag_request:
+            if info.get("archived"):
+                return error_response("房间已归档", 409, "room_archived")
+            from trpg_server.keeper_actions import bind_bag
+            bind_bag(room_dir, info, message)
+        sources = reply_sources(room_id, message) if message_type == "kp" else None
+        if sources:
+            reply_quotes.save_reply(room_dir, message, sources)
+        else:
+            append_message(room_dir, message)
+        _write_room(room_dir, info)
+        if bag_request or (message_type == "kp" and kp.is_human_kp_mode(info) and kp.public_dialogue(message)):
+            from trpg_server.keeper_extensions import announce
+            announce(info)
+        if message_type == "kp":
+            saved_narration(room_dir, info, message)
+        if kp.is_human_kp_mode(info) and kp.public_payload(data):
+            try:
+                from trpg_server.keeper_bookkeeper import schedule_auto
+                schedule_auto(room_dir, info, member, message)
+            except Exception:
+                logger.warning("Unable to schedule bookkeeping for room %s", room_id)
 
     log_room_event(
         room_dir,
@@ -166,10 +220,41 @@ def create_room_message(room_id):
         内容长度=len(content),
     )
     if data.get("collect_actions") is True:
-        window = joint_turns.enroll(room_id, info, member, message)
+        from trpg_server.room_clock import room_lock
+        with room_lock(room_dir):
+            _, info = _find_room(room_id)
+            current = _find_member(info, user_id=session["user_id"], active_only=True)
+            window = joint_turns.enroll(room_id, info, current, message, room_dir) if current else None
         if window:
             message = {**message, "joint_window": window}
+            if window["reading"]:
+                joint_turns.notify_readers(room_id)
     return success_response(message, "Room message saved successfully", 201)
+
+
+@bp.route("/api/rooms/<room_id>/reading", methods=["GET", "POST"])
+def room_reading(room_id):
+    login_error = _require_login()
+    if login_error:
+        return login_error
+    directory, info = _find_room(room_id)
+    uid = session.get("user_id")
+    if not directory or not _can_access(info) or not _find_member(info, user_id=uid, active_only=True):
+        return _denied(room_id)
+    if info.get("archived") or info.get("ai_kp_enabled") is False:
+        return success_response({"active": False})
+    data = {}
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        if (not isinstance(data, dict) or data.get("action") not in ("ready", "extend")
+                or not isinstance(data.get("id"), str)):
+            return error_response("无效的阅读操作", 400)
+    state = joint_turns.reading_status(room_id, info, uid, token=data.get("id"), action=data.get("action"))
+    if state is None:
+        return error_response("本轮阅读已结束", 409, "reading_ended")
+    if data:
+        joint_turns.notify_readers(room_id)
+    return success_response(state)
 
 
 @bp.route("/api/rooms/<room_id>/joint-turns/<batch_id>/<message_id>", methods=["POST"])
@@ -183,7 +268,7 @@ def poll_joint_turn(room_id, batch_id, message_id):
             or not _find_member(info, user_id=uid, active_only=True)):
         return _denied(room_id)
     result = joint_turns.poll(room_id, info, uid, batch_id, message_id,
-                              (request.get_json(silent=True) or {}).get("advance") is True)
+                              (request.get_json(silent=True) or {}).get("advance") is True, directory)
     if result is None:
         return error_response("Action window unavailable", 404, "行动等待已过期")
     return success_response(result, "Action status")
@@ -282,57 +367,70 @@ def trigger_room_scenario(room_id):
         return error_response("Room not found", 404, "Room not found")
     if not _can_access(info):
         return _denied(room_id)
-    if not _can_manage_members(info):
-        return _denied(room_id)
+    from trpg_server.room_clock import room_lock
+    with room_lock(room_dir):
+        from trpg_server.room_ops.storage import _read_room
+        info = _read_room(room_dir)
+        if not kp.is_room_kp(info, session["user_id"]):
+            return _denied(room_id)
 
-    data = request.get_json(silent=True) or {}
-    trigger_id = data.get("trigger_id")
-    if trigger_id in (None, ""):
-        return error_response("Please provide trigger id", 400, "No trigger id")
+        data = request.get_json(silent=True) or {}
+        trigger_id = data.get("trigger_id")
+        if trigger_id in (None, ""):
+            return error_response("Please provide trigger id", 400, "No trigger id")
 
-    scenarios_dir = _get_scenarios_dir()
-    from trpg_server.scenario_store import build_trigger_message, load_scenario_by_id
+        scenarios_dir = _get_scenarios_dir()
+        from trpg_server.scenario_store import build_trigger_message, find_trigger_by_id, load_scenario_by_id
 
-    _, scenario = load_scenario_by_id(scenarios_dir, info.get("scenario_id"), scenario_version=info.get("scenario_version"))
-    if not scenario:
-        return error_response("Scenario not found", 404, "Scenario not found")
+        _, scenario = load_scenario_by_id(scenarios_dir, info.get("scenario_id"), scenario_version=info.get("scenario_version"))
+        if not scenario:
+            return error_response("Scenario not found", 404, "Scenario not found")
 
-    room_state = read_json(room_dir / "state.json", default={})
-    new_trigger = find_trigger_definition(scenario, str(trigger_id))
-    if new_trigger:
-        validation = validate_trigger(str(trigger_id), {**(room_state if isinstance(room_state, dict) else {}), "scenario_version": info.get("scenario_version")}, scenario, audience="kp")
-        if not validation.get("ok"):
-            logger.info("trigger_rejected room_id=%s trigger_id=%s reason=%s", room_id, trigger_id, validation.get("reason"))
-            return error_response("Trigger condition is not satisfied", 409, validation.get("reason", "Trigger rejected"))
-        attachments = validation["trigger"].get("attachments", [])
-        contents = []
-        for attachment in attachments:
-            resource = attachment.get("resourceRef") or {}
-            if resource.get("content"):
-                contents.append(str(resource["content"]))
-            elif resource.get("url"):
-                contents.append(f"[{resource.get('alt')}]({resource.get('url')})")
-        trigger_message = {"sender_name": validation["trigger"].get("text") or f"触发器{trigger_id}", "content": "\n\n".join(contents), "metadata": {"trigger_id": trigger_id, "content_mode": "attachment"}}
-    else:
-        trigger_message = build_trigger_message(scenario, trigger_id)
-    if not trigger_message:
-        return error_response("Trigger not found", 404, "Trigger not found")
+        room_state = read_json(room_dir / "state.json", default={})
+        new_trigger = find_trigger_definition(scenario, str(trigger_id))
+        if new_trigger:
+            # The destination of this endpoint is always public room chat.
+            validation = validate_trigger(str(trigger_id), {**(room_state if isinstance(room_state, dict) else {}), "scenario_version": info.get("scenario_version")}, scenario, audience="player")
+            if not validation.get("ok"):
+                logger.info("trigger_rejected room_id=%s trigger_id=%s reason=%s", room_id, trigger_id, validation.get("reason"))
+                return error_response("Trigger condition is not satisfied", 409, validation.get("reason", "Trigger rejected"))
+            attachments = validation["trigger"].get("attachments", [])
+            contents = []
+            for attachment in attachments:
+                resource = attachment.get("resourceRef") or {}
+                if resource.get("content"):
+                    contents.append(str(resource["content"]))
+                elif resource.get("url"):
+                    contents.append(f"[{resource.get('alt')}]({resource.get('url')})")
+            trigger_message = {"sender_name": validation["trigger"].get("text") or f"触发器{trigger_id}", "content": "\n\n".join(contents), "metadata": {"trigger_id": trigger_id, "content_mode": "attachment"}}
+        else:
+            if (find_trigger_by_id(scenario, trigger_id) or {}).get("visibility") == "kp_only":
+                return error_response("仅 KP 可见的资料不能公开发放", 409, "visibility_denied")
+            trigger_message = build_trigger_message(scenario, trigger_id)
+        if not trigger_message:
+            return error_response("Trigger not found", 404, "Trigger not found")
 
-    message = {
-        "id": uuid4().hex,
-        "type": "trigger",
-        "sender_id": None,
-        "sender_name": trigger_message.get("sender_name", "触发器"),
-        "avatar": normalize_avatar(trigger_message.get("avatar")),
-        "content": trigger_message.get("content", ""),
-        "time": data.get("time") or time.strftime("%H:%M"),
-        "created_at": _timestamp(),
-        "metadata": trigger_message.get("metadata", {}),
-    }
-    append_message(room_dir, message)
-    _write_room(room_dir, info)
-    if new_trigger:
-        record_trigger(room_dir, str(trigger_id), reason=str(data.get("reason") or "manual trigger"))
+        message = {
+            "id": uuid4().hex,
+            "type": "trigger",
+            "sender_id": None,
+            "sender_name": trigger_message.get("sender_name", "触发器"),
+            "avatar": normalize_avatar(trigger_message.get("avatar")),
+            "content": trigger_message.get("content", ""),
+            "time": data.get("time") or time.strftime("%H:%M"),
+            "created_at": _timestamp(),
+            "metadata": trigger_message.get("metadata", {}),
+        }
+        if kp.is_human_kp_mode(info):
+            message["metadata"].pop("trigger_condition", None)
+        append_message(room_dir, message)
+        _write_room(room_dir, info)
+        if new_trigger:
+            record_trigger(room_dir, str(trigger_id), reason=str(data.get("reason") or "manual trigger"))
+    if data.get("notify_room") is True:
+        socket = current_app.extensions.get("socketio")
+        if socket:
+            socket.emit("room_messages_changed", {"room_id": room_id}, room=room_id)
     log_room_event(
         room_dir,
         user_action_text(session.get("username"), "触发了场景触发器"),
@@ -367,6 +465,9 @@ def _create_character_record_for_room(room_dir, info):
     target = _find_member(info, user_id=data.get("user_id"), username=data.get("username"), active_only=True)
     if not target:
         return error_response("Player not found in room", 404, "Player not found in room")
+    if kp.is_human_kp_mode(info) and (target.get("kp_seat") or target.get("kp_suspended") or
+            (str(target["user_id"]) != str(session["user_id"]) and not kp.is_room_kp(info, session["user_id"]))):
+        return _denied(info["id"])
     if not target.get("character_card"):
         return error_response("Player has no bound character card", 400, "No bound character card")
 
@@ -384,40 +485,8 @@ def _create_character_record_for_room(room_dir, info):
     }
 
     if record_type == "damage":
-        max_hp = max(1, _bounded_int(state.get("max_hp"), 1, 999, 1))
-        before = _bounded_int(state.get("current_hp"), 0, max_hp, max_hp)
-        major_wound = value >= max_hp / 2
-        if value > max_hp:
-            state["current_hp"] = 0
-            state["dead"] = True
-            state["dying"] = False
-            state["unconscious"] = True
-        else:
-            state["current_hp"] = max(0, before - value)
-        if major_wound:
-            state["major_wound"] = True
-        if state["current_hp"] <= 0 and not state.get("dead"):
-            if state.get("major_wound"):
-                state["dying"] = True
-            else:
-                state["unconscious"] = True
-        if state.get("dead") or state.get("dying"):
-            state["unconscious"] = True
-        record["hp_before"] = before
-        record["hp_after"] = state["current_hp"]
-        record["major_wound"] = bool(state.get("major_wound"))
-        record["dying"] = bool(state.get("dying"))
-        record["dead"] = bool(state.get("dead"))
-        state["injury_records"].insert(0, record)
-        card = target.get("character_card")
-        if isinstance(card, dict):
-            card["currentHp"] = state["current_hp"]
-            card["current_hp"] = state["current_hp"]
-            status = card.get("status") if isinstance(card.get("status"), dict) else {}
-            status["majorWound"] = bool(state.get("major_wound"))
-            status["unconscious"] = bool(state.get("unconscious"))
-            status["dead"] = bool(state.get("dead"))
-            card["status"] = status
+        from trpg_server.room_ops.cards import apply_injury
+        apply_injury(target, state, value, record)
     elif record_type == "san":
         state["current_san"] = max(0, state["current_san"] - value)
         if isinstance(target.get("character_card"), dict):
@@ -537,16 +606,22 @@ def create_room_node(room_id):
     if not _can_access(info):
         return _denied(room_id)
 
-    timestamp = int(time.time() * 1000)
-    node = {
-        "filename": f"{timestamp}.json",
-        "created_at": _timestamp(),
-        "automatic": False,
-        # 节点文件保留全量消息（供房主/管理员回溯），但响应只回当前查看者
-        # 可见的部分，避免玩家用回档接口拿到别人的定向道具卡（B2）。
-        "messages": _read_messages(room_dir),
-    }
-    write_json_atomic(room_dir / "nodes" / node["filename"], node)
+    from trpg_server.room_clock import room_lock
+    with room_lock(room_dir):
+        from trpg_server.room_ops.storage import _read_room
+        info = _read_room(room_dir)
+        from trpg_server.agents.room_state import node_state
+        timestamp = int(time.time() * 1000)
+        node = {
+            "filename": f"{timestamp}.json",
+            "created_at": _timestamp(),
+            "automatic": False,
+            # 节点文件保留全量消息（供房主/管理员回溯），但响应只回当前查看者
+            # 可见的部分，避免玩家用回档接口拿到别人的定向道具卡（B2）。
+            "messages": _read_messages(room_dir),
+            "state": node_state(room_dir),
+        }
+        write_json_atomic(room_dir / "nodes" / node["filename"], node)
     log_room_event(
         room_dir,
         user_action_text(session.get("username"), "创建了房间回档节点"),
@@ -598,11 +673,31 @@ def restore_room_node(room_id, node_filename):
     if not node_file.exists():
         return error_response("Room node not found", 404, "Room node not found")
 
-    node = read_json(node_file, default={"messages": []})
-    _write_messages(room_dir, node.get("messages", []))
-    # Saved nodes restore messages independently of the KP's rolling history.
-    info["dialogue_epoch"] = uuid4().hex
-    _write_room(room_dir, info)
+    from trpg_server.room_clock import room_lock
+    with room_lock(room_dir):
+        from trpg_server.room_ops.storage import _read_room
+        info = _read_room(room_dir)
+        node = read_json(node_file, default={"messages": []})
+        if isinstance(node.get("state"), dict):
+            restored_state = dict(node["state"])
+            restored_state.pop("keeper_extensions", None)
+            current = read_json(room_dir / "state.json", default={})
+            if isinstance(current, dict) and current.get("keeper_extensions"):
+                # Member inventory does not rewind. Keep its receipts and the live shared notes.
+                restored_state["keeper_extensions"] = current["keeper_extensions"]
+            write_json_atomic(room_dir / "state.json", restored_state)
+        if kp.is_human_kp_mode(info):
+            cursor = info.get("ai_history_synced_message_id")
+            restored = node.get("messages", [])
+            if cursor and not any(row.get("id") == cursor for row in restored):
+                info["ai_history_synced_message_id"] = restored[-1].get("id") if restored else None
+        _write_messages(room_dir, node.get("messages", []))
+        # Saved nodes restore messages independently of the KP's rolling history.
+        info["dialogue_epoch"] = uuid4().hex
+        kp.save_transition(room_dir, info)
+        if kp.is_human_kp_mode(info):
+            kp.emit(info, "keeper_changed", [m["user_id"] for m in kp.active_kp_members(info)])
+            kp.emit(info, "book_changed", [m["user_id"] for m in info["members"] if _is_active_member(m)])
     log_room_event(
         room_dir,
         user_action_text(session.get("username"), "恢复了房间回档节点"),

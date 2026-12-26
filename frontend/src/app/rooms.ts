@@ -145,6 +145,9 @@ function initRoomManagement(): void {
     document.getElementById("archiveRoom")?.addEventListener("click", () => {
         void archiveCurrentRoom();
     });
+    document.getElementById("confirmInterlude")?.addEventListener("click", () => {
+        void runRoomAction("confirmInterlude", "confirmInterlude", confirmPendingInterlude);
+    });
     document.getElementById("leaveRoom")?.addEventListener("click", () => {
         void leaveCurrentRoom();
     });
@@ -1063,6 +1066,8 @@ async function openCreateRoomModal(scenarioId?: number): Promise<void> {
     if (searchInput) searchInput.value = "";
     const modeSelect = document.getElementById("roomModeSelect") as HTMLSelectElement | null;
     if (modeSelect) modeSelect.value = "scripted";
+    const claimKp = document.querySelector<HTMLInputElement>("#claimKpOnCreate");
+    if (claimKp) claimKp.checked = false;
     updateRoomModeFields();
 
     const roomNameInput = document.getElementById("saveName") as HTMLInputElement | null;
@@ -1106,6 +1111,7 @@ async function createRoomUnlocked(): Promise<void> {
         const data = await TrpgApi.post<ApiResponse<Room>>("/api/rooms", {
             name: roomName,
             room_mode: roomMode,
+            claim_kp: document.querySelector<HTMLInputElement>("#claimKpOnCreate")?.checked === true,
             ...(scenarioId ? { scenario_id: scenarioId, scenario_title: scenarioTitle } : {}),
             visibility: (document.getElementById("roomVisibilitySelect") as HTMLSelectElement | null)?.value || "private",
         });
@@ -1126,6 +1132,10 @@ async function createRoomUnlocked(): Promise<void> {
         await enterRoom(createdRoom);
         await loadRoomsList();
 
+        if (createdRoom.kp_control === "human_assisted") {
+            showNotification("已就任主 KP，可从聊天框上方打开守密人手册", "success");
+            return;
+        }
         const roomEntrySelection = await promptRoomEntryCharacterSelection(
             "bind",
             createdRoom.id,
@@ -1698,6 +1708,7 @@ function updateRoomDetail(room: Room): void {
     void renderRoomPresetCards(room);
     renderRoomMemberList(room);
     updateStartScenarioButton(room);
+    renderInterludeProposal(room);
     const archiveButton = document.getElementById("archiveRoom") as HTMLButtonElement | null;
     if (archiveButton) {
         // 仅 scripted 房间需要先到达结局；无剧本 / 无 AI 房间可显式归档。
@@ -1749,7 +1760,7 @@ function updateRoomDetail(room: Room): void {
     if (archivedBadge) archivedBadge.style.display = room.archived ? "inline-block" : "none";
     // 房间内嵌控制台：仅显示本房间日志，房主/管理员可执行房间域命令。
     window.openRoomConsole?.(room.id, {
-        canExecute: canManageRoom(room),
+        canExecute: room.kp_control === "human_assisted" ? !!selfMember?.kp_seat : canManageRoom(room),
         archived: Boolean(room.archived),
         invisibleView: room.invisible_view === true,
     });
@@ -1771,6 +1782,77 @@ window.refreshRoomArchiveUi = (): void => {
     if (currentRoom) updateRoomDetail(currentRoom);
 };
 
+function pendingInterlude(room: Room | null) {
+    if (!room?.id || room.archived || room.invisible_view || room.interlude?.active) return null;
+    if (room.kp_control === "human_assisted" ? !activeRoomMembers(room).some(m =>
+        String(m.user_id) === String(window.currentUser?.user_id) && m.kp_seat === "primary") : !canManageRoom(room)) return null;
+    const proposal = room.interlude?.request;
+    return proposal?.id ? proposal : null;
+}
+
+function renderInterludeProposal(room: Room | null): void {
+    const bar = document.getElementById("interludeProposal");
+    const label = document.getElementById("interludeProposalLabel");
+    if (!bar || !label) return;
+    const proposal = pendingInterlude(room);
+    bar.hidden = !proposal;
+    const name = proposal?.source === "ai" ? "KP" : proposal?.by || "玩家";
+    label.textContent = proposal ? roomText("room.interlude.proposed", name + " 提议进入幕间", { name }) : "";
+    label.title = label.textContent;
+}
+
+async function confirmPendingInterlude(): Promise<void> {
+    const room = currentRoom;
+    const proposal = pendingInterlude(room);
+    if (!room || !proposal?.id) return;
+    const { id: roomId, name } = room;
+    const requestId = proposal.id;
+    const combat = document.getElementById("combatPanel");
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: roomText("room.interlude.title", "进入幕间并结算？"),
+        message: [
+            proposal.reason?.trim(),
+            combat && !combat.hidden ? roomText("room.interlude.combat", "战斗仍在进行，建议先完成战斗结算。") : "",
+            roomText("room.interlude.description", "剧情将结束，并立即结算。房间会保留，大家可以继续复盘。", { room: name }),
+        ].filter(Boolean).join("\n\n"),
+        confirmText: roomText("room.interlude.confirm", "确认进入幕间"),
+        cancelText: roomText("room.interlude.later", "稍后再说"),
+    });
+    if (!confirmed || currentRoom?.id !== roomId) return;
+    if (pendingInterlude(currentRoom)?.id !== requestId) {
+        showNotification(roomText("room.interlude.changed", "幕间提议已变更，请查看最新状态。"), "info");
+        return;
+    }
+    // 直接确认这一条提议。保留输入框草稿，避免把系统命令当成玩家行动。
+    let data: InterludeCommandData;
+    try {
+        const result = await TrpgApi.post<ApiResponse<InterludeCommandData>>(
+            `/api/rooms/${encodeURIComponent(roomId)}/interlude/start`, { request_id: requestId }
+        );
+        if (currentRoom?.id !== roomId) return;
+        if (!result?.success || !result.data?.state?.active) {
+            showNotification(result?.error || roomText("room.interlude.failed", "未能确认幕间状态，正在刷新房间。"), "error");
+            await refreshCurrentRoomMembers();
+            return;
+        }
+        data = result.data;
+        currentRoom.interlude = result.data.state;
+        renderInterludeProposal(currentRoom);
+    } catch {
+        if (currentRoom?.id !== roomId) return;
+        showNotification(roomText("room.interlude.failed", "未能确认幕间状态，正在刷新房间。"), "error");
+        await refreshCurrentRoomMembers();
+        return;
+    }
+    void refreshCurrentRoomMembers();
+    try {
+        await sendVisibleMessage("system", roomText("room.interlude.started", "已进入幕间并完成结算。") + "\n" + formatInterludeData(data));
+    } catch {
+        if (currentRoom?.id === roomId) showNotification(roomText("room.interlude.notice_failed", "已进入幕间，可用 /interlude status 查看结果。"), "info");
+    }
+    if (currentRoom?.id === roomId && data.kp_prompt) window.triggerInterludeKpOpening?.(data.kp_prompt);
+}
+
 /**
  * 收到「房间成员变化」事件时重新拉取当前房间，刷新在线状态、角色配色与成员列表。
  * 只更新成员相关 UI，不重绘聊天记录，避免打断正在阅读的消息。
@@ -1781,6 +1863,7 @@ async function refreshCurrentRoomMembers(): Promise<void> {
     try {
         const response = await TrpgApi.get<ApiResponse<Room>>(`/api/rooms/${encodeURIComponent(room.id)}?message_limit=0`);
         if (!response.success || !response.data || currentRoom?.id !== room.id) return;
+        if ((response.data.kp_revision ?? 0) < (currentRoom.kp_revision ?? 0)) return;
         const nextRoom: Room = { ...response.data, messages: currentRoom.messages ?? [], messages_before: currentRoom.messages_before ?? null };
         currentRoom = nextRoom;
         window.currentRoom = nextRoom;
@@ -1828,6 +1911,15 @@ function roomUsageText(usage: RoomUsage | undefined): string {
     return `${formatRoomTokenCount(usage.total_tokens)} tokens · ${formatRoomCosts(usage.costs)}`;
 }
 
+function keeperUsageLines(usage: RoomUsage | undefined): string[] {
+    const lines: string[] = [];
+    for (const [key, name] of [["kp_copilot", "AI 参谋"], ["kp_bookkeeper", "AI 记账"]] as const) {
+        const item = usage?.sources?.[key];
+        if (item) lines.push(`其中 ${name} · ${item.requests} 次 · 输入 ${item.prompt_tokens} / 输出 ${item.completion_tokens} · 共 ${item.total_tokens} tokens`);
+    }
+    return lines;
+}
+
 function roomUsageTooltip(usage: RoomUsage | undefined): string {
     if (!usage) return "";
     const lines = [
@@ -1837,6 +1929,7 @@ function roomUsageTooltip(usage: RoomUsage | undefined): string {
         `总 tokens：${formatRoomTokenCount(usage.total_tokens)}`,
         `累计花费：${formatRoomCosts(usage.costs)}`,
     ];
+    lines.push(...keeperUsageLines(usage));
     if (usage.updated_at) lines.push(`最后更新：${usage.updated_at}`);
     return lines.join("\n");
 }
@@ -1855,7 +1948,8 @@ function renderRoomUsage(usage: RoomUsage | undefined): void {
     }
     const rows = document.getElementById("roomModelRows");
     const models = Object.entries(usage?.models || {});
-    document.getElementById("roomModelDetails")?.toggleAttribute("hidden", !models.length);
+    const sourceLines = keeperUsageLines(usage);
+    document.getElementById("roomModelDetails")?.toggleAttribute("hidden", !models.length && !sourceLines.length);
     if (rows) rows.replaceChildren(...models.map(([name, item]) => {
         const row = document.createElement("div");
         const duration = item.timed_requests ? ((item.elapsed_ms || 0) / item.timed_requests / 1000).toFixed(1) + " 秒" : "暂无计时";
@@ -1863,6 +1957,13 @@ function renderRoomUsage(usage: RoomUsage | undefined): void {
         row.textContent = `${name} · ${item.requests} 次 · ${formatRoomTokenCount(item.total_tokens)} tokens · 平均 ${duration} · ${cost}`;
         return row;
     }));
+    if (rows) {
+        for (const line of sourceLines) {
+            const row = document.createElement("div");
+            row.textContent = line;
+            rows.append(row);
+        }
+    }
     const detail = document.getElementById("roomDetailUsage") as HTMLElement | null;
     if (detail) {
         detail.hidden = !text;
@@ -2947,6 +3048,13 @@ async function openHouseRulesModal(): Promise<void> {
             return;
         }
         const globalEnabled = response.data.global_hints_enabled !== false;
+        const pace = document.querySelector<HTMLSelectElement>("#houseRulePace");
+        if (pace) {
+            pace.value = response.data.house_rules.multiplayer_pace ?? "standard";
+            pace.disabled = !aiEnabled || !canManageRoom(currentRoom);
+            const section = document.getElementById("roomPaceSetting");
+            if (section) section.hidden = !aiEnabled;
+        }
         if (checkbox) {
             checkbox.checked = Boolean(response.data.house_rules?.action_suggestions_enabled);
             checkbox.disabled = !globalEnabled;
@@ -3090,6 +3198,7 @@ async function saveHouseRules(): Promise<void> {
         const response = await TrpgApi.put<ApiResponse<RoomHouseRulesPayload>>(`/api/rooms/${encodeURIComponent(currentRoom.id)}/house-rules`, {
             house_rules: {
                 action_suggestions_enabled: checkbox.checked,
+                multiplayer_pace: document.querySelector<HTMLSelectElement>("#houseRulePace")?.value || "standard",
                 dice_critical_threshold: readHouseRuleDiceThreshold("houseRuleDiceCritical"),
                 dice_fumble_threshold: readHouseRuleDiceThreshold("houseRuleDiceFumble"),
                 dice_animation_level: animationSelect?.value || null,
@@ -3170,7 +3279,7 @@ function updateStartScenarioButton(room: Room): void {
     const freeformRoom = room.scenario_binding === "none" || room.room_mode === "freeform";
     button.hidden =
         room.invisible_view === true ||
-        Boolean(room.scenario_started_at) ||
+        room.kp_control === "human_assisted" || Boolean(room.scenario_started_at) ||
         !aiEnabled ||
         freeformRoom ||
         !canStartRoomScenario(room);
@@ -3364,7 +3473,9 @@ function renderRoomMemberBindingRow(room: Room, member: RoomMember): string {
     const canRemove = isActive && canManage && String(member.user_id) !== String(room.creator_id);
     const canPromote = isActive && !isAiPlayer && canManage && String(member.user_id) !== String(room.creator_id) && member.room_role !== "admin";
     const canToggleAi = isActive && !isAiPlayer && Boolean(card) && (isSelf || canManage);
-    const canAct = isActive && isAiControlled;
+    // 真人主持时仅在守密人手册中手点，普通玩家和排队的自动请求均无此权限。
+    const canAct = isActive && isAiControlled && !room.archived && room.ai_kp_enabled !== false
+        && room.kp_control !== "human_assisted" && (isSelf || canManage);
     // AI 玩家可由任意活跃真人成员接管；接管即把角色卡与运行状态转给本人。
     const canTakeover = isActive && isAiPlayer;
     const cardPreviewHtml = card
@@ -3409,20 +3520,85 @@ function roomText(key: string, fallback: string, values?: Record<string, string 
     return window.TrpgI18n?.t(key, fallback, values) || fallback;
 }
 
+function renderKeeperSeats(room: Room | null, members: RoomMember[]): void {
+    const box = document.getElementById("kpSeats");
+    if (!box) return;
+    box.replaceChildren();
+    const uid = String(window.currentUser?.user_id);
+    const me = members.find(m => String(m.user_id) === uid);
+    box.hidden = !room || !me || !!room.archived || window.currentUser?.access === "SPECTATOR";
+    if (!room || !me || box.hidden) return;
+    const requests = room.kp_requests || [];
+    const row = (text: string) => {
+        const line = document.createElement("div");
+        const label = document.createElement("span");
+        label.textContent = text;
+        line.append(label);
+        box.append(line);
+        return line;
+    };
+    const button = (parent: HTMLElement, title: string, path: string, body = {}, warning = "") => {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.textContent = title;
+        parent.append(el);
+        el.onclick = async () => {
+            if (warning && !window.confirm(warning)) return;
+            const url = "/api/rooms/" + encodeURIComponent(room.id) + "/kp/" + path;
+            el.disabled = true;
+            try {
+                const response = path.startsWith("seats/")
+                    ? await TrpgApi.del<ApiResponse>(url) : await TrpgApi.post<ApiResponse>(url, body);
+                if (!response.success) throw Error(response.message || "操作未完成");
+                await refreshCurrentRoomMembers();
+            } catch (error) {
+                showNotification(roomErrorMessage(error), "error");
+            } finally { el.disabled = false; }
+        };
+    };
+    const human = room.kp_control === "human_assisted";
+    const head = row(human ? "守密人席位" : roomModeLabel(room));
+    if (me.kp_seat) button(head, "退出 KP", "step-down", { restore_card: true }, "退出后恢复原调查员卡，保留看过 KP 视角的标记。");
+    else if (requests.some(r => String(r.user_id) === uid)) head.append("申请中");
+    else button(head, "我要做 KP", "claim", {}, "就任后将挂起调查员卡并留下查看记录。普通成员需等待审批。");
+    if (!me.kp_seat && me.kp_suspended) button(head, "恢复参团", "step-down", {restore_card:true});
+    for (const seat of ["primary", "assistant"]) {
+        for (const m of members.filter(item => item.kp_seat === seat)) {
+            const line = row((seat === "primary" ? "主 KP · " : "副 KP · ") + m.username);
+            if (room.can_manage_kp_seats && seat === "assistant") {
+                button(line, "移交", "transfer", {transfer_to:m.user_id}, "将主 KP 移交给 " + m.username + "？");
+                button(line, "撤销", "seats/" + encodeURIComponent(String(m.user_id)), {}, "撤销这位副 KP 的席位？");
+            }
+        }
+    }
+    if (!room.can_manage_kp_seats) return;
+    for (const r of requests) {
+        const line = row(r.username + " 申请担任 KP");
+        const path = "requests/" + encodeURIComponent(String(r.user_id)) + "/";
+        button(line, "批准", path + "approve");
+        button(line, "拒绝", path + "reject");
+    }
+    if (human && room.ai_kp_enabled !== false) {
+        button(box, "交还 AI 主持", "release-to-ai", {}, "解散全部真人席位并将公开对话交给 AI？");
+    }
+}
+
 function renderRoomMemberList(room: Room | null): void {
     const container = document.getElementById("roomMemberList") as HTMLElement | null;
     if (!container) return;
     const emptyHtml = `<p class="home-room-members-empty">${escapeRoomHtml(roomText("home.members.empty", "加入房间后这里会显示房间成员。"))}</p>`;
     const visibleRoom = room && room.invisible_view !== true ? room : null;
     const members = visibleRoom ? activeRoomMembers(visibleRoom) : [];
+    renderKeeperSeats(visibleRoom, members);
+    renderTeamPicker(visibleRoom, members.filter(m => !m.kp_seat && !m.kp_suspended));
     if (!visibleRoom || members.length === 0) {
         container.innerHTML = emptyHtml;
         window.dispatchEvent(new CustomEvent("trpg:room-members-rendered", { detail: { room } }));
         return;
     }
     // 无卡玩家单独归入「观战」，与有卡调查员分组显示，避免混在在线/离线列表里。
-    const cardedMembers = members.filter((member) => Boolean(member.character_card?.name));
-    const spectatorMembers = members.filter((member) => !member.character_card?.name);
+    const cardedMembers = members.filter(m => !m.kp_seat && !m.kp_suspended && m.character_card?.name);
+    const spectatorMembers = members.filter(m => !m.kp_seat && !cardedMembers.includes(m));
     const groups: Array<{ key: string; fallback: string; members: RoomMember[] }> = [
         {
             key: "home.members.group.online",
@@ -3478,13 +3654,13 @@ function renderRoomMemberListItem(room: Room, member: RoomMember): string {
         avatar: TrpgAvatar.resolveAvatarSrc(member.username || "", member.avatar),
         presenceClass,
         presenceTitle,
-        username: member.username || "-",
+        username: (member.username || "-") + (member.has_seen_kp_view ? " · 曾看过 KP 视角" : ""),
         roleBadgeHtml,
         controlBadgeHtml,
         selfBadgeHtml,
         cardClass: hasCard ? "" : " is-spectator",
         cardName: hasCard
-            ? member.character_card?.name
+            ? [member.character_card?.name, member.team_name].filter(Boolean).join(" · ")
             : roomText("home.members.spectator", "观战"),
     });
 }
@@ -3976,6 +4152,7 @@ async function autoLoadLastRoom(): Promise<void> {
 
 function clearCurrentRoom(): void {
     document.getElementById("roomRecap")?.remove();
+    renderInterludeProposal(null);
     if (currentRoom?.id) window.leaveSocketRoom?.(currentRoom.id);
     currentRoom = null;
     window.currentRoom = null;
@@ -4168,6 +4345,7 @@ function roomVisibilityBadge(room: Room): string {
 }
 
 function roomModeLabel(room: Room): string {
+    if (room.kp_control === "human_assisted") return "真人 KP 主持";
     if (room.room_mode === "freeform") return "AI 自由叙事";
     if (room.room_mode === "manual" || room.ai_kp_enabled === false) return "无 AI 主持";
     return "AI 主持剧本";
@@ -4180,6 +4358,7 @@ function roomModeBadgeClass(room: Room): string {
 }
 
 function roomModeDescription(room: Room): string {
+    if (room.kp_control === "human_assisted") return "由守密人主持，聊天不会自动呼叫 AI。";
     const freeform = room.scenario_binding === "none" || room.room_mode === "freeform";
     const manual = room.ai_kp_enabled === false || room.room_mode === "manual";
     if (manual) {

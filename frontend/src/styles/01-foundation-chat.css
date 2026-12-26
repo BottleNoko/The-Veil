@@ -2056,3 +2056,184 @@ body.chat-media-lightbox-open {
 }
 
 
+
+/* 同场阅读独立于消息列表，翻历史不会触发倒计时或重播提示。 */
+.chat-catchup {
+    position: relative;
+    height: 0;
+    flex: none;
+    z-index: 3;
+}
+#chatUnread {
+    position: absolute;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    border-radius: 2em;
+    padding: 7px 15px;
+    font-size: .84rem;
+    color: var(--theme-text-primary);
+    background: var(--theme-bg-elevated);
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--theme-accent-primary);
+}
+#interludeProposal:not([hidden]) {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 10px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--theme-border-subtle);
+    color: var(--theme-text-primary);
+    background: color-mix(in srgb, var(--theme-accent-primary) 7%, var(--theme-bg-panel));
+    font-size: .9rem;
+}
+#interludeProposal i { color: var(--theme-accent-primary); }
+#interludeProposalLabel {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#confirmInterlude { flex: none; min-height: 36px; padding-inline: 13px; }
+@media (max-width: 575px) {
+    #interludeProposal:not([hidden]) { padding: 6px 10px; gap: 7px; font-size: .84rem; }
+    #confirmInterlude { min-height: 40px; }
+}
+#chatReading:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    flex: none;
+    align-items: center;
+    gap: 5px 14px;
+    padding: 8px 14px;
+    font-size: .875rem;
+    line-height: 1.45;
+    color: var(--theme-text-primary);
+    background: color-mix(in srgb, var(--theme-accent-primary) 6%, var(--theme-bg-panel));
+    border-bottom: 1px solid var(--theme-border-subtle);
+}
+#chatReading .reading-summary, #chatReading .reading-controls, #readingMembers {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+}
+#readingClock {
+    font-variant-numeric: tabular-nums;
+    min-width: 3em;
+    color: var(--theme-text-secondary);
+}
+#chatReading i {color: var(--theme-accent-primary);}
+#readingMembers {
+    flex: 1 1 8rem;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    gap: 12px;
+}
+#readingMembers span {
+    max-width: 11em;
+    flex: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#readingMembers span::before {content: "◷"; margin-right: 4px; color: var(--theme-text-secondary);}
+#readingMembers .is-ready::before {content: "✓"; font-weight: bold; color: var(--theme-success);}
+#chatReading .reading-controls {margin-left: auto;}
+#chatReading button {
+    border: 1px solid var(--theme-border-strong);
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--theme-bg-panel);
+    color: inherit;
+    font-weight: 500;
+}
+#chatReading #readingReady:not(:disabled) {
+    background: var(--theme-accent-primary);
+    color: var(--theme-text-inverse);
+    border-color: transparent;
+}
+#chatReading button:disabled {color: var(--theme-text-secondary); opacity: .8;}
+#chatReading button:not(:disabled):hover, #chatUnread:hover {box-shadow: 0 0 0 3px var(--theme-focus-ring);}
+@media (max-width: 640px) {
+    #chatReading:not([hidden]) {gap: 5px; padding: 7px 10px; font-size: .84rem;}
+    #chatReading .reading-summary {gap: 5px; flex: 1 1 0; min-width: 0;}
+    #chatReading .reading-summary strong {min-width: 0;}
+    #readingClock {flex: none;}
+    #chatReading .reading-controls {gap: 5px;}
+    #chatReading button {padding: 7px 8px; min-height: 34px;}
+    #readingMembers {order: 3; flex-basis: 100%; margin-right: 76px;}
+    #chatReading i {display: none;}
+}
+
+#roomTeam {
+    flex: none;
+    min-height: 0;
+    max-height: 68%;
+    overflow-y: auto;
+    border-bottom: 1px solid var(--theme-border-subtle);
+    color: var(--theme-text-primary);
+    background: var(--theme-bg-panel);
+    font-size: .85rem;
+}
+#roomTeam summary {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    list-style: none;
+    padding: 10px 14px;
+    cursor: pointer;
+}
+#roomTeam summary::-webkit-details-marker {display: none;}
+#roomTeam summary span {white-space: nowrap;}
+#roomTeam summary strong {margin-left: auto; color: var(--theme-accent-primary);}
+#roomTeam[open] .fa-angle-down {transform: rotate(180deg);}
+#roomTeam .team-options {padding: 0 10px 10px;}
+.team-options p {margin: 0 4px 8px; font-size: .8rem; color: var(--theme-text-muted);}
+#teamCurrent, #teamChoices small, #teamChoices strong, #chatReading .reading-summary strong, .message-team {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#teamChoices {display: grid; gap: 5px;}
+#teamCreate {display: flex; gap: 6px; margin-top: 10px;}
+#teamCreate input, #roomTeam button {
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--theme-border-subtle);
+    background: var(--theme-bg-panel-muted);
+    color: inherit;
+    min-width: 0;
+    font: inherit;
+}
+#teamCreate input {flex: 1;}
+#teamChoices button {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    text-align: left;
+    align-items: center;
+    column-gap: 7px;
+}
+#teamChoices small {grid-area: 2/1; color: var(--theme-text-secondary);}
+#teamChoices span {grid-area: 1/2/3; color: var(--theme-accent-primary);}
+#teamChoices button:disabled, #roomTeam button:hover {
+    opacity: 1;
+    border-color: var(--theme-accent-primary);
+    background: color-mix(in srgb, var(--theme-accent-primary) 10%, var(--theme-bg-panel));
+}
+#teamError:not(:empty) {color: var(--theme-danger); padding: 7px 0 0;}
+#roomTeam[aria-busy] button {pointer-events: none;}
+.message-team {font-size: .75rem; max-width: 8em; color: var(--theme-text-secondary);}
+.message-team i {color: var(--theme-accent-primary);}
+#chatReading .reading-summary strong {max-width: 12em;}
+
+#kpSeats {padding: 10px 12px; font-size: 12px; border-bottom: 1px solid #a78bfa44; background: #a78bfa0c; max-height: 34vh; overflow: auto; flex-shrink: 0;}
+#kpSeats div {display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 3px 0;}
+#kpSeats span {flex: 1; overflow-wrap: anywhere;}
+#kpSeats div:first-child {font-weight: 650;}
+#kpSeats button, #keeperVoice {color: inherit; border: 1px solid #a78bfa66; background: #9e79dc18; border-radius: 6px; padding: 5px 7px;}
+#kpSeats button:hover {background: #a78bfa35;}
+#keeperVoice {max-width: 9em; font-size: 13px;}
+#keeperVoice option {color: #261f32; background: #faf8fc;}

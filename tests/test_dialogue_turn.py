@@ -4,7 +4,7 @@ import re
 import pytest
 
 from test_hint_guard import _reset_response_caches
-from test_kp_reply_quotes import ask, room, save, say
+from test_kp_reply_quotes import ask, room, say
 from test_scene_presence import bundle
 from trpg_server import room_rules
 from trpg_server.agents import turn_pipeline
@@ -15,6 +15,17 @@ from trpg_server.agents.narrative.store import save_bundle
 MARTIN = "马丁把皮套带子从手上松开，另一只手已经摸进大衣口袋，抽出一本翻得起毛的小本子。“找朋友。”"
 ANSWER_MARTIN = "好的，如果有需要，我们会叫你的，对马丁说道"
 WOMAN = "女人抬头看向你，低声说：“还有事吗？”"
+
+
+def public_turn(room, client, source, request_id):
+    """Use the browser's public turn path, then simulate the two readers finishing."""
+    from test_multiplayer_pace import mark, status
+    answer = ask(client, source["content"], [source["id"]], request_id, publish_reply=True)
+    for reader in (room.a, room.b):
+        phase = status(reader)
+        if phase["active"]:
+            mark(reader, phase["id"], "ready")
+    return answer
 
 
 @pytest.fixture
@@ -50,14 +61,13 @@ def dialogue(room, tmp_path, monkeypatch):
         request_id = f"ai-dialogue-{sequence}"
         room.reply = reply or "不该由模型回答。"
         before = len(room.calls)
-        answer = ask(client, text, [source["id"]], request_id)
+        answer = public_turn(room, client, source, request_id)
         if reply is None:
             assert len(room.calls) == before, text
             assert answer and voices[-1] == answer
         else:
             assert len(room.calls) == before + 1, answer
             assert reply in answer
-        save(client, answer, request_id)
         return answer
 
     room.turn = turn

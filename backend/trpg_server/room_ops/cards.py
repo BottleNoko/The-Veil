@@ -387,9 +387,48 @@ def pause_incompatible_bindings(info, ruleset_id):
     return paused
 
 def _recalculate_character_state(state):
-    damage = sum(_bounded_int(record.get("value", record.get("damage")), 0, 999, 0) for record in state.get("injury_records", []))
+    damage = sum(_bounded_int(record.get("value", record.get("damage")), 0, 999, 0)
+                 * (-1 if record.get("type") == "heal" else 1) for record in state.get("injury_records", []))
     san_loss = sum(_bounded_int(record.get("value", record.get("loss")), 0, 999, 0) for record in state.get("sanity_records", []))
-    state["current_hp"] = max(0, state["max_hp"] - damage)
+    state["current_hp"] = max(0, min(state["max_hp"], state["max_hp"] - damage))
     # 理智从「初始值 = POW」起算，而不是从上限（99 − 克苏鲁神话）起算。
     san_base = _bounded_int(state.get("initial_san"), 0, state["max_san"], state["max_san"])
     state["current_san"] = max(0, min(state["max_san"], san_base - san_loss))
+
+
+def apply_injury(target, state, value, record):
+    """Apply the same wound rules for character records and keeper adjustments."""
+    max_hp = max(1, _bounded_int(state.get("max_hp"), 1, 999, 1))
+    before = _bounded_int(state.get("current_hp"), 0, max_hp, max_hp)
+    major_wound = value >= max_hp / 2
+    if value > max_hp:
+        state["current_hp"] = 0
+        state["dead"] = True
+        state["dying"] = False
+        state["unconscious"] = True
+    else:
+        state["current_hp"] = max(0, before - value)
+    if major_wound:
+        state["major_wound"] = True
+    if state["current_hp"] <= 0 and not state.get("dead"):
+        if state.get("major_wound"):
+            state["dying"] = True
+        else:
+            state["unconscious"] = True
+    if state.get("dead") or state.get("dying"):
+        state["unconscious"] = True
+    record["hp_before"] = before
+    record["hp_after"] = state["current_hp"]
+    record["major_wound"] = bool(state.get("major_wound"))
+    record["dying"] = bool(state.get("dying"))
+    record["dead"] = bool(state.get("dead"))
+    state["injury_records"].insert(0, record)
+    card = target.get("character_card")
+    if isinstance(card, dict):
+        card["currentHp"] = state["current_hp"]
+        card["current_hp"] = state["current_hp"]
+        status = card.get("status") if isinstance(card.get("status"), dict) else {}
+        status["majorWound"] = bool(state.get("major_wound"))
+        status["unconscious"] = bool(state.get("unconscious"))
+        status["dead"] = bool(state.get("dead"))
+        card["status"] = status

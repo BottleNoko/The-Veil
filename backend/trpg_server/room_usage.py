@@ -44,6 +44,7 @@ def empty_usage(room_id: str = "") -> dict[str, Any]:
         "cached_tokens": 0,
         "costs": {},
         "models": {},
+        "sources": {},
         "updated_at": "",
     }
 
@@ -96,6 +97,10 @@ def _normalize(raw: Any, room_id: str = "") -> dict[str, Any]:
             if isinstance(item, dict)
         }
     data["updated_at"] = str(raw.get("updated_at") or "")
+    if isinstance(raw.get("sources"), dict):
+        data["sources"] = {key: {field: _as_int(row.get(field)) for field in
+                                ("requests", "prompt_tokens", "completion_tokens", "total_tokens")}
+                           for key, row in raw["sources"].items() if isinstance(row, dict)}
     return data
 
 
@@ -231,6 +236,12 @@ def record_room_usage(room_dir: Path, usage: dict[str, Any], *, config_dir: Path
         data["completion_tokens"] += completion_tokens
         data["total_tokens"] += total_tokens
         data["cached_tokens"] += cached_tokens
+        source = str(usage.get("source") or usage.get("task") or "").strip()
+        if source:
+            bucket = data["sources"].setdefault(source, {})
+            for key, count in (("requests", 1), ("prompt_tokens", prompt_tokens),
+                               ("completion_tokens", completion_tokens), ("total_tokens", total_tokens)):
+                bucket[key] = bucket.get(key, 0) + count
         if cost:
             data["costs"][currency] = round(float(data["costs"].get(currency, 0.0)) + cost, 6)
         model_entry = data["models"].setdefault(

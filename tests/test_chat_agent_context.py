@@ -378,7 +378,11 @@ def test_post_ai_request_retries_json_object_when_provider_requires_json(monkeyp
 
 
 def test_room_message_logs_display_name_without_content(monkeypatch, caplog, tmp_path):
+    import json
+    from trpg_server import logging_config, room_log
+
     room_info = {
+        "id": "room-1",
         "members": [
             {
                 "user_id": 1,
@@ -388,21 +392,10 @@ def test_room_message_logs_display_name_without_content(monkeypatch, caplog, tmp
             }
         ]
     }
-    messages = []
     room_dir = tmp_path / "room-1"
     room_dir.mkdir(parents=True, exist_ok=True)
-
-    # 视图函数已按域拆到 rooms_messages，monkeypatch 必须打到视图所在模块。
-    import trpg_server.routes.rooms_messages as rooms_routes
-    from trpg_server import logging_config, room_log
-
-    def write_messages(room_dir, saved):
-        messages[:] = saved
-
-    monkeypatch.setattr(rooms_routes, "_find_room", lambda room_id: (room_dir, room_info))
-    monkeypatch.setattr(rooms_routes, "_read_messages", lambda room_dir: messages.copy())
-    monkeypatch.setattr(rooms_routes, "_write_messages", write_messages)
-    monkeypatch.setattr(rooms_routes, "_write_room", lambda room_dir, info: None)
+    # 消息路由在房间锁内重新读取成员，使用真实的隔离房间覆盖两次校验。
+    (room_dir / "info.json").write_text(json.dumps(room_info), encoding="utf-8")
     # 房间事件现在写入房间内嵌控制台日志（房间目录内），不再刷服务器控制台。
     monkeypatch.setattr(
         room_log,
@@ -423,6 +416,7 @@ def test_room_message_logs_display_name_without_content(monkeypatch, caplog, tmp
 
     app = Flask(__name__)
     app.secret_key = "test"
+    app.config.update(ROOMS_DIR=tmp_path, CONFIG_DIR=tmp_path / "config")
     with app.test_request_context(
         "/api/rooms/room-1/messages",
         method="POST",
@@ -434,6 +428,7 @@ def test_room_message_logs_display_name_without_content(monkeypatch, caplog, tmp
 
     assert status == 201
     assert response.get_json()["data"]["content"] == "hello from player"
+    assert json.loads((room_dir / "messages.json").read_text())[0]["content"] == "hello from player"
 
     entries = room_log.read_room_log(room_dir)["entries"]
     assert len(entries) == 1

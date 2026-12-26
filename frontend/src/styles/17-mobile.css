@@ -779,6 +779,12 @@
         right: 12px;
         bottom: calc(168px + var(--safe-bottom));
     }
+    .home-chat-body:has(#interludeProposal:not([hidden])) .ws-layout-float {
+        bottom: calc(224px + var(--safe-bottom));
+    }
+    /* 输入提示和阅读条会改变底栏高度，确认操作放在远离右侧悬浮球的一端。 */
+    #interludeProposal i { display: none; }
+    #confirmInterlude { order: -1; }
 
     /* ----------------------------------------------------------------------
        剧本 / 角色卡 / 房间管理 / 个人主页 / 设置页

@@ -1,0 +1,167 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'unsafe-inline'; style-src 'self' file: 'unsafe-inline'">
+<link rel="stylesheet" href="book.css">
+<div id="chatComposer" style="position:fixed;bottom:16px;right:10px;width:90vw">
+ <textarea id="chatInput"></textarea><button id="sendButton">发送</button>
+</div>
+<div id="chatHistory">
+ <div class="message" id="bubble"><span class="message-meta"></span></div>
+ <div class="message" id="replay"><span class="message-meta"></span></div>
+</div>
+<div id="roomModelDetails" hidden><div id="roomModelRows"></div></div>
+<div id="roomDetailUsage"></div><div id="roomAiKeeperHouseRules"></div>
+<output id="result">pending</output>
+<script>
+const LATEX_SANITIZE_ATTRS=[],TrpgImmersiveSettingsModule={init(){}};
+</script>
+<script src="chat.js"></script>
+<script src="rooms.js"></script>
+<script src="voice.js"></script>
+<script src="illustration.js"></script>
+<script src="index.js"></script>
+<script src="book.js"></script>
+<script>
+(async()=>{
+ const failures=[],writes=[],out=[],listeners={},ambients=[];
+ const check=(value,label)=>{if(!value)failures.push(label)};
+ const tick=()=>new Promise(resolve=>setTimeout(resolve,25));
+ const $=sel=>document.querySelector(sel),root=()=>$('#ivbook');
+ const button=(label,box=root())=>[...box.querySelectorAll('button')].find(b=>b.textContent===label);
+ const click=(label,box=root())=>{
+   const b=button(label,box);
+   if(!b||b.disabled)throw Error('missing button '+label);
+   for(let d=b.closest('details');d;d=d.parentElement.closest('details'))d.open=true;
+   b.click();
+ };
+ const fill=(label,value)=>{
+   const node=[...root().querySelectorAll('label')].find(n=>n.firstElementChild.textContent===label).querySelector('input');
+   node.value=value;node.dispatchEvent(new Event('input',{bubbles:true}))
+ };
+ const last=()=>writes.at(-1);
+ const members=[{user_id:2,kp_seat:'assistant'}, {user_id:3,kp_seat:'primary'},
+   {user_id:4,character_card:{id:'4',name:'米亚'}}];
+ const room=currentRoom=window.currentRoom={id:'r',creator_id:2,kp_control:'human_assisted',kp_revision:1,dialogue_epoch:1,members};
+ window.currentUser={user_id:2,role:'USER'};
+ const secret='私密分析 <img src=secret>',mood='秘密的雷雨',picture='城堡暗影';
+ const item=(id,kind,params)=>({id,kind,params,status:'pending',reason:'私有理由'+id});
+ const card={id:'c',trigger:'manual',status:'pending',summary:secret,created_at:'2026-12-27T11:00',items:[
+   item('hit','hp',{user_id:'4',delta:-2}),item('time','clock',{id:'危险',delta:1}),
+   item('check','check_hint',{user_id:'4',skill:'聆听',difficulty:'hard',bonus_dice:-1})]};
+ const ext={bookkeeper_mode:'after_kp',suggestions:[],ambience:{scene:'门厅',music:true,ambient:true,illustration:true,
+   voice:true,message_id:'kp1',profile:'suspense'},ai_enabled:true,whispers:[],advisor:[],notes:[],bag_requests:[]};
+ const snapshot={extensions:ext,npcs:[],players:[{user_id:'4',card:members[2].character_card,clues:[],intel:[]}],
+   world:{nodes:[],flags:{},clocks:{}},assets:{clues:[],objects:[],materials:[],props:[]}};
+ let refreshes=0,usageRefreshes=0,pause=false,finish,allowed=true,ambientEnabled=true;
+ window.alert=t=>failures.push('alert '+t);window.confirm=()=>true;
+ window.io=()=>({on(k,fn){listeners[k]=fn},emit(){}});
+ window.readingPanel={schedule(){},changed(){}};
+ window.refreshRoomUsage=()=>{usageRefreshes++};
+ window.refreshCurrentRoomMembers=()=>{};
+ window.reloadRoomMessages=()=>{refreshes++};window.showNotification=()=>{};
+ window.TrpgImmersiveAmbient={isEnabled:()=>ambientEnabled,setEnabled:v=>{ambientEnabled=v},apply:plan=>ambients.push(plan)};
+ window.TrpgApi={
+   get:async(url,opts)=>{
+     check(url==='/api/immersive/rooms/r/state'&&opts.headers['X-Book-User']==='2','immersive identity');
+     return {success:true,data:{audio_blocks:{ambient:allowed},ambient_plan:{kind:'ambient',room_id:'r',scene:'旧雨'}}}
+   },
+   post:async(...args)=>{out.push(args);return {ok:true}}
+ };
+ window.fetch=async(url,options)=>{
+   const res=v=>({ok:true,json:async()=>structuredClone(v)});
+   check(options.cache==='no-store'&&options.headers['X-Book-User']===String(currentUser.user_id),'no-store and identity');
+   if(!options.body)return res(url.includes('/keeper/')?snapshot:{doc:{notes:[],clues:[],drafts:{}},rev:0,shared:[]});
+   const data=JSON.parse(options.body);writes.push(data);
+   check(url.endsWith('/keeper/r'),'private endpoint');
+   if(data.action==='analyze_suggestions'){
+     if(pause)await new Promise(resolve=>finish=resolve);
+     ext.suggestions=[card]
+   }else if(['apply_suggestions','dismiss_suggestion'].includes(data.action)){
+     check(data.suggestion_id==='c','card id');
+     for(const row of card.items)if(row.status==='pending'&&(!data.item_ids||data.item_ids.includes(row.id)))
+       row.status=data.action==='apply_suggestions'?'applied':'dismissed';
+     if(!card.items.some(i=>i.status==='pending'))card.status='applied'
+   }else if(data.action==='voice_message')ext.ambience.voiced=true;
+   else check(['ambience_music','ambience_illustration'].includes(data.action),'known private operation');
+   return res({ok:true})
+ };
+ initWebSocket();
+ const book=window.TrpgAppPlugins['investigator-book'].mountBook();
+ TrpgImmersive.setRoom(room);
+ await tick();
+ check(ambients.at(-1)?.scene==='旧雨','ambient resume');
+ listeners.immersive_music({room_id:'another',kind:'ambient',scene:'串房'});
+ listeners.immersive_music({room_id:'r',kind:'ambient',scene:'雨'});
+ check(ambients.length===2&&ambients[1].scene==='雨','room filtered ambient');
+ allowed=false;TrpgImmersive.refreshState();await tick();
+ listeners.immersive_music({room_id:'r',kind:'ambient',scene:'禁用'});
+ check(!ambientEnabled&&ambients.length===2,'ambient opt-out');
+ const stats=(requests,total)=>({requests,total_tokens:total,prompt_tokens:total-1,completion_tokens:1});
+ renderRoomUsage({...stats(5,234),sources:{kp_bookkeeper:stats(2,123),kp_copilot:stats(3,111)}});
+ for(const text of [$('#roomDetailUsage').title,$('#roomModelRows').textContent])
+   check(text.includes('AI 参谋 · 3 次')&&text.includes('AI 记账 · 2 次')&&text.includes('123 tokens'),'token breakdown');
+ const rule='kp_bookkeeper_mode',def={type:'enum',group:'ai_kp',default:'manual',values:['manual','after_kp','after_player'],
+   label:'记账方式',option_labels:{after_kp:{'zh-CN':'KP 发言后','en-US':'After KP'}}};
+ const payload={definitions:{[rule]:def},house_rules:{[rule]:'after_kp'}};
+ renderAiKeeperHouseRules(payload);
+ const select=()=>$('#roomAiKeeperHouseRules select');
+ check(!select().disabled&&select().value==='after_kp'&&select().options.length===3&&select().selectedOptions[0].text==='KP 发言后','house rule');
+ room.creator_id=4;document.documentElement.lang='en-US';renderAiKeeperHouseRules(payload);
+ check(select().disabled&&select().selectedOptions[0].text==='After KP','nonmanager read-only');
+ document.documentElement.lang='zh-CN';
+ click('守密人手册');click('AI 辅助');
+ check($('.iv-ledger').textContent.includes('KP 发言后')&&$('.iv-ambience').textContent.includes('门厅')&&!writes.length,'no automatic approval');
+ click('立即分析本轮');await tick();
+ check(last().action==='analyze_suggestions'&&writes.length===1&&usageRefreshes>0,'manual analysis');
+ check(!!$('#ivbook [data-unread="1"]')&&$('.iv-proposal').textContent.includes(secret)&&!$('.iv-proposal img'),'badge and escape');
+ check($('.iv-proposal').textContent.includes('米亚')&&$('.iv-proposal').textContent.includes('惩罚1 骰'),'targets and dice');
+ const pane=$('#ivbook .iv-pane').getBoundingClientRect(),list=$('#ivbook .iv-list');
+ check(pane.width<=innerWidth+1&&pane.left>=-1&&list.scrollWidth<=list.clientWidth+2,'panel fits '+innerWidth);
+ check(innerWidth>700||$('#ivbook .iv-width').offsetWidth===0,'mobile drawer');
+ const approve=()=>button('确认勾选落盘');
+ check(approve().disabled&&document.querySelectorAll('.iv-proposal input').length===2,'opt-in only');
+ $('.iv-proposal input').click();
+ listeners.keeper_changed({room_id:'r'});await tick();
+ check($('.iv-proposal input').checked&&!approve().disabled,'selection survives refresh');
+ click('确认勾选落盘');await tick();
+ check(last().action==='apply_suggestions'&&last().item_ids.join()==='hit'&&!last().push_check&&approve().disabled,'only selected hp');
+ click('推送骰桌');await tick();
+ check(last().item_ids.join()==='check'&&last().push_check===true&&!button('推送骰桌'),'check pushed separately');
+ click('忽略');await tick();
+ check(last().action==='dismiss_suggestion'&&!last().item_ids&&!$('.iv-proposal')&&!$('#ivbook [data-unread="1"]'),'dismiss leftovers');
+ $('.iv-ambience').open=true;
+ fill('氛围词',mood);click('切换配乐');await tick();
+ check(last().action==='ambience_music'&&last().mode==='music'&&last().mood===mood,'score');
+ click('切换环境音');await tick();
+ check(last().mode==='ambient'&&last().mood===mood,'ambient');
+ fill('画面提示',picture);click('生成当前场景配图');await tick();
+ check(last().action==='ambience_illustration'&&last().prompt===picture,'illustration');
+ click('为最近一条 KP 旁白配音');await tick();
+ check(last().action==='voice_message'&&last().message_id==='kp1'&&refreshes===1&&!button('为最近一条 KP 旁白配音'),'voice ready');
+ const narration={id:'kp2',type:'kp',metadata:{kp_speak_mode:'npc'}};
+ attachKeeperVoiceAction($('#bubble'),narration);
+ click('配音',$('#bubble'));await tick();
+ const [url,data,options]=out.at(-1);
+ check(url.endsWith('/keeper/r')&&data.message_id==='kp2'&&data.action==='voice_message'&&options.headers['X-Book-User']==='2','bubble identity');
+ const voiced={...narration,metadata:{...narration.metadata,voice:{engine:'system',segments:[{kind:'narrator',text:'旁白'}]}}};
+ for(const extra of [voiced,{...narration,type:'player'},{...narration,metadata:{...narration.metadata,private:true}}])
+   attachKeeperVoiceAction($('#replay'),extra);
+ TrpgVoice.attachMessageButton($('#replay'),voiced);
+ check(!!$('#replay .voice-replay-btn')&&!$('#replay .keeper-voice-action'),'existing player replay');
+ listeners.room_messages_changed({room_id:'other'});check(refreshes===2,'no cross-room refresh');
+ listeners.room_messages_changed({room_id:'r'});check(refreshes===3,'room refresh');
+ ext.ai_enabled=false;listeners.keeper_changed({room_id:'r'});await tick();
+ check(!button('立即分析本轮')&&!button('切换配乐'),'manual restrictions');
+ ext.ai_enabled=true;listeners.keeper_changed({room_id:'r'});await tick();
+ pause=true;click('立即分析本轮');await tick();
+ listeners.kp_changed({room_id:'r',active_kp_ids:['3'],kp_revision:2});
+ check(root().hidden&&!root().textContent.includes(secret)&&$('#bubble .keeper-voice-action').hidden,'immediate revocation');
+ finish();await tick();
+ check(!root().textContent.includes(secret)&&out.length===1&&!$('#chatInput').value,'no late response or public post');
+ check(![secret,mood,picture,'私有理由'].some(t=>JSON.stringify(localStorage).includes(t)),'no private cache');
+ book.unmount();
+ return failures.join(', ')||'PASS'
+})().then(value=>document.querySelector('#result').textContent=value)
+  .catch(error=>document.querySelector('#result').textContent=String(error.stack||error));
+</script>

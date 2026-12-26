@@ -11,7 +11,7 @@ from trpg_server.room_clock import room_lock
 
 REQUEST = re.compile(
     r"【背包】(?P<action>使用|消耗|转交)(?P<kind>物品|武器)「(?P<name>[^「」\r\n]{1,100})」×(?P<count>[1-9]\d{0,2})"
-    r"(?: 给「(?P<recipient>[^「」\r\n]{1,100})」#(?P<target>[0-9]{1,20}))?"
+    r"(?: 给「(?P<recipient>[^「」\r\n]{1,100})」#(?P<target>[0-9]{1,20}|ai-player:[a-f0-9]{32}))?"
     r"(?:〔(?P<nonce>[a-f0-9]{12})〕)?(?:[，。 ](?P<purpose>[^\r\n]{1,200}))?"
 )
 
@@ -31,9 +31,9 @@ def row_for(card, key, name):
     return found[0] if found else None
 
 
-def inspect_request(info, uid, req):
+def inspect_request(info, uid, req, *, human_keeper=False):
     from trpg_server.room_ops.ai_players import control_mode_of
-    if info.get("archived") or info.get("ai_kp_enabled") is False:
+    if info.get("archived") or (not human_keeper and info.get("ai_kp_enabled") is False):
         raise ValueError("房间当前不支持 AI 裁定")
     actor = participant(info, uid)
     if control_mode_of(actor) == "ai":

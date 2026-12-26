@@ -101,8 +101,7 @@
     function mountMap(host, ctx) {
         if (!host || !ctx || !ctx.room || !ctx.room.id) return { destroy: function () {} };
 
-        var permissions = Array.isArray(ctx.permissions) ? ctx.permissions : [];
-        var canManage = permissions.indexOf("token.move.dm") >= 0 || permissions.indexOf("map.edit") >= 0;
+        // Only the server projection can grant access to an unmasked map.
         var destroyed = false;
         var mapState = null;
         var combat = { active: false };
@@ -357,7 +356,7 @@
         }
 
         function updateFogToggle() {
-            var show = (canManage || serverCanManage) && fogState.enabled === true;
+            var show = (serverCanManage) && fogState.enabled === true;
             fogToggle.hidden = !show;
             fogToggle.textContent = fogHidden ? "显示迷雾" : "隐藏迷雾";
         }
@@ -838,7 +837,7 @@
 
         function canMove(token) {
             if (journey && journey.readOnly()) return false;
-            if (canManage || serverCanManage) return true;
+            if (serverCanManage) return true;
             if (playerMoveAllowed === false) return false;
             return String(token.owner_user_id || "") === String(ctx.user.id || "");
         }
@@ -1397,7 +1396,7 @@
                     }));
                 }
             }
-            if (canManage || serverCanManage) {
+            if (serverCanManage) {
                 menu.appendChild(menuButton("删除棋子", true, function () {
                     deleteToken(token);
                 }));
@@ -1709,7 +1708,7 @@
                 notify("分队地图仅供查看。", "info");
                 return;
             }
-            if (!canManage && !serverCanManage) {
+            if (!serverCanManage) {
                 notify("只有房主或房管可以编辑地图。", "info");
                 return;
             }
@@ -2195,7 +2194,7 @@
         function memberSignature(room) {
             var members = room && Array.isArray(room.members) ? room.members : [];
             return members.map(function (member) {
-                return String((member && member.user_id) || "");
+                return String((member && member.user_id) || "") + "/" + (member.kp_seat || "-");
             }).sort().join(",");
         }
 
@@ -2203,6 +2202,16 @@
             var next = memberSignature(room);
             if (next === memberKey) return;
             memberKey = next;
+            if (room && room.kp_control) {
+                serverCanManage = false;
+                hideMenu();
+                hidePanel();
+                dragging = null;
+                mapState = null;
+                sceneBinding = null;
+                loadSeq++;
+                scheduleDraw();
+            }
             window.clearTimeout(memberTimer);
             memberTimer = window.setTimeout(function () {
                 loadMap(true);

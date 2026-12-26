@@ -16,6 +16,7 @@
     let initialized = false;
     // 轮询去重：状态没变时不重绘 DOM，避免每 3 秒整块 innerHTML 重建。
     let lastPayloadKey = "";
+    let viewRevision = 0;
 
     function byId<T extends HTMLElement>(id: string): T | null {
         return document.getElementById(id) as T | null;
@@ -66,27 +67,51 @@
         const collapsed = window.localStorage.getItem(COLLAPSED_KEY) !== "1";
         window.localStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "0");
         applyCollapsed();
+        if (!collapsed) revealActor(byId("combatOrder"));
     }
 
     function hidePanel(): void {
+        state = null;
+        awaitingRoll = false;
         formAction = null;
         awaitingActor = "";
         lastPayloadKey = "";
+        byId<HTMLDialogElement>("combatRoster")?.close();
         const panel = byId("combatPanel");
         if (panel) panel.hidden = true;
-        renderForm();
+        for (const id of ["combatOrder", "combatRosterList", "combatCurrent", "combatActions", "combatForm", "combatLog"]) {
+            byId(id)?.replaceChildren();
+        }
+    }
+
+    // Only scroll the list. Moving the page would interrupt chat history reading.
+    function revealActor(list: HTMLElement | null): void {
+        const actor = list?.querySelector<HTMLElement>(".is-current");
+        if (!list || !actor || !list.clientHeight) return;
+        const a = actor.getBoundingClientRect(), box = list.getBoundingClientRect();
+        if (a.top < box.top || a.bottom > box.top + list.clientHeight)
+            list.scrollTop += a.top - box.top - Math.max(0, (list.clientHeight - a.height) / 2);
+        if (a.left < box.left || a.right > box.left + list.clientWidth)
+            list.scrollLeft += a.left - box.left - Math.max(0, (list.clientWidth - a.width) / 2);
+    }
+
+    function renderRoster(): void {
+        const list = byId("combatRosterList");
+        const title = byId("combatRosterTitle");
+        const source = byId("combatOrder");
+        if (!list || !source || !title) return;
+        title.textContent = `战斗顺序 · ${source.children.length} 人`;
+        list.replaceChildren(...Array.from(source.children, row => row.cloneNode(true)));
     }
 
     function renderOrder(): void {
         const container = byId("combatOrder");
         if (!container) return;
         const order = state?.order || [];
-        if (order.length === 0) {
-            container.innerHTML = "";
-            return;
-        }
+        const count = byId("combatRosterCount");
+        if (count) count.textContent = `全员 ${order.length}`;
         container.innerHTML = order
-            .map((item) => {
+            .map((item, index) => {
                 const hp = safeNum(item.hp, 0);
                 const maxHp = Math.max(1, safeNum(item.max_hp, hp || 1));
                 const percent = Math.max(0, Math.min(100, Math.round((hp / maxHp) * 100)));
@@ -108,19 +133,20 @@
                 return `
                     <div class="combat-order-row ${isCurrent ? "is-current" : ""} ${sideClass}">
                         <div class="combat-order-head">
-                            <span class="combat-order-name">${escapeHtml(item.name)}</span>
+                            <span class="combat-order-name"><span class="combat-rank">${index+1}</span>${escapeHtml(item.name)}</span>
                             ${isCurrent ? '<span class="combat-order-turn">当前</span>' : ""}
                         </div>
-                        <div class="combat-order-hp" role="progressbar" aria-valuemin="0" aria-valuemax="${maxHp}" aria-valuenow="${hp}">
+                        ${item.hp == null ? "" : `<div class="combat-order-hp" role="progressbar" aria-valuemin="0" aria-valuemax="${maxHp}" aria-valuenow="${hp}">
                             <span style="width: ${percent}%"></span>
-                        </div>
+                        </div>`}
                         <div class="combat-order-meta">
-                            <span class="combat-order-number">HP ${hp}/${maxHp}</span>
+                            <span class="combat-order-number">${item.hp == null ? "HP 未知" : `HP ${hp}/${maxHp}`}</span>
                             ${tags.join("")}
                         </div>
                     </div>`;
             })
             .join("");
+        if (byId<HTMLDialogElement>("combatRoster")?.open) renderRoster();
     }
 
     function renderCurrent(): void {
@@ -158,6 +184,10 @@
         if (!state.can_act) {
             const waiting = state.current ? escapeHtml(state.current) : "其他行动者";
             container.innerHTML = `<p class="combat-waiting">等待 <strong>${waiting}</strong> 行动</p>`;
+            if (state.is_manager) {
+                if (state.can_advance) container.insertAdjacentHTML("beforeend", '<button type="button" class="combat-action-btn" data-combat-action="next">推进回合</button>');
+                container.insertAdjacentHTML("beforeend", '<button type="button" class="combat-action-btn is-danger" data-combat-action="end">结束战斗</button>');
+            }
             return;
         }
         const manager = state.is_manager === true;
@@ -201,7 +231,7 @@
         const targetOptions = targets
             .map(
                 (target) =>
-                    `<option value="${escapeHtml(target.name)}">${escapeHtml(target.name)}（HP ${safeNum(target.hp, 0)}）</option>`,
+                    `<option value="${escapeHtml(target.name)}">${escapeHtml(target.name)}${target.hp == null ? "" : `（HP ${safeNum(target.hp, 0)}）`}</option>`,
             )
             .join("");
         const title = action === "attack" ? "近战攻击" : action === "shoot" ? "射击" : "战技";
@@ -276,6 +306,7 @@
     }
 
     function render(payload: CombatStatePayload): void {
+        const changed = !state?.active || state.current !== payload.current;
         state = payload;
         // 桌面条回合胶囊按同一份战斗状态更新；核心不解析规则语义。
         window.dispatchEvent(new CustomEvent("trpg:combat-changed", { detail: { state: payload } }));
@@ -299,6 +330,7 @@
         renderActions();
         renderForm();
         renderLog();
+        if (changed) revealActor(byId("combatOrder"));
     }
 
     function setBusyUi(value: boolean): void {
@@ -339,13 +371,16 @@
 
     async function submitAction(payload: CombatActionRequest): Promise<void> {
         if (!roomId || busy) return;
+        const revision = viewRevision;
         busy = true;
         setBusyUi(true);
         try {
             const response = await TrpgApi.post<ApiResponse<CombatActionResponse>>(
                 `/api/rooms/${encodeURIComponent(roomId)}/combat/action`,
                 payload,
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
+            if (revision !== viewRevision) return;
             if (!response.success || !response.data) {
                 notify(response.message || response.error || "战斗操作失败");
                 return;
@@ -418,22 +453,22 @@
     async function refresh(): Promise<void> {
         const current = String(window.currentRoom?.id || "");
         if (current !== roomId) {
+            viewRevision++;
             roomId = current;
-            state = null;
-            formAction = null;
-            awaitingRoll = false;
-            lastPayloadKey = "";
+            hidePanel();
         }
         if (!roomId || window.currentRoom?.invisible_view) {
             hidePanel();
             return;
         }
         const requested = roomId;
+        const revision = viewRevision;
         try {
             const response = await TrpgApi.get<ApiResponse<CombatStatePayload>>(
                 `/api/rooms/${encodeURIComponent(requested)}/combat`,
+                { headers: { "X-Book-User": String(window.currentUser?.user_id) } },
             );
-            if (requested !== roomId) return;
+            if (requested !== roomId || revision !== viewRevision) return;
             if (!response.success || !response.data) return;
             if (response.data.active) {
                 // 状态未变化时跳过重绘（轮询最常见的路径）。
@@ -455,7 +490,8 @@
                 }
                 render(response.data);
             } else {
-                hidePanel();
+                if (state?.active) render({ active: false });
+                else hidePanel();
             }
         } catch {
             // 房间刚切换或暂时离线时静默失败，等下一次刷新。
@@ -465,6 +501,12 @@
     function onUpdated(payload: CombatStatePayload): void {
         const incoming = String(payload.room_id || "");
         if (!roomId || (incoming && incoming !== roomId)) return;
+        // A queued private socket packet can arrive just after a seat was revoked.
+        // In human rooms the authenticated HTTP projection is the only render source.
+        if (window.currentRoom?.kp_control === "human_assisted") {
+            void refresh();
+            return;
+        }
         awaitingRoll = false;
         render(payload);
         // socket 广播是房间级摘要（不含 can_act / 武器 / 目标），再取一次完整状态，
@@ -473,6 +515,7 @@
     }
 
     function onRoomChanged(): void {
+        viewRevision++;
         roomId = String(window.currentRoom?.id || "");
         state = null;
         formAction = null;
@@ -495,8 +538,21 @@
         const panel = byId("combatPanel");
         if (!panel) return;
         initialized = true;
+        window.addEventListener("trpg:user-changed", onRoomChanged);
+        window.addEventListener("trpg:kp_changed", event => {
+            const detail = (event as CustomEvent).detail;
+            if (detail?.room_id !== roomId || detail?.kp_revision < (window.currentRoom?.kp_revision ?? 0)) return;
+            const uid = String(window.currentUser?.user_id);
+            if (!detail?.active_kp_ids?.some((id: unknown) => String(id) === uid)) onRoomChanged();
+            else void refresh();
+        });
         applyCollapsed();
         byId("combatPanelToggle")?.addEventListener("click", toggleCollapsed);
+        byId("combatShowRoster")?.addEventListener("click", () => {
+            renderRoster();
+            byId<HTMLDialogElement>("combatRoster")?.showModal();
+            revealActor(byId("combatRosterList"));
+        });
         byId("combatActions")?.addEventListener("click", (event) => {
             const target = event.target as HTMLElement | null;
             const button = target?.closest<HTMLElement>("[data-combat-action]");

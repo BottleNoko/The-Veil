@@ -59,6 +59,87 @@ def _dice_count(arguments: dict[str, Any], key: str, alias: str) -> int:
 MAX_BONUS_PENALTY = 2
 
 
+def _validate_check_fields(arguments: dict[str, Any]) -> None:
+    """Keep explanatory prose out of arithmetic. Reject before allocating a dice request."""
+    for key in ("skill", "difficulty"):
+        if arguments.get(key) is not None and not isinstance(arguments[key], str):
+            raise ValueError(f"{key} 应为文字。")
+    if arguments.get("reason") is not None and not isinstance(arguments["reason"], str):
+        raise ValueError("判定理由 reason 应为文字。")
+    values = []
+    for key in ("adjustment", "correction"):
+        value = arguments.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if type(value) is not int and not (isinstance(value, str) and re.fullmatch(r"[+-][0-9]+", value.strip())):
+            raise ValueError("adjustment 只填带正负号的整数，如 +10 或 -10。"
+                             "理由写入 reason，没有数值修正就省略 adjustment。奖励骰、惩罚骰单独填写。")
+        values.append(int(value))
+    if len(set(values)) > 1:
+        raise ValueError("adjustment 与旧字段 correction 冲突，请仅保留 adjustment。")
+    for field in ("bonus_dice", "penalty_dice", "bonus", "penalty", "critical_threshold", "fumble_threshold"):
+        value = arguments.get(field)
+        if value in (None, ""):
+            continue
+        limit = 100 if field.endswith("_threshold") else 10
+        if not re.fullmatch(r"[0-9]+", str(value).strip()) or int(value) > limit:
+            raise ValueError(f"{field} 应为 0 到 {limit} 的整数。")
+
+
+def _adjustment(arguments: dict[str, Any]) -> Any:
+    value = arguments.get("adjustment")
+    return arguments.get("correction") if value is None or str(value).strip() == "" else value
+
+
+def _explain_check(arguments: dict[str, Any], context: Any, plan: dict[str, Any]) -> None:
+    """Require an explanation suitable for the whole room before broadcasting anything."""
+    reason = " ".join((arguments.get("reason") or "").split())
+    words = "".join(c for c in reason if c.isalpha())
+    if (len(words) < 2 or len(reason) > 120 or words.casefold() in {
+            "无", "暂无", "无理由", "略", "未知", "检定", "判定", "技能检定", "需要检定", "需要判定",
+            "普通检定", "剧情需要", "奖励骰", "惩罚骰", "none", "null", "na",
+            str(plan["check"].get("name") or "").casefold(),
+    }):
+        raise ValueError("必须填写公开判定理由 reason，用一句话说明正在做什么、有什么困难。"
+                         "不能只填技能名或数值，最多120字。")
+    guard = getattr(context, "tool_state", {}).get("check_reason_allowed")
+    if callable(guard) and not guard(reason):
+        raise ValueError("判定理由含未公开信息。请只根据玩家已看到的行动和障碍改写 reason。")
+    scene_guard = getattr(context, "tool_state", {}).get("scene_check_guard")
+    if callable(scene_guard):
+        blocked = scene_guard(arguments)
+        if blocked:
+            raise ValueError(blocked)
+    adjustment = _adjustment(arguments) if plan["mode"] == "percentile" else arguments.get("modifier")
+    plan["check"]["reason"] = reason
+    if adjustment not in (None, "") and str(adjustment).strip():
+        plan["check"]["adjustment"] = f"{int(adjustment):+d}"
+
+
+def _with_check_reason(result: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+    """Use the same public reason on the live table, text-only result and saved card."""
+    check = plan["check"]
+    if not check.get("reason") or result.get("error") or result.get("roll") is None:
+        return result
+    reason = result["reason"] = check["reason"]
+    adjustment = check.get("adjustment")
+    detail = f"判定理由：{reason}"
+    if adjustment:
+        detail += f"\n数值修正：{adjustment}"
+    result["summary"] = f"{result['summary']}\n{detail}"
+    message = result.get("visible_message")
+    if isinstance(message, dict):
+        message["content"] = f"{message['content']}\n{detail}"
+        meta = message.get("metadata", {}).get("dice_roll")
+        if isinstance(meta, dict):
+            meta["check_reason"] = reason
+            if adjustment:
+                meta["check_adjustment"] = adjustment
+            if plan["mode"] == "percentile":
+                meta["target"] = check["target"]
+    return result
+
+
 def _normalize_bonus_penalty(bonus: Any, penalty: Any) -> tuple[int, int]:
     """奖励 / 惩罚骰净额：两者同时存在先相互抵消，净额最多 2 颗。
 
@@ -799,44 +880,39 @@ def _plan_d20(*, check_name: str | None, dc: int | None, advantage: bool, disadv
     }
 
 
-def _room_check_plan(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+def _fear_exposure(arguments, member, room_info):
+    exposure = str(arguments.get("exposure") or arguments.get("fear_source") or "").strip()
+    if exposure:
+        card = member.get("character_card")
+        state = member.get("character_state")
+        sanity = _sanity_for(card) if isinstance(card, dict) else None
+        if sanity is not None and isinstance(state, dict) and hasattr(sanity, "fear_penalty"):
+            return sanity.fear_penalty(card, state, exposure, room_info=room_info)
+    return {"penalty": 0, "matched": "", "kind": ""}
+
+
+def _room_check_plan(arguments: dict[str, Any], context: Any, member=None, room_info=None) -> dict[str, Any]:
+    from trpg_server import check_service, room_rules
+    from trpg_server.ruleset import get_plugin
+
     player_name = str(arguments.get("player_name") or arguments.get("playerName") or "").strip()
     check_name = _resolve_check_name(arguments)
-    difficulty = _normalize_difficulty(arguments.get("difficulty")) or "regular"
-    bonus = _dice_count(arguments, "bonus_dice", "bonus")
-    penalty = _dice_count(arguments, "penalty_dice", "penalty")
-    target: int | None = None
-    display_name = check_name
-    ruleset_id: str | None = None
-    try:
-        room_info = context.room_info() if hasattr(context, "room_info") else {}
-        if isinstance(room_info, dict):
-            from trpg_server import room_rules
-
-            ruleset_id = room_rules.resolve_rule_id(room_info)
-    except Exception:  # noqa: BLE001 - 计划阶段不阻断投掷
-        ruleset_id = None
-    card: Any = None
-    try:
-        member = _find_member(player_name, context)
-        card = member.get("character_card") if member else None
-        if isinstance(card, dict):
-            base = _lookup_check_value(card, check_name)
-            display_name = _resolve_check_display_name(card, check_name)
-            if base is not None and base >= 0:
-                target = _adjust_threshold(_threshold(base, difficulty), arguments.get("adjustment", arguments.get("correction")))
-    except (TypeError, ValueError):
-        target = None
-    try:
-        from trpg_server.ruleset import get_plugin
-
-        dice_spec = getattr(get_plugin(ruleset_id), "dice", None)
-    except Exception:  # noqa: BLE001 - 规则集不可用时按百分制计划
-        dice_spec = None
-    if isinstance(dice_spec, dict) and str(dice_spec.get("type") or "").lower() == "d20":
+    if not player_name or not check_name:
+        raise ValueError("缺少调查员或检定名称。")
+    member = member or _find_member(player_name, context)
+    if not member or not isinstance(member.get("character_card"), dict):
+        raise ValueError("请核对调查员姓名和已绑定的角色卡。")
+    card = member["character_card"]
+    if room_info is None:
+        room_info = context.room_info()
+    ruleset_id = room_rules.resolve_rule_id(room_info)
+    checks = getattr(get_plugin(ruleset_id), "checks", None)
+    display_name = _resolve_check_display_name(card, check_name)
+    if check_service._room_check_mode(checks) == "outcome":
+        dc = arguments.get("dc")
         plan = _plan_d20(
             check_name=display_name,
-            dc=_as_int(arguments.get("dc"), 10),
+            dc=10 if dc in (None, "") else int(dc),
             advantage=bool(arguments.get("advantage")),
             disadvantage=bool(arguments.get("disadvantage")),
         )
@@ -847,16 +923,55 @@ def _room_check_plan(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
             _bonus_check_request(arguments, check_name),
         )
         return plan
-    return _plan_percentile(check_name=display_name, difficulty=difficulty, target=target, bonus=bonus, penalty=penalty)
+    prepared = check_service.prepare_percentile(
+        member, player_name=player_name, name=check_name, difficulty=arguments.get("difficulty"),
+        ruleset_id=ruleset_id)
+    threshold = getattr(prepared.checks, "threshold", None)
+    # CoC7 accepts a printed skill value of zero but evaluates it as 1 in checks.roll().
+    value = max(1, prepared.base_target) if ruleset_id == "coc7" else prepared.base_target
+    base = threshold(value, prepared.difficulty) if callable(threshold) else value
+    target = _adjust_threshold(base, _adjustment(arguments))
+    fear = _fear_exposure(arguments, member, room_info)
+    return _plan_percentile(check_name=display_name, difficulty=prepared.difficulty, target=target,
+                            bonus=_dice_count(arguments, "bonus_dice", "bonus"),
+                            penalty=_dice_count(arguments, "penalty_dice", "penalty") + int(fear.get("penalty") or 0))
+
+
+def _coc_targets(arguments: dict[str, Any]) -> tuple[int, str, int]:
+    value = str(arguments.get("target")).strip()
+    if not re.fullmatch(r"[0-9]+", value) or not 1 <= int(value) <= 100:
+        raise ValueError("target must be between 1 and 100")
+    target = int(value)
+    difficulty = _normalize_difficulty(arguments.get("difficulty"))
+    if not difficulty:
+        raise ValueError("difficulty must be regular, hard, extreme, 普通, 困难, or 极难")
+    return target, difficulty, _adjust_threshold(_threshold(target, difficulty), _adjustment(arguments))
+
+
+def _check_face_resolver(plan: dict[str, Any], resolve: Callable) -> Callable:
+    """Reject malformed d10 submissions without consuming the existing roll request."""
+    if plan["mode"] != "percentile":
+        return resolve
+
+    def resolve_percentile(faces: list[int]) -> dict[str, Any]:
+        if len(faces) != len(plan["groups"]) or any(type(f) is not int or not 0 <= f <= 10 for f in faces):
+            raise ValueError("invalid percentile faces")
+        result = resolve(faces)
+        # Animation metadata only exposes the selected tens/ones. Keep all dice in
+        # submission order, including equal bonus or penalty dice.
+        if result.get("roll") is not None and not result.get("error"):
+            result["faces"] = list(faces)
+        return result
+
+    return resolve_percentile
 
 
 def _coc_check_plan(arguments: dict[str, Any]) -> dict[str, Any]:
-    difficulty = _normalize_difficulty(arguments.get("difficulty")) or "regular"
-    target = _as_int(arguments.get("target"))
+    _, difficulty, threshold = _coc_targets(arguments)
     return _plan_percentile(
         check_name=str(arguments.get("skill") or "检定"),
         difficulty=difficulty,
-        target=target if 1 <= target <= 100 else None,
+        target=threshold,
         bonus=_dice_count(arguments, "bonus_dice", "bonus"),
         penalty=_dice_count(arguments, "penalty_dice", "penalty"),
     )
@@ -919,9 +1034,18 @@ def _plan_groups(terms: list[tuple[int, int]]) -> list[dict[str, Any]]:
     return groups
 
 
-def _generic_plan(arguments: dict[str, Any]) -> dict[str, Any]:
+def _generic_terms(arguments: dict[str, Any]) -> tuple[str, list[tuple[int, int]]]:
     expression = str(arguments.get("expression") or arguments.get("dice") or "1d100").strip().lower()
-    terms = _parse_dice_expression(expression) or [(1, 100)]
+    terms = _parse_dice_expression(expression)
+    if not terms:
+        raise ValueError("dice expression must look like 1d6 or 1d100+2d6")
+    if not 1 <= sum(count for count, _ in terms) <= 100 or any(not 2 <= sides <= 1000 for _, sides in terms):
+        raise ValueError("dice count must be 1-100 and sides 2-1000")
+    return expression, terms
+
+
+def _generic_plan(arguments: dict[str, Any]) -> dict[str, Any]:
+    expression, terms = _generic_terms(arguments)
     count = sum(item[0] for item in terms)
     sides = terms[0][1] if len(terms) == 1 else 0
     return {
@@ -1008,9 +1132,19 @@ def _attach_trigger_reveal(result: dict[str, Any], arguments: dict[str, Any], co
     未传 ``trigger_id`` 时原样返回，既有行为完全不变。
     """
     trigger_id = arguments.get("trigger_id")
-    if trigger_id in (None, "") or result.get("cancelled"):
+    if trigger_id in (None, "") or result.get("cancelled") or result.get("error") or result.get("pending"):
         return result
-    revealed = reveal_trigger_after_check(trigger_id, bool(result.get("success")), context)
+    if (getattr(context, "tool_state", None) or {}).get("graph_enabled"):
+        # The turn registry binds this result to its roller after the handler returns.
+        # Graph rooms must use the graph gate, never the legacy global reveal.
+        result["trigger_note"] = "检定已结算，请沿用结果通过 trigger.request 核对资料，不要重投。"
+        return result
+    try:
+        revealed = reveal_trigger_after_check(trigger_id, bool(result.get("success")), context)
+    except Exception:  # A clue delivery error must not discard the resolved check.
+        logger.warning("Could not reveal trigger after check", exc_info=True)
+        result["trigger_error"] = "检定已结算，线索发放未确认。沿用本次结果，不要重投。"
+        return result
     if isinstance(revealed.get("direct_message"), dict):
         result["direct_message"] = revealed["direct_message"]
     if revealed.get("error"):
@@ -1038,6 +1172,8 @@ def _log_roll_result(
     if not summary:
         return
     details: dict[str, Any] = {"工具": tool_name}
+    if tool_name.startswith("combat.") and getattr(context, "private_combat", False):
+        details["audience"] = "dm"
     if dark:
         details["暗投"] = "是"
         # 暗投结果只进 DM 可见的日志受众，广播与读取时都会被过滤给普通玩家。
@@ -1077,15 +1213,14 @@ def roll_coc_check(
     faces: list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """COC7 检定。``faces`` 提供时使用物理骰面，不再调用随机数生成器。"""
-    roller = rng or (lambda sides: random.randint(1, sides)); target = _as_int(arguments.get("target"))
-    if target < 1 or target > 100: return {"error": "target must be between 1 and 100"}
-    difficulty = _normalize_difficulty(arguments.get("difficulty"))
-    if not difficulty: return {"error": "difficulty must be regular, hard, extreme, 普通, 困难, or 极难"}
+    roller = rng or (lambda sides: random.randint(1, sides))
+    try:
+        target, difficulty, threshold = _coc_targets(arguments)
+    except ValueError as exc:
+        return {"error": str(exc)}
     bonus_dice = _dice_count(arguments, "bonus_dice", "bonus"); penalty_dice = _dice_count(arguments, "penalty_dice", "penalty")
     # 奖励与惩罚同时存在时互相抵消，只有净额生效（上限 2 颗）。
     bonus_dice, penalty_dice = _normalize_bonus_penalty(bonus_dice, penalty_dice)
-    try: threshold = _adjust_threshold(_threshold(target, difficulty), arguments.get("adjustment", arguments.get("correction")))
-    except ValueError as exc: return {"error": str(exc)}
     default_critical, default_fumble = _default_thresholds()
     critical_threshold = _threshold_arg(arguments, "critical_threshold", default_critical)
     fumble_threshold = _threshold_arg(arguments, "fumble_threshold", default_fumble)
@@ -1095,7 +1230,9 @@ def roll_coc_check(
         else _percentile_roll(roller, bonus_dice, penalty_dice)
     )
     level = _success_level(roll, target, critical_threshold, fumble_threshold); success = (roll <= threshold or level == "critical") and level != "fumble"
-    skill = _localize_check_label(arguments.get("skill") or "检定"); reason = str(arguments.get("reason") or ""); modifier = str(arguments.get("adjustment", arguments.get("correction")) or "").strip()
+    skill = _localize_check_label(arguments.get("skill") or "检定")
+    reason = str(arguments.get("reason") or "")
+    modifier = str(_adjustment(arguments) or "").strip()
     summary = f"{skill}检定：1d100={roll}，目标{target}，{_difficulty_label(difficulty) or '普通'}难度阈值{threshold}，结果：{_level_label(level)}。"
     # Keep the compact /check-compatible summary stable; adjustment is exposed
     # in the structured result while bonus/penalty candidates are expanded.
@@ -1118,9 +1255,25 @@ def roll_coc_check(
         },
     )
     return result
+
+
 def execute_roll_coc_check(arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+    try:
+        _validate_check_fields(arguments)
+        if not str(arguments.get("skill") or "").strip():
+            raise ValueError("请提供技能名 skill。")
+        plan = _coc_check_plan(arguments)
+        # This tool rolls only for the acting player, even if an AI supplied another name.
+        _explain_check({**arguments, "player_name": "", "playerName": "", "name": ""}, context, plan)
+    except (ValueError, TypeError, OverflowError) as exc:
+        return {"error": f"未发起投骰。{exc}"}
     roller_id = getattr(context, "user_id", None)
-    merged = _merge_context_thresholds(arguments, context)
+    merged = dict(_merge_context_thresholds(arguments, context))
+    merged.pop("reason", None)  # The shared public formatter adds the reason exactly once.
+
+    def resolve(faces=None):
+        return _with_check_reason(roll_coc_check(merged, faces=faces), plan)
+
     physics = _should_wait_for_visual_roll(context, arguments, roller_id)
     click = _should_wait_for_player(context, arguments, roller_id)
     if physics or click:
@@ -1128,17 +1281,17 @@ def execute_roll_coc_check(arguments: dict[str, Any], context: Any) -> dict[str,
 
         result = player_roll.wait_for_player_roll(
             context,
-            _coc_check_plan(arguments),
-            lambda: roll_coc_check(merged),
+            plan,
+            resolve,
             roller_user_id=roller_id,
             roller_name=_context_username(context),
             tool_name="dice.roll_coc_check",
-            face_resolver=(lambda faces: roll_coc_check(merged, faces=faces)) if physics else None,
+            face_resolver=_check_face_resolver(plan, resolve) if physics else None,
             auto_roll=physics and not click,
         )
         result = _finalize_dice_metadata(result, context, show_table=True, player_roll_requested=click)
     else:
-        result = roll_coc_check(merged)
+        result = resolve()
         result = _finalize_dice_metadata(result, context)
     result = _attach_trigger_reveal(result, arguments, context)
     result = _attach_combat_turn_hint(result, context, arguments.get("skill"))
@@ -1151,6 +1304,9 @@ def roll_room_check(
     context: Any,
     rng: Callable[[int], int] | None = None,
     faces: list[int] | tuple[int, ...] | None = None,
+    *,
+    member: dict[str, Any] | None = None,
+    room_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """房间成员检定。``faces`` 提供时使用物理骰面，不再调用随机数生成器。
 
@@ -1165,10 +1321,12 @@ def roll_room_check(
         return {"error": "player_name is required"}
     if not check_name:
         return {"error": "name is required"}
-    member = _find_member(player_name, context)
+    if member is None:
+        member = _find_member(player_name, context)
     if not member:
         return {"error": f"player {player_name} was not found in current room"}
-    room_info = context.room_info() if hasattr(context, "room_info") else {}
+    if room_info is None:
+        room_info = context.room_info() if hasattr(context, "room_info") else {}
     ruleset_id: str | None = None
     if isinstance(room_info, dict):
         from trpg_server import room_rules
@@ -1195,14 +1353,7 @@ def roll_room_check(
             return {"error": "difficulty must be regular, hard, extreme, 普通, 困难, or 极难"}
         # d20 规则集使用 dc，不要求 COC7 的 difficulty 枚举。
         difficulty = "regular"
-    exposure = str(arguments.get("exposure") or arguments.get("fear_source") or "").strip()
-    fear = {"penalty": 0, "matched": "", "kind": ""}
-    if exposure:
-        card = member.get("character_card")
-        state = member.get("character_state")
-        sanity = _sanity_for(card) if isinstance(card, dict) else None
-        if sanity is not None and isinstance(state, dict) and hasattr(sanity, "fear_penalty"):
-            fear = sanity.fear_penalty(card, state, exposure, room_info=room_info)
+    fear = _fear_exposure(arguments, member, room_info)
     try:
         result = check_service.run_room_check_entry(
             member,
@@ -1210,7 +1361,7 @@ def roll_room_check(
             player_name=player_name,
             name=check_name,
             difficulty=difficulty,
-            adjustment=arguments.get("adjustment", arguments.get("correction")),
+            adjustment=_adjustment(arguments),
             bonus=_dice_count(arguments, "bonus_dice", "bonus"),
             penalty=_dice_count(arguments, "penalty_dice", "penalty") + int(fear.get("penalty") or 0),
             critical_threshold=arguments.get("critical_threshold"),
@@ -1239,6 +1390,24 @@ def roll_room_check(
 def _execute_room_check(arguments: dict[str, Any], context: Any, *, tool_name: str) -> dict[str, Any]:
     player_name = str(arguments.get("player_name") or arguments.get("playerName") or "").strip()
     member = _find_member(player_name, context)
+    try:
+        _validate_check_fields(arguments)
+        room_info = context.room_info()
+        plan = _room_check_plan(arguments, context, member, room_info)
+        if tool_name == "check.roll_room_check":
+            _explain_check(arguments, context, plan)
+    except (ValueError, TypeError, OverflowError) as exc:
+        return {"error": f"未发起投骰。{exc}"}
+
+    def resolve(faces=None):
+        # The percentile check belongs to the card/room state shown when the table opened.
+        # A concurrent sheet edit must not invalidate a submitted roll or change its target.
+        if plan["mode"] == "percentile":
+            result = roll_room_check(arguments, context, faces=faces, member=member, room_info=room_info)
+        else:
+            result = roll_room_check(arguments, context, faces=faces)
+        return _with_check_reason(result, plan)
+
     roller_id = member.get("user_id") if isinstance(member, dict) else None
     physics = _should_wait_for_visual_roll(context, arguments, roller_id)
     click = _should_wait_for_player(context, arguments, roller_id)
@@ -1265,12 +1434,12 @@ def _execute_room_check(arguments: dict[str, Any], context: Any, *, tool_name: s
 
         result = player_roll.wait_for_player_roll(
             context,
-            _room_check_plan(arguments, context),
-            lambda: roll_room_check(arguments, context),
+            plan,
+            resolve,
             roller_user_id=roller_id,
             roller_name=player_name,
             tool_name=tool_name,
-            face_resolver=(lambda faces: roll_room_check(arguments, context, faces=faces)) if physics else None,
+            face_resolver=_check_face_resolver(plan, resolve) if physics else None,
             auto_roll=physics and not click,
             on_bonus_select=on_bonus_select if click else None,
         )
@@ -1278,7 +1447,7 @@ def _execute_room_check(arguments: dict[str, Any], context: Any, *, tool_name: s
         if bonus_notes and isinstance(result, dict) and "error" not in result:
             result["bonus_notes"] = [*(result.get("bonus_notes") or []), *bonus_notes]
     else:
-        result = roll_room_check(arguments, context)
+        result = resolve()
         result = _finalize_dice_metadata(result, context)
     result = _attach_trigger_reveal(result, arguments, context)
     result = _attach_combat_turn_hint(result, context, _resolve_check_name(arguments))
@@ -1524,11 +1693,81 @@ def _san_event_key(arguments: dict[str, Any], context: Any, member: dict[str, An
     return hashlib.sha256(repr(key).encode("utf-8")).hexdigest()
 
 
-def _prior_san_event(member: dict[str, Any], event_key: str) -> dict[str, Any] | None:
+def _combat_places(context, state, user_ids):
+    """Use confirmed actor positions. A split party must not inherit the speaker's focus."""
+    from trpg_server.agents import scene_travel
+
+    narrative = state.get("narrative") or {}
+    keys = scene_travel.party_keys(context.room_info(), narrative)
+    fallback = None if narrative.get("party_locations") or narrative.get("party_split") else state.get("active_scene_id")
+    return {uid: scene_travel.actor_place(narrative, keys.get(uid)) or fallback for uid in user_ids}
+
+
+def _continuing_combat(context):
+    text = getattr(context, "request_content", "") or ""
+    return bool(re.fullmatch(
+        r"(?:继续|接下来|下一个|下一|切换到|推进|进入|个|地点|地区|场景|的|场|战斗|回合|轮|[\s。！!])+",
+        text))
+
+
+def _combat_fright(context, member, arguments):
+    """Match re-opened encounters without trusting a newly invented event id."""
+    from uuid import uuid4
+    from trpg_server.agents import kp_identity
+    from trpg_server.agents.room_state import load_room_state
+
+    tools = getattr(context, "tool_state", None)
+    if not isinstance(tools, dict) or not getattr(context, "room_dir", None):
+        return "", False
+    state = load_room_state(context.room_dir)
+    combat = state.get("combat") or {}
+    active = combat.get("active") and combat.get("id")
+    continuing = _continuing_combat(context)
+    if active:
+        actor = kp_identity.bound_combatant(member, kp_identity.active_combatants(state))
+        if tools.get("combat_conflict") == active or (continuing and not actor):
+            raise ValueError("当前战斗未切换，不能对另一组调查员补投本场理智检定。")
+        if not actor:
+            return "", False
+    source = str(arguments.get("source") or arguments.get("cause") or "").strip()
+    uid = str(member["user_id"])
+    place = _combat_places(context, state, [uid])[uid]
+    if active and continuing and combat.get("scene_place") and combat["scene_place"] != place:
+        raise ValueError("调查员与原战斗地点不同，不能将其视为同一事件的目击者。")
+    if not source or "+" in arguments["san_change"]:
+        return "", False
+    if not place and (state.get("narrative") or {}).get("party_split"):
+        return "", False
+    # SAN may be resolved just before combat.start in this same tool cycle.
+    encounter = active or tools.setdefault("_pending_combat_id", uuid4().hex)
+    key = (encounter, uid, (member.get("character_card") or {}).get("id"), _sanity_day_key({}, context),
+           place, " ".join(source.casefold().split()), arguments["san_change"], bool(arguments.get("illusion")))
+    reuse = bool(active and (continuing or tools.get("combat_reused") == active or not arguments.get("event_id")))
+    return hashlib.sha256(repr(key).encode("utf-8")).hexdigest(), reuse
+
+
+def _sync_combat_san(room_dir, member, current):
+    """Only committed rolls reach this point. Do not trigger combat hooks for a resource mirror."""
+    from trpg_server.agents import kp_identity
+    from trpg_server.agents.room_state import load_room_state, mutate_room_state
+
+    def actor(state):
+        return kp_identity.bound_combatant(member, kp_identity.active_combatants(state))
+
+    def sync(state):
+        target = actor(state)
+        if "san" in target:
+            target["san"] = current
+
+    if "san" in actor(load_room_state(room_dir)):
+        mutate_room_state(room_dir, sync)
+
+
+def _prior_san_event(member: dict[str, Any], event_key: str, combat_key: str = "") -> dict[str, Any] | None:
     state = member.get("character_state")
     if event_key and isinstance(state, dict):
-        for item in state.get("san_check_events") or []:
-            if isinstance(item, dict) and item.get("key") == event_key:
+        for item in reversed(state.get("san_check_events") or []):
+            if isinstance(item, dict) and (item.get("key") == event_key or (combat_key and item.get("combat_key") == combat_key)):
                 return {"duplicate": True, "change": 0, "previous_roll": item.get("roll"),
                         "previous_change": item.get("change"), "current_san": state.get("current_san"),
                         "summary": "该调查员已完成这次理智检定，沿用原结果，不再投骰或扣除理智。"}
@@ -1542,6 +1781,7 @@ def roll_sanity_check(
     faces: list[int] | tuple[int, ...] | None = None,
     *,
     event_key: str = "",
+    combat_key: str = "",
 ) -> dict[str, Any]:
     """底层按带符号的变化值结算，控制台和 AI 各自在入口处规范化。``faces`` 只用于 1d100 判定，SAN 变化骰仍由服务端生成。"""
     player_name = str(arguments.get("player_name") or arguments.get("playerName") or "").strip()
@@ -1602,7 +1842,7 @@ def roll_sanity_check(
     madness_check_required = bool(outcome.get("madness_required"))
     if event_key:
         events = list(state.get("san_check_events") or [])
-        events.append({"key": event_key, "roll": roll, "change": delta})
+        events.append({"key": event_key, "roll": roll, "change": delta, **({"combat_key": combat_key} if combat_key else {})})
         state["san_check_events"] = events[-64:]
     # 房间快照里的 SAN 变化需要由归档流程写回持久角色卡，见 room_rules。
     state["pending_persist"] = True
@@ -1630,6 +1870,7 @@ def roll_sanity_check(
         from trpg_server import room_rules as _room_rules
 
         _room_rules.save_room_info(context.room_dir, room_info)
+        _sync_combat_san(context.room_dir, member, new_san)
     summary = str(outcome.get("summary") or "")
     result = {"player_name": player_name, "roll": roll, "san": current, "current_san": new_san, "max_san": maximum, "success": success, "success_level": level, "change": delta, "change_expression": success_expr if success else failure_expr, "change_rolls": detail_rolls, "san_change": change, "bonus_dice": bonus_dice, "penalty_dice": penalty_dice, "daily_san_loss": daily.get("loss", max(0, current - new_san)), "daily_san_base": daily.get("base"), "daily_san_date": daily.get("date"), "daily_threshold_met": bool(daily.get("threshold_met")), "madness_check_required": madness_check_required, "madness_note": str(outcome.get("madness_note") or ""), "temporary_insanity": bool(flags.get("temporaryInsanity")), "indefinite_insanity": bool(flags.get("indefiniteInsanity")), "permanent_insanity": bool(flags.get("permanentInsanity")), "summary": summary}
     if outcome.get("mental") is not None:
@@ -1685,8 +1926,13 @@ def execute_roll_sanity_check(arguments: dict[str, Any], context: Any) -> dict[s
             arguments = {**arguments, "san_change": normalize(value)}
         except ValueError as exc:
             return {"error": str(exc)}
-    event_key = _san_event_key(arguments, context, member)
-    prior = _prior_san_event(member, event_key)
+    try:
+        combat_key, reuse = _combat_fright(context, member, arguments)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # Do not merge encounters with the same species at the same place on the same day.
+    event_key = combat_key if reuse and not arguments.get("event_id") else _san_event_key(arguments, context, member)
+    prior = _prior_san_event(member, event_key, combat_key if reuse else "")
     if prior:
         return prior
     roller_id = member.get("user_id")
@@ -1701,7 +1947,7 @@ def execute_roll_sanity_check(arguments: dict[str, Any], context: Any) -> dict[s
                 or not isinstance(target.get("character_card"), dict)
                 or target["character_card"].get("id") != card_id):
             return {"error": "等待期间调查员或角色卡发生变化，请重新确认检定对象"}
-        return _prior_san_event(target, event_key)
+        return _prior_san_event(target, event_key, combat_key if reuse else "")
 
     physics = _should_wait_for_visual_roll(context, arguments, roller_id)
     click = _should_wait_for_player(context, arguments, roller_id)
@@ -1720,7 +1966,7 @@ def execute_roll_sanity_check(arguments: dict[str, Any], context: Any) -> dict[s
                 return problem
             preview["before"] = deepcopy((target["character_card"], target.get("character_state")))
             preview["target"] = target
-            return roll_sanity_check(arguments, draft, faces=faces, event_key=event_key)
+            return roll_sanity_check(arguments, draft, faces=faces, event_key=event_key, combat_key=combat_key)
 
         result = player_roll.wait_for_player_roll(
             context,
@@ -1745,13 +1991,14 @@ def execute_roll_sanity_check(arguments: dict[str, Any], context: Any) -> dict[s
                     target[field] = preview["target"][field]
                 if room_dir:
                     room_rules.save_room_info(room_dir, info)
+                    _sync_combat_san(room_dir, target, result["current_san"])
         result = _finalize_dice_metadata(result, context, show_table=True, player_roll_requested=click)
     else:
         with room_clock.room_lock(room_dir) if room_dir else nullcontext():
             problem = check_target(_find_member(player_name, context))
             if problem:
                 return problem
-            result = roll_sanity_check(arguments, context, event_key=event_key)
+            result = roll_sanity_check(arguments, context, event_key=event_key, combat_key=combat_key)
         result = _finalize_dice_metadata(result, context)
     _log_roll_result(result, context, tool_name="san.roll_sanity_check", actor=player_name)
     return result
@@ -1863,14 +2110,10 @@ def roll_dice(
     faces: list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """通用骰。``faces`` 提供时按物理骰面还原各加法项。"""
-    expression = str(arguments.get("expression") or arguments.get("dice") or "1d100").strip().lower()
-    terms = _parse_dice_expression(expression)
-    if not terms:
-        return {"error": "dice expression must look like 1d6 or 1d100+2d6"}
-    if sum(count for count, _sides in terms) < 1 or sum(count for count, _sides in terms) > 100:
-        return {"error": "dice count must be 1-100 and sides 2-1000"}
-    if any(not 2 <= sides <= 1000 for _count, sides in terms):
-        return {"error": "dice count must be 1-100 and sides 2-1000"}
+    try:
+        expression, terms = _generic_terms(arguments)
+    except ValueError as exc:
+        return {"error": str(exc)}
     roller = rng or (lambda sides: random.randint(1, sides))
     if faces is not None:
         rolled_terms = _roll_terms_from_faces(terms, faces)
@@ -1921,9 +2164,13 @@ def execute_roll_dice(arguments: dict[str, Any], context: Any) -> dict[str, Any]
     if physics or click:
         from trpg_server.agents import player_roll
 
+        try:
+            plan = _generic_plan(arguments)
+        except ValueError as exc:
+            return {"error": f"未发起投骰。{exc}"}
         result = player_roll.wait_for_player_roll(
             context,
-            _generic_plan(arguments),
+            plan,
             lambda: roll_dice(arguments),
             roller_user_id=roller_id,
             roller_name=_context_username(context),
@@ -1952,8 +2199,16 @@ def execute_roll_dice(arguments: dict[str, Any], context: Any) -> dict[str, Any]
     _log_roll_result(result, context, tool_name="dice.roll", actor=_context_username(context))
     return result
 
-ROLL_COC_CHECK_TOOL = AgentTool(name="dice.roll_coc_check", description="Roll a real backend COC7 percentile check. The result reports whether it is a critical success or fumble. Uses the room's configured critical/fumble thresholds unless overridden by arguments.", parameters={"type": "object", "properties": {"character_name": {"type": "string"}, "skill": {"type": "string"}, "target": {"type": "integer", "minimum": 1, "maximum": 100}, "difficulty": {"type": "string"}, "adjustment": {"type": "string"}, "correction": {"type": "string"}, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "reason": {"type": "string"}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["skill", "target"]}, handler=execute_roll_coc_check)
-ROLL_ROOM_CHECK_TOOL = AgentTool(name="check.roll_room_check", description="Resolve a current-room player's character card and roll the check declared by the room ruleset (percentile for CoC7, d20 for 5e). player_name accepts the login name OR the character card name. For percentile rulesets pass skill (preferred) or name with the skill/attribute; for d20 rulesets pass name (e.g. 力量检定/敏捷豁免) plus dc. Never put a player or character name into the check name.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name (not the skill name)."}, "skill": {"type": "string", "description": "Percentile rulesets: skill or attribute to test, e.g. 力量/敏捷/侦察/聆听/心理学. Prefer this field."}, "name": {"type": "string", "description": "Check name. Must be a skill/attribute/saving-throw name, never a player/character name."}, "difficulty": {"type": "string", "description": "Percentile rulesets only: regular/hard/extreme/普通/困难/极难."}, "dc": {"type": "integer", "description": "d20 rulesets only: difficulty class (DC) of the check."}, "modifier": {"type": "integer", "description": "d20 rulesets only: temporary situational modifier added to the d20 total."}, "advantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the higher."}, "disadvantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the lower."}, "adjustment": {"type": "string"}, "correction": {"type": "string"}, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "bonus_terms": {"type": "array", "items": {"type": "string"}, "description": "Optional. Bonus dice formulas the player explicitly chose for this roll, e.g. [\"+1d4\"] (Bless / Guidance). Only pass what was actually chosen; each term is rolled once and added to the d20 total. Optional bonuses never apply on their own."}, "use_optional": {"type": "array", "items": {"type": "string"}, "description": "Optional. Ids of the optional bonuses to apply (the id field of bonus_options, e.g. \"midi:guidance\"). Ids that are not in this check's list are ignored with a note. Options with a limited count (midi-qol count) are dropped from the list once used up, and come back after a long rest (usage is recorded on the character card, so binding the same card in another room does not refill them)."}, "exposure": {"type": "string", "description": "Optional. Exact name (or id/English name) of one of the character's recorded phobias/manias that the keeper judges is directly exposed right now, e.g. 蜘蛛恐惧. Use san.traits to look up the exact name first. Only an exact match grants the one penalty die; do not pass a loose keyword."}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["player_name"]}, handler=execute_roll_room_check)
+_CHECK_MODIFIERS = {
+    "reason": {"type": "string", "minLength": 2, "maxLength": 120,
+               "description": "必填，向全房公开。用一句话写出行动和不确定性，例如雨声盖住了门后的脚步声，需要分辨声源。只写已知情况，不泄露秘密或预告结果。数值另填 adjustment。"},
+    "adjustment": {"type": "string", "pattern": "^[+-][0-9]+$",
+                   "description": "仅明确加减成功阈值时填 +10 或 -10 等带符号整数，否则省略。不可填理由，奖励或惩罚骰不换算成数值。"},
+}
+
+
+ROLL_COC_CHECK_TOOL = AgentTool(name="dice.roll_coc_check", description="Roll a real backend COC7 percentile check. The result reports whether it is a critical success or fumble. Uses the room's configured critical/fumble thresholds unless overridden by arguments.", parameters={"type": "object", "properties": {"character_name": {"type": "string"}, "skill": {"type": "string"}, "target": {"type": "integer", "minimum": 1, "maximum": 100}, "difficulty": {"type": "string"}, **_CHECK_MODIFIERS, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["skill", "target", "reason"]}, handler=execute_roll_coc_check)
+ROLL_ROOM_CHECK_TOOL = AgentTool(name="check.roll_room_check", description="Resolve a current-room player's character card and roll the check declared by the room ruleset (percentile for CoC7, d20 for 5e). player_name accepts the login name OR the character card name. For percentile rulesets pass skill (preferred) or name with the skill/attribute; for d20 rulesets pass name (e.g. 力量检定/敏捷豁免) plus dc. Never put a player or character name into the check name.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name (not the skill name)."}, "skill": {"type": "string", "description": "Percentile rulesets: skill or attribute to test, e.g. 力量/敏捷/侦察/聆听/心理学. Prefer this field."}, "name": {"type": "string", "description": "Check name. Must be a skill/attribute/saving-throw name, never a player/character name."}, "difficulty": {"type": "string", "description": "Percentile rulesets only: regular/hard/extreme/普通/困难/极难."}, "dc": {"type": "integer", "description": "d20 rulesets only: difficulty class (DC) of the check."}, "modifier": {"type": "integer", "description": "d20 rulesets only: temporary situational modifier added to the d20 total."}, "advantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the higher."}, "disadvantage": {"type": "boolean", "description": "d20 rulesets only: roll two d20 and keep the lower."}, **_CHECK_MODIFIERS, "bonus_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "penalty_dice": {"type": "integer", "minimum": 0, "maximum": 10}, "critical_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "fumble_threshold": {"type": "integer", "minimum": 0, "maximum": 100}, "bonus_terms": {"type": "array", "items": {"type": "string"}, "description": "Optional. Bonus dice formulas the player explicitly chose for this roll, e.g. [\"+1d4\"] (Bless / Guidance). Only pass what was actually chosen; each term is rolled once and added to the d20 total. Optional bonuses never apply on their own."}, "use_optional": {"type": "array", "items": {"type": "string"}, "description": "Optional. Ids of the optional bonuses to apply (the id field of bonus_options, e.g. \"midi:guidance\"). Ids that are not in this check's list are ignored with a note. Options with a limited count (midi-qol count) are dropped from the list once used up, and come back after a long rest (usage is recorded on the character card, so binding the same card in another room does not refill them)."}, "exposure": {"type": "string", "description": "Optional. Exact name (or id/English name) of one of the character's recorded phobias/manias that the keeper judges is directly exposed right now, e.g. 蜘蛛恐惧. Use san.traits to look up the exact name first. Only an exact match grants the one penalty die; do not pass a loose keyword."}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. When this check gates a scenario trigger, pass the trigger id so the trigger content is revealed in the same round if the check succeeds. Do not pass it when the trigger condition is not tied to this check."}}, "required": ["player_name", "reason"]}, handler=execute_roll_room_check)
 DND5E_ROLL_CHECK_TOOL = AgentTool(name="dnd5e.roll_check", description="Roll a D&D 5e ability check, saving throw, or skill check for a current-room player. Resolves the character card's ability modifier, saving-throw proficiency, and skill proficiency, then rolls d20 + modifiers against dc. Use advantage/disadvantage when the situation grants them. Never use percentile/COC7 difficulty for this tool.", parameters={"type": "object", "properties": {"player_name": {"type": "string", "description": "Room member's login username or character card name."}, "name": {"type": "string", "description": "Check name, e.g. 力量检定 / 敏捷豁免 / 察觉检定."}, "skill": {"type": "string", "description": "Alias of name."}, "dc": {"type": "integer", "description": "Difficulty class (DC).", "default": 10}, "modifier": {"type": "integer", "description": "Temporary situational modifier added to the d20 total."}, "advantage": {"type": "boolean"}, "disadvantage": {"type": "boolean"}, "dry_run": {"type": "boolean", "description": "Set true to only list the optional bonus dice available for this check (bonus_options) without rolling anything."}, "bonus_terms": {"type": "array", "items": {"type": "string"}, "description": "Optional. Bonus dice formulas the player explicitly chose for this roll, e.g. [\"+1d4\"] (Bless / Guidance). Only pass what was actually chosen; each term is rolled once and added to the d20 total. Optional bonuses never apply on their own."}, "use_optional": {"type": "array", "items": {"type": "string"}, "description": "Optional. Ids of the optional bonuses to apply (the id field of bonus_options, e.g. \"midi:guidance\"). Ids that are not in this check's list are ignored with a note. Options with a limited count (midi-qol count) are dropped from the list once used up, and come back after a long rest (usage is recorded on the character card, so binding the same card in another room does not refill them)."}, "trigger_id": {"type": ["integer", "string"], "description": "Optional. Reveal the gated scenario trigger in the same round when this check succeeds."}}, "required": ["player_name", "name"]}, handler=execute_roll_dnd5e_check)
 ROLL_SANITY_CHECK_TOOL = AgentTool(name="san.roll_sanity_check", description="Roll a player's SAN check and apply success/failure sanity change directly to the room character state. If the room enables sanity habituation, pass source (the creature/phenomenon) so cumulative loss from that source is tracked and capped. Set illusion=true only when the loss comes from a hallucination, so a successful reality check's resistance can cancel it. Never add penalty dice for a phobia here; use check.roll_room_check with exposure for that.", parameters={"type": "object", "properties": {"player_name": {"type": "string"}, "san_change": {"type": "string", "description": "Success/failure losses, e.g. 0/1 or 1/1d4. Only explicit recovery uses +."}, "event_id": {"type": "string", "description": "Stable identifier for this specific fright. Reuse across retries and retellings. Give separate incidents distinct IDs."}, "source": {"type": "string", "description": "Optional. The mythos source of this SAN check (e.g. 深潜者). Used for habituation tracking when enabled."}, "illusion": {"type": "boolean", "description": "Optional. True when the Sanity loss is caused by a hallucination/illusion, which can be cancelled by a successful reality check's resistance."}}, "required": ["player_name", "san_change"]}, handler=execute_roll_sanity_check)
 ROLL_SANITY_CHECK_ALIAS_TOOL = AgentTool(name="sanity.roll_sanity_check", description=ROLL_SANITY_CHECK_TOOL.description, parameters=ROLL_SANITY_CHECK_TOOL.parameters, handler=execute_roll_sanity_check, hidden_alias=True)

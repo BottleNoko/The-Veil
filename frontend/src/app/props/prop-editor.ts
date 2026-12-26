@@ -6,6 +6,7 @@
  */
 interface PropEditorOpenOptions {
     roomId: string;
+    keeperDraft?: string;
     propId?: string;
     templateId?: string;
     returnToLibrary?: boolean;
@@ -31,6 +32,25 @@ interface Window {
     let saving = false;
     let drafting = false;
     let returnToLibrary = false;
+    let keeperDraft = false;
+    let generation = 0;
+
+    // A handoff from the private handbook is a suggestion, never an implicit AI call or save.
+    function clearKeeperDraft(): void {
+        if (!keeperDraft) return;
+        keeperDraft = false;
+        generation++;
+        currentSpec = null;
+        propId = "";
+        const fields = byId<HTMLElement>("propEditorFields");
+        fields?.replaceChildren();
+        for (const id of ["propDraftClues", "propDraftEra", "propDraftPlace", "propDraftTone", "propEditorTitle"]) {
+            const field = byId<HTMLInputElement | HTMLTextAreaElement>(id);
+            if (field) field.value = "";
+        }
+        refreshPreview();
+        setStatus("");
+    }
 
     function api(): TrpgPropApiRuntime {
         const runtime = global.TrpgPropApi;
@@ -212,11 +232,16 @@ interface Window {
     }
 
     async function load(manifestId?: string): Promise<void> {
+        const revision = generation;
         setStatus(t("prop.status.loading", "加载中…"));
         try {
-            templates = await api().templates(roomId);
+            const rows = await api().templates(roomId);
+            if (revision !== generation) return;
+            templates = rows;
             if (propId) {
-                currentSpec = await api().get(roomId, propId);
+                const spec = await api().get(roomId, propId);
+                if (revision !== generation) return;
+                currentSpec = spec;
             } else {
                 const template = templates.find((item) => item.id === manifestId) || templates[0] || null;
                 currentSpec = template
@@ -235,7 +260,7 @@ interface Window {
             renderAll();
             setStatus("");
         } catch (error) {
-            notifyError(error);
+            if (revision === generation) notifyError(error);
         }
     }
 
@@ -267,6 +292,7 @@ interface Window {
 
     async function runDraft(): Promise<void> {
         if (drafting || !currentSpec) return;
+        const revision = generation;
         const manifest = currentTemplate();
         if (!manifest) return;
         const button = byId<HTMLButtonElement>("propDraftRun");
@@ -281,6 +307,7 @@ interface Window {
                 clues: byId<HTMLTextAreaElement>("propDraftClues")?.value || "",
                 tone: byId<HTMLInputElement>("propDraftTone")?.value || "",
             });
+            if (revision !== generation) return;
             currentSpec = {
                 ...currentSpec,
                 fields: { ...(currentSpec.fields || {}), ...(result.fields || {}) },
@@ -298,6 +325,7 @@ interface Window {
             }
             setStatus(t("prop.draft.done", "AI 已起草，可继续修改后保存。"), "ok");
         } catch (error) {
+            if (revision !== generation) return;
             const runtime = api();
             const message = runtime.errorText(error, t("prop.draft.failed", "AI 起草失败，请手动填写。"));
             global.showNotification?.(message, "error");
@@ -310,6 +338,7 @@ interface Window {
 
     async function save(): Promise<void> {
         if (saving || !currentSpec) return;
+        const revision = generation;
         const manifest = currentTemplate();
         const titleInput = byId<HTMLInputElement>("propEditorTitle");
         const paper = byId<HTMLSelectElement>("propEditorPaper")?.value || "";
@@ -347,6 +376,7 @@ interface Window {
                     redaction: body.redaction ?? [],
                 })
                 : await api().create(roomId, body);
+            if (revision !== generation) return;
             currentSpec = saved;
             propId = saved.id;
             setStatus(t("prop.status.saved", "已保存"), "ok");
@@ -354,7 +384,7 @@ interface Window {
             refreshPreview();
             global.dispatchEvent(new CustomEvent("trpg:props-changed", { detail: { roomId, propId } }));
         } catch (error) {
-            notifyError(error);
+            if (revision === generation) notifyError(error);
         } finally {
             saving = false;
             if (button) button.disabled = false;
@@ -383,9 +413,15 @@ interface Window {
             if (titleInput && !propId) titleInput.placeholder = manifest?.name || "";
         });
         modalElement.addEventListener("hidden.bs.modal", () => {
+            clearKeeperDraft();
             const shouldReturn = returnToLibrary;
             returnToLibrary = false;
             if (shouldReturn) global.TrpgPropLibrary?.reopen?.();
+        });
+        global.addEventListener("trpg:keeper-cleared", () => {
+            if (!keeperDraft) return;
+            clearKeeperDraft();
+            modal?.hide();
         });
         global.addEventListener("trpg:locale-changed", () => {
             if (modalElement.classList.contains("show")) renderAll();
@@ -394,10 +430,22 @@ interface Window {
 
     function open(options: OpenOptions): void {
         bind();
+        clearKeeperDraft();
+        generation++;
         roomId = options.roomId;
         propId = options.propId || "";
         returnToLibrary = options.returnToLibrary === true;
         currentSpec = null;
+        if (options.keeperDraft && !propId) {
+            const clues = byId<HTMLTextAreaElement>("propDraftClues");
+            if (clues) {
+                keeperDraft = true;
+                clues.autocomplete = "off";
+                clues.value = options.keeperDraft.slice(0, 800);
+                const group = clues.closest("details");
+                if (group) group.open = true;
+            }
+        }
         modal?.show();
         void load(options.templateId);
     }

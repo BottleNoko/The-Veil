@@ -2142,6 +2142,10 @@
                             <option value="freeform" data-i18n="room.mode.option_freeform">无剧本 + AI KP（自由叙事）</option>
                             <option value="manual" data-i18n="room.mode.option_manual">无 AI KP（玩家自跑 / 真人 KP 带模组）</option>
                         </select>
+                        <label class="form-check mt-2">
+                            <input class="form-check-input" type="checkbox" id="claimKpOnCreate">
+                            建房后我直接担任 KP
+                        </label>
                         <p class="form-text mb-0" id="roomModeHint">需要选择剧本，由 AI KP 主持叙事。</p>
                     </div>
                     <div class="form-group mt-3" id="roomScenarioField">
@@ -2221,6 +2225,15 @@
                             <option value="private" data-i18n="room.visibility.private">私人房间（仅可通过房间码加入）</option>
                             <option value="public" data-i18n="room.visibility.public">公开房间（展示给所有玩家）</option>
                         </select>
+                    </div>
+                    <div class="form-group mb-3" id="roomPaceSetting">
+                        <label for="houseRulePace">多人慢节奏模式</label>
+                        <select class="form-select" id="houseRulePace" aria-describedby="houseRulePaceHint">
+                            <option value="standard">标准 · 5 / 15 / 30 / 45 秒</option>
+                            <option value="relaxed">从容 · 10 / 30 / 60 / 90 秒</option>
+                            <option value="off">关闭 · 保留原有的同行等待</option>
+                        </select>
+                        <p class="form-text mb-0" id="houseRulePaceHint">同场至少两名在线调查员时，按简短动作、对话、线索和长篇剧情留出阅读时间。发给 KP 即准备好，全员就绪就提前结束。每轮可共同延长一次。</p>
                     </div>
                     <div class="form-check">
                         <input class="form-check-input" type="checkbox" id="houseRuleActionSuggestions">

@@ -16,7 +16,38 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-__all__ = ["HintReport", "strip_action_hints"]
+__all__ = ["HintReport", "strip_action_hints", "strip_reroll_requests"]
+
+
+def strip_reroll_requests(text: str, checks: list[dict]) -> str:
+    """Remove direct KP requests to repeat a completed check, before voice or history."""
+    if not text or not checks:
+        return text
+    labels = {entry["label"] for entry in checks if entry.get("label")}
+    if "侦察" in labels:
+        labels.add("侦查")
+    if not labels:
+        return text
+    skills = "|".join(re.escape(name) for name in labels)
+    request = re.compile(
+        r"(?:请|麻烦|需要|请你|你需要|请玩家|请调查员)?"
+        r"(?:重[投掷]|(?:重新|再)(?:投掷|掷|投|(?:进行|做|来)(?=.*[检判]定)))"
+        rf"(?:一下|一次|一遍|一回|一颗)?(?:这个|该|本次)?(?:{skills})?"
+        r"(?:检定|判定|百分骰|骰子?|1?d100)?(?:一次|一下)?[吧哦]?",
+        re.I)
+    kept = []
+    for sentence in re.findall(r"[^。！？!?\n]+[。！？!?]?|[。！？!?\n]", text):
+        # Only a standalone directive or a final clause, never quoted dialogue,
+        # a negation, or an instruction for a different skill / damage die.
+        prefix, separator, tail = sentence.rpartition("，")
+        clause = re.sub(r"[\s*【】「」\[\]]", "", tail.strip().removeprefix("【旁白】").rstrip("。！？!?"))
+        if request.fullmatch(clause):
+            if separator and prefix.strip():
+                kept.append(prefix + "。")
+        else:
+            kept.append(sentence)
+    result = "".join(kept)
+    return result if result == text else result.strip() or "本次检定已结算，沿用骰桌结果。"
 
 
 @dataclass(frozen=True)

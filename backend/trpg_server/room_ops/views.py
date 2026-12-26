@@ -2,7 +2,7 @@
 from flask import current_app
 from flask import session
 from pathlib import Path
-from trpg_server import room_clock
+from trpg_server import room_clock, room_kp as kp
 from trpg_server import room_interlude
 from trpg_server.json_store import read_json
 from trpg_server.json_store import write_json_atomic
@@ -195,8 +195,9 @@ def _build_room_archive(room_dir, info):
         "archived_at": info.get("archived_at") or _timestamp(),
         "archived": True,
         "creator_id": info.get("creator_id"),
+        "kp_control": kp.kp_control_of(info),
         "members": info.get("members", []),
-        "messages": _read_messages(room_dir),
+        "messages": [row for row in _read_messages(room_dir) if isinstance(row, dict) and not kp.sealed_message(row)],
         "console_log": load_room_log(room_dir, limit=ARCHIVE_LOG_LIMIT),
     }
     # 归档时把游戏时钟一并快照，便于复盘「这一局过了多久」。
@@ -330,6 +331,13 @@ def _room_summary(info):
         "creator_id": info.get("creator_id"),
         "creator_name": info.get("creator_name"),
         "members": member_views,
+        "kp_control": kp.kp_control_of(info),
+        "kp_revision": info.get("kp_revision", 0),
+        "dialogue_epoch": info.get("dialogue_epoch"),
+        "can_manage_kp_seats": kp.can_manage_kp_seats(info, session.get("user_id")),
+        "kp_requests": [r for r in info.get("kp_requests", []) if
+                        kp.can_manage_kp_seats(info, session.get("user_id")) or
+                        str(r["user_id"]) == str(session.get("user_id"))],
         # 在线人数只计真人；AI 玩家人数与真人托管人数单独给出，避免混算。
         "online_count": online_count,
         "ai_player_count": ai_player_count,
@@ -343,9 +351,10 @@ def _room_summary(info):
     }
 
 def _invisible_room_view(room_dir, info):
+    from trpg_server.room_ops.visibility import visible_messages
     return {
         "id": info.get("id"),
         "name": info.get("name"),
-        "messages": _read_messages(room_dir),
+        "messages": visible_messages(room_dir, info),
         "invisible_view": True,
     }

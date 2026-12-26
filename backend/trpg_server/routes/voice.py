@@ -16,7 +16,11 @@ from pathlib import Path
 
 from flask import Blueprint, Response, current_app, request, session
 
+from trpg_server import room_kp
 from trpg_server.config import update_sections
+from trpg_server.house_rules_store import flat_rules
+from trpg_server.immersive.config import load_immersive_settings
+from trpg_server.room_ops.storage import _read_room
 from trpg_server.config.paths import general_config_path, resolve_config_dir
 from trpg_server.responses import error_response, success_response
 from trpg_server.security import safe_join
@@ -102,8 +106,9 @@ def _public_settings(settings: dict[str, object], room_id: str = "") -> dict[str
             info = json.loads(room_info_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             info = {}
-        rules = info.get("house_rules") if isinstance(info.get("house_rules"), dict) else {}
-        view["room"] = resolve_room_voice(settings, rules)
+        view["room"] = resolve_room_voice(settings, flat_rules(info))
+        if not room_kp.ai_available(info) or not load_immersive_settings(_config_dir()).get("enabled"):
+            view["room"]["enabled"] = False
         view["npc_profiles"] = load_room_voice(room_dir)["npc_profiles"]
     return view
 
@@ -234,8 +239,7 @@ def _room_rules(room_dir: Path) -> dict:
         info = json.loads((room_dir / "info.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    rules = info.get("house_rules") if isinstance(info, dict) else {}
-    return rules if isinstance(rules, dict) else {}
+    return flat_rules(info)
 
 
 def _effective_for_room(room_id: str) -> tuple[dict, Path]:
@@ -275,6 +279,13 @@ def synthesize_segment():
     if len(text) > 240:
         return error_response("text too long", 413, "text_too_long")
     effective, room_dir = _effective_for_room(room_id)
+    info = _read_room(room_dir)
+    if info.get("archived"):
+        return error_response("房间已归档", 409, "room_archived")
+    if not room_kp.ai_available(info):
+        return error_response("本房间已关闭 AI", 409, "ai_disabled")
+    if not load_immersive_settings(_config_dir()).get("enabled"):
+        return error_response("站点已关闭沉浸功能", 409, "voice_disabled")
     allowed = effective["engine_allowed"]
     engine = effective["engine"]
     if not effective["enabled"] or engine not in allowed or engine not in ("local", "cloud"):

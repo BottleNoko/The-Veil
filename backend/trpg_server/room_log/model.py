@@ -99,8 +99,9 @@ def build_document(
     messages = read_json(room_path / "messages.json", default=[])
     if not isinstance(messages, list):
         messages = []
-    if viewer_id is not None:
-        messages = props_policy.filter_messages(messages, viewer_id, is_kp=is_kp)
+    messages = props_policy.filter_messages(messages, viewer_id, is_kp=is_kp)
+    messages = [row for row in messages if not any(obj.get("kp_only") or obj.get("private")
+                for obj in (row, row.get("metadata") or {}))]
 
     resolved = normalize_options(options)
     data_root = Path(data_dir) if data_dir else DATA_DIR

@@ -363,6 +363,9 @@ namespace TrpgImmersiveIllustrationModule {
     }
 
     async function submitRequest(scene: string): Promise<void> {
+        const requestedRoom = roomId;
+        const uid = String(window.currentUser?.user_id || "");
+        const current = () => requestedRoom === roomId && uid === String(window.currentUser?.user_id || "");
         try {
             const response = await TrpgApi.post<ApiResponse<ImmersiveIllustrationEvent>>(
                 `/api/immersive/rooms/${encodeURIComponent(roomId)}/illustration`,
@@ -372,7 +375,9 @@ namespace TrpgImmersiveIllustrationModule {
                     intensity: lastIntensity,
                     turn: lastTurn,
                 },
+                { headers: { "X-Book-User": uid } },
             );
+            if (!current()) return;
             if (!response.success || !response.data) {
                 showError(response.message || response.error || "配图失败");
                 window.showNotification?.(response.message || response.error || "配图失败", "error");
@@ -380,12 +385,15 @@ namespace TrpgImmersiveIllustrationModule {
             }
             onIllustration({ ...response.data, status: "ready" });
         } catch (error) {
+            if (!current()) return;
             const message = error instanceof Error ? error.message : "配图请求失败";
             showError(message);
             window.showNotification?.(`配图失败：${message}`, "error");
         } finally {
-            busy = false;
-            updateButtons();
+            if (current()) {
+                busy = false;
+                updateButtons();
+            }
         }
     }
 

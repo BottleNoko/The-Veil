@@ -1,4 +1,6 @@
 """房间成员路由：绑定角色卡、移除成员、转让房主、退出、调整房管。"""
+from trpg_server import room_kp as kp
+from trpg_server.room_clock import room_lock
 from flask import request
 from flask import session
 from trpg_server.logging_config import user_action_text
@@ -57,6 +59,42 @@ from trpg_server.room_ops.storage import (
 )
 from trpg_server.room_ops.views import _room_summary
 from trpg_server.room_ops.visibility import room_chat_payload
+
+@bp.route("/api/rooms/<room_id>/team", methods=["PUT"])
+def update_my_team(room_id):
+    from trpg_server import room_rules
+    from trpg_server.room_clock import room_lock
+    from trpg_server.room_ops import joint_turns, teams
+
+    login_error = _require_login()
+    if login_error:
+        return login_error
+    directory, _ = _find_room(room_id)
+    if not directory:
+        return _denied(room_id)
+    with room_lock(directory):
+        info = _read_room(directory)
+        uid = session.get("user_id")
+        member = _find_member(info, user_id=uid, active_only=True)
+        if not _can_access(info) or not teams.eligible(member):
+            return error_response("请先绑定自己的调查员并收回 AI 托管。", 403)
+        if info.get("archived") or info.get("ai_kp_enabled") is False:
+            return error_response("该房间当前不能编队。", 409)
+        try:
+            name = teams.choose(info, request.get_json(silent=True))
+        except ValueError as error:
+            return error_response(str(error), 400)
+        if teams.label(member) != name:
+            if name == teams.DEFAULT:
+                member.pop("team_name", None)
+            else:
+                member["team_name"] = name
+            if not joint_turns.change_team(directory, info, str(uid)):
+                return error_response("本轮行动已提交，请在本轮结算后换队。", 409)
+            room_rules.save_room_info(directory, info, team_change=True)
+    _emit_room_members_changed(room_id)
+    return success_response({"name": name})
+
 
 @bp.route("/api/rooms/<room_id>/members/<user_id>/character", methods=["PUT"])
 def bind_room_member_character(room_id, user_id):
@@ -273,23 +311,27 @@ def delete_room_member(room_id, user_id):
     room_dir, info = _find_room(room_id)
     if not room_dir:
         return error_response("Room not found", 404, "Room not found")
-    if not _can_manage_members(info):
-        return _denied(room_id)
-    if str(user_id) == str(info.get("creator_id")):
-        return error_response("Room owner cannot be removed", 400, "Room owner cannot be removed")
+    with card_binding_lock(), room_lock(room_dir):
+        info = _read_room(room_dir)
+        if not _can_manage_members(info):
+            return _denied(room_id)
+        if str(user_id) == str(info.get("creator_id")):
+            return error_response("Room owner cannot be removed", 400, "Room owner cannot be removed")
 
-    target = _find_member(info, user_id=user_id, active_only=True)
-    if not target:
-        return error_response("Player not found in room", 404, "Player not found in room")
-    # 被踢出：先把成员卡上的最新数值同步回房间预设卡副本并清空绑定人，
-    # 之后进房的玩家才能从他被踢那一刻的数值继续。
-    release_preset_for_user(info, target)
-    target["status"] = ROOM_MEMBER_REMOVED
-    target["is_active"] = False
-    target["removed_at"] = _timestamp()
-    if target.get("room_role") == ROOM_ROLE_ADMIN:
-        target["room_role"] = ROOM_ROLE_MEMBER
-    _write_room(room_dir, info)
+        target = _find_member(info, user_id=user_id, active_only=True)
+        if not target:
+            return error_response("Player not found in room", 404, "Player not found in room")
+        # 被踢出：先把成员卡上的最新数值同步回房间预设卡副本并清空绑定人，
+        # 之后进房的玩家才能从他被踢那一刻的数值继续。
+        kp.drop(room_dir, info, target)
+        release_preset_for_user(info, target)
+        target["status"] = ROOM_MEMBER_REMOVED
+        target["is_active"] = False
+        target["removed_at"] = _timestamp()
+        if target.get("room_role") == ROOM_ROLE_ADMIN:
+            target["room_role"] = ROOM_ROLE_MEMBER
+        kp.save_transition(room_dir, info)
+    _emit_room_members_changed(room_id)
     # 真正退出 Socket.IO 房间并按观察者清理订阅；否则被移除的浏览器仍会收
     # 房间级地图广播（迷雾房间下可能拿到 KP 视角的全量 state）。
     from trpg_server.socket_events import evict_user_from_room
@@ -382,7 +424,7 @@ def leave_room(room_id):
     heir = None
 
     # 与加入/换卡共用同一把占用锁：退出写盘与别处的占用校验串行，避免并发读到中间态。
-    with card_binding_lock():
+    with card_binding_lock(), room_lock(room_dir):
         info = _read_room(room_dir)
         member = _find_member(info, user_id=user_id, active_only=True)
         # 重复退出保持幂等：已经不在房间里时直接按成功返回。
@@ -412,13 +454,14 @@ def leave_room(room_id):
         card_id = card_id_of(member.get("character_card"))
         # 退出房间：把成员卡上的最新数值同步回房间预设卡副本并清空绑定人。
         # 预设卡留在房间里（不带出房间），下一位玩家可以继承这些数值。
+        kp.drop(room_dir, info, member)
         release_preset_for_user(info, member)
         member["status"] = ROOM_MEMBER_REMOVED
         member["is_active"] = False
         member["removed_at"] = _timestamp()
         if member.get("room_role") in {ROOM_ROLE_ADMIN, ROOM_ROLE_OWNER}:
             member["room_role"] = ROOM_ROLE_MEMBER
-        _write_room(room_dir, info)
+        kp.save_transition(room_dir, info)
 
     heir_username = str((heir or {}).get("username") or "")
     # 自助退出同样要让连接离开房间频道，避免退出后仍收到房间动态。

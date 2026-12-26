@@ -10,7 +10,7 @@ import logging
 
 from flask import Blueprint, current_app, request, session
 
-from trpg_server import room_ai_changes, room_interlude, room_rules
+from trpg_server import room_ai_changes, room_interlude, room_rules, room_kp as kp
 from trpg_server.responses import error_response, success_response
 from trpg_server.room_console_commands import (
     ROOM_COMMAND_WHITELIST,
@@ -28,6 +28,7 @@ from trpg_server.routes.rooms import (
     ROOM_ROLE_ADMIN,
     ROOM_ROLE_MEMBER,
     ROOM_ROLE_OWNER,
+    _can_access,
     _denied,
     _find_member,
     _find_room,
@@ -75,6 +76,8 @@ def _settings():
 
 
 def _current_rank(info):
+    if kp.is_human_kp_mode(info):
+        return 3 if kp.is_room_kp(info, session.get("user_id")) else int(_can_access(info))
     if _is_elevated():
         return _ROLE_RANK[ROOM_ROLE_OWNER]
     member = _find_member(info, user_id=session.get("user_id"), active_only=True)
@@ -92,6 +95,8 @@ def _is_dm(info):
     站级管理员仍需是房主/房管才看得到，避免权限口径混乱。
     """
     user_id = session.get("user_id")
+    if kp.is_human_kp_mode(info):
+        return kp.is_room_kp(info, user_id)
     if str(user_id) == str(info.get("creator_id")):
         return True
     member = _find_member(info, user_id=user_id, active_only=True)
@@ -197,7 +202,11 @@ def run_room_console_command(room_id):
             "Room archived",
         )
 
-    broadcast = _broadcaster()
+    if kp.is_human_kp_mode(info):
+        domain, sub = _parse_command(command.lstrip("/"))
+        if not _is_dm(info) or (domain in ("interlude", "archive", "members") and not kp.is_primary_kp(info, session["user_id"])):
+            return _denied(room_id)
+    broadcast = None if kp.is_human_kp_mode(info) else _broadcaster()
     actor = session.get("username")
     resolved_room_id = info.get("id") or room_id
     append_room_log(
@@ -206,6 +215,7 @@ def run_room_console_command(room_id):
         source="command",
         actor=actor,
         room_id=resolved_room_id,
+        details={"audience": "dm"} if kp.is_human_kp_mode(info) else None,
         broadcast=broadcast,
     )
     result = execute_room_command(
@@ -225,6 +235,7 @@ def run_room_console_command(room_id):
         level="info" if result.ok else "warning",
         actor=actor,
         room_id=resolved_room_id,
+        details={"audience": "dm"} if kp.is_human_kp_mode(info) else None,
         broadcast=broadcast,
     )
     # 控制台进入幕间与聊天命令保持同样的后续动作：返回开场提示，由前端复用聊天

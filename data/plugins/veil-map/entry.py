@@ -32,6 +32,7 @@ from trpg_server.agents.tools.base import AgentTool
 from trpg_server.combat.scheduler import spend_budget
 from trpg_server.json_store import read_json, write_json_atomic
 from trpg_server.responses import error_response, success_response
+from trpg_server import room_kp as kp
 from trpg_server.room_access import can_access, find_room, is_elevated
 from trpg_server.room_clock import room_lock
 from trpg_server.room_rules import resolve_rule_id
@@ -1643,7 +1644,7 @@ def _room_context(info: dict[str, Any]) -> tuple[str, bool]:
     role = str((member or {}).get("room_role") or "").strip().lower()
     if member is not None and str(member.get("user_id")) == str(info.get("creator_id")):
         role = "owner"
-    return role, bool(is_elevated() or role in _OWNER_ROLES)
+    return role, kp.is_room_kp(info, user_id)
 
 
 def _map_settings_path(room_dir) -> Path:
@@ -2970,6 +2971,8 @@ def _update_explored(room_dir, state: dict[str, Any]) -> None:
 
 
 def _user_is_manager(info: dict[str, Any], user_id: Any) -> bool:
+    if kp.is_human_kp_mode(info):
+        return kp.is_room_kp(info, user_id)
     target = str(user_id or "")
     if not target:
         return False
@@ -3400,7 +3403,7 @@ def _agent_can_move(
     """KP 视为 DM 可移动任意棋子；其余按房间角色、房间开关或棋子归属判定。"""
     if str(agent_id or "").strip().lower() in DM_AGENT_IDS:
         return True, ""
-    if _member_role(info, user_id) in _OWNER_ROLES:
+    if kp.is_room_kp(info, user_id):
         return True, ""
     if room_dir is not None and not _map_permission(room_dir):
         return False, "KP 已关闭「玩家可移动自己的棋子」，只有房主或房管可以移动棋子。"

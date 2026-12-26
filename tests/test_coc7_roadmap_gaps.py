@@ -349,11 +349,18 @@ def _shoot_with_dice(monkeypatch, tmp_path, attacker_build=None, target_build=No
     if target_build is not None:
         target["build"] = target_build
     combat.start_combat({"participants": [attacker, target]}, context)
-    payload = {"actor": "A", "target": "B", "weapon": "手枪", "attack_roll": 1}
+    # Exercise server-side generation. The fake die already returns 1.
+    payload = {"actor": "A", "target": "B", "weapon": "手枪"}
     payload.update(dice)
     result = combat.shoot_combatant(payload, context)
     assert "error" not in result
     return captured, result
+
+
+def test_submitted_shot_does_not_draw_a_replacement(monkeypatch, tmp_path):
+    captured, result = _shoot_with_dice(monkeypatch, tmp_path, attack_roll=92)
+    assert captured == []
+    assert result["shots"][0]["roll"] == 92
 
 
 def test_shoot_normalizes_bonus_and_penalty(monkeypatch, tmp_path):

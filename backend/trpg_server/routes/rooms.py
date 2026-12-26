@@ -92,6 +92,7 @@ from trpg_server.room_ops.cards import (
 from trpg_server.room_ops.access import (
     _assign_room_owner,
     _can_access,
+    _can_host,
     _can_bind_character_card,
     _can_manage,
     _can_manage_members,
@@ -210,3 +211,4 @@ from trpg_server.routes.rooms_ai_players import (
     takeover_ai_player,
     update_member_ai_control,
 )
+from trpg_server.routes import rooms_kp as _rooms_kp

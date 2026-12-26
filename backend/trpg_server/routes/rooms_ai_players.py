@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import threading
 
-from flask import current_app, request, session
+from flask import after_this_request, current_app, request, session
+
+from trpg_server import keeper_extensions, room_kp
+from trpg_server.agents.tools.private_intel import branch, bindings
+from trpg_server.room_clock import room_lock
 
 from trpg_server.agents.player_agent import run_player_turn
 from trpg_server.json_store import write_json_atomic
@@ -185,33 +189,53 @@ def update_member_ai_control(room_id, user_id):
     return success_response(_room_summary(fresh), "AI control updated")
 
 
+def _turn_access(info, room_id, user_id):
+    uid = session.get("user_id")
+    if not _can_access(info) or not _find_member(info, user_id=uid, active_only=True):
+        return None, _denied(room_id)
+    if room_kp.is_human_kp_mode(info):
+        if not room_kp.is_room_kp(info, uid) or request.headers.get("X-Book-User") != str(uid):
+            return None, _denied(room_id)
+    elif str(uid) != str(user_id) and not _can_manage_members(info):
+        return None, _denied(room_id)
+    if info.get("archived"):
+        return None, error_response("房间已归档", 409, "room_archived")
+    if not room_kp.ai_available(info):
+        return None, error_response("本房间已关闭 AI", 409, "ai_disabled")
+    target = _find_member(info, user_id=user_id, active_only=True)
+    if not target:
+        return None, error_response("Player not found in room", 404, "Player not found in room")
+    if not ai_controlled(target):
+        return None, error_response("This member is not AI-controlled", 409, "not_ai_controlled")
+    if str(user_id) not in keeper_extensions.eligible_players(info):
+        return None, error_response("目标必须是在场且已绑定角色卡的调查员", 400, "character_card_required")
+    return target, None
+
+
+def _turn_version(info, user_id):
+    return room_kp.kp_control_of(info), branch(info), info.get("kp_revision"), bindings(info).get(str(user_id))
+
+
 @bp.route("/api/rooms/<room_id>/members/<user_id>/ai-act", methods=["POST"])
 def run_member_ai_turn(room_id, user_id):
+    @after_this_request
+    def private(response):
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
     login_error = _require_login()
     if login_error:
         return login_error
-
-    room_dir, info = _find_room(room_id)
+    room_dir, _ = _find_room(room_id)
     if not room_dir:
         return error_response("Room not found", 404, "Room not found")
-    if not _can_access(info):
-        return _denied(room_id)
-    if not _room_not_archived(info):
-        return error_response("Room is archived", 403, "Room is archived")
-    # 观战者可以看 AI 行动，但不能消耗房间的 AI 回合。
-    if not _find_member(info, user_id=session.get("user_id"), active_only=True):
-        return _denied(room_id)
-    # 只有角色绑定者本人或房管可以触发该 AI 回合；其他成员不能代按。
-    if str(session.get("user_id")) != str(user_id) and not _can_manage_members(info):
-        return _denied(room_id)
-
-    target = _find_member(info, user_id=user_id, active_only=True)
-    if not target:
-        return error_response("Player not found in room", 404, "Player not found in room")
-    if not ai_controlled(target):
-        return error_response("This member is not AI-controlled", 409, "not_ai_controlled")
-    if not target.get("character_card"):
-        return error_response("Character card is required", 400, "character_card_required")
+    with room_lock(room_dir):
+        info = _read_room(room_dir)
+        target, error = _turn_access(info, room_id, user_id)
+        if error:
+            return error
+        human = room_kp.is_human_kp_mode(info)
+        version = _turn_version(info, user_id)
 
     lock = turn_lock(room_id, user_id)
     if not lock.acquire(blocking=False):
@@ -231,19 +255,26 @@ def run_member_ai_turn(room_id, user_id):
             room_dir=room_dir,
             info=info,
             member=target,
-            prompt=str(data.get("prompt") or "").strip() or None,
+            prompt=None if human else str(data.get("prompt") or "").strip() or None,
         )
         if not result.get("ok"):
             return error_response(str(result.get("error") or "AI turn failed"), 400, "ai_turn_failed")
-        created = persist_player_turn(
-            room_dir,
-            target,
-            str(result.get("content") or ""),
-            list(result.get("tool_messages") or []),
-        )
-        _append_to_kp_history(room_id, target, result.get("content"))
-        _emit_new_messages(room_id, created)
-        fresh = _read_room(room_dir)
+        with room_lock(room_dir):
+            fresh = _read_room(room_dir)
+            target, error = _turn_access(fresh, room_id, user_id)
+            if error:
+                return error
+            if version != _turn_version(fresh, user_id):
+                return error_response("房间或角色已切换，旧回合未发布", 409, "stale_ai_turn")
+            tools = list(result.get("tool_messages") or [])
+            if human:
+                tools = [row for row in tools if room_kp.public_payload(row)]
+            created = persist_player_turn(room_dir, target, str(result.get("content") or ""), tools)
+            if not human:
+                _append_to_kp_history(room_id, target, result.get("content"))
+            _emit_new_messages(room_id, created)
+            if human:
+                keeper_extensions.announce(fresh)
         log_room_event(
             room_dir,
             f"AI 代打「{target.get('username')}」完成了一次行动",

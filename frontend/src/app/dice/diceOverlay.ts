@@ -38,6 +38,12 @@ class DiceOverlayView {
         this.actionElement = this.root.querySelector(".dice-inline-actions") as HTMLElement;
         diceApplyAppearance(this.root, diceLoadAppearance());
         this.updateLabel();
+        if (plan.check?.reason) {
+            const line = document.createElement("div");
+            line.className = "dice-inline-reason";
+            line.textContent = `判定理由：${plan.check.reason}`;
+            this.root.querySelector(".dice-inline-head")?.after(line);
+        }
         if (attach) host.appendChild(this.root);
     }
 
@@ -164,7 +170,8 @@ class DiceOverlayView {
     }
 
     setStatus(text: string, className = ""): void {
-        this.statusElement.textContent = text;
+        const suffix = this.plan.check?.reason ? text.indexOf("\n判定理由：") : -1;
+        this.statusElement.textContent = suffix < 0 ? text : text.slice(0, suffix);
         this.statusElement.className = `dice-inline-status ${className}`.trim();
     }
 
@@ -216,6 +223,7 @@ function dicePlanLabel(plan: DicePlan | null | undefined): string {
     if (check.name) parts.push(String(check.name));
     if (check.difficulty === "hard") parts.push("困难");
     if (check.difficulty === "extreme") parts.push("极难");
+    if (check.adjustment) parts.push(`修正 ${check.adjustment}`);
     if (check.target !== null && check.target !== undefined) parts.push(`目标 ${check.target}`);
     if (plan.mode === "standard") parts.push(String(plan.expression || ""));
     return parts.join(" · ") || "投掷";

@@ -15,6 +15,7 @@ import hashlib
 import json
 import random
 import time
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -186,6 +187,32 @@ def _require_not_archived(info: dict[str, Any]) -> None:
         raise InterludeError("房间已归档，幕间操作已关闭", code="room_archived", status=409)
 
 
+def _serialized_transition(operation):
+    """在同一把房间锁内复核最新提议、切换阶段和结算，兼容控制台和 AI 的旧快照。"""
+    @wraps(operation)
+    def locked(room_dir, info, **kwargs):
+        with room_clock.room_lock(room_dir):
+            latest = room_rules.load_room_info(room_dir)
+            if not latest:
+                raise InterludeError("房间不存在", code="room_not_found", status=404)
+            # 同步调用方持有的 info，未发生变化的成员对象保留原引用。
+            if "members" in info and info["members"] == latest.get("members"):
+                latest["members"] = info["members"]
+            info.clear()
+            info.update(latest)
+            return operation(room_dir, info, **kwargs)
+    return locked
+
+
+def _broadcast_updated(room_dir: Any, info: dict[str, Any]) -> None:
+    # 复用 Socket.IO 注册的房间广播器，AI 工具线程无需 Flask 请求上下文。
+    from trpg_server.agents.player_roll import emit_event
+
+    room_id = str(info.get("id") or info.get("room_id") or Path(room_dir).name)
+    emit_event("room_interlude_updated", {"room_id": room_id, "interlude": snapshot(info)})
+
+
+@_serialized_transition
 def request_interlude(
     room_dir: Any,
     info: dict[str, Any],
@@ -194,12 +221,16 @@ def request_interlude(
     actor_id: Any = None,
     source: str = "player",
     reason: str = "",
+    mark_ending: bool = False,
 ) -> dict[str, Any]:
     """记录一条「结束剧情 / 进入幕间」的提议，不改变房间阶段。"""
     _require_not_archived(info)
     state = interlude_state(info)
     if state["active"]:
         raise InterludeError("房间已经处于幕间", code="already_active", status=409)
+    pending = state["request"]
+    if source == "ai" and pending and pending.get("source") == "ai" and pending.get("id"):
+        return pending
     request = {
         "id": _new_id("itl-req"),
         "at": _now(),
@@ -208,9 +239,12 @@ def request_interlude(
         "source": str(source or "player")[:20],
         "reason": str(reason or "").strip()[:300],
     }
+    if mark_ending:
+        info["completed_at"] = request["at"]
     info["interlude_request"] = request
     room_rules.save_room_info(room_dir, info)
     _log(room_dir, info, "提议进入幕间", actor=actor, actor_id=actor_id, source=source, reason=request["reason"])
+    _broadcast_updated(room_dir, info)
     return request
 
 
@@ -239,6 +273,7 @@ def _active_members(info: dict[str, Any]) -> list[dict[str, Any]]:
         if isinstance(member, dict)
         and member.get("is_active", True) is not False
         and str(member.get("status") or "active") != "removed"
+        and not member.get("kp_seat") and not member.get("kp_suspended")
         and isinstance(member.get("character_card"), dict)
     ]
 
@@ -286,6 +321,7 @@ def _apply_credit_events(
     rng: Callable[[int], int],
     actor: Any,
     actor_id: Any,
+    after_save: list[Callable[[], None]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """结算一批信用事件，返回 ``(本次结果, 被跳过的重复事件键)``。
 
@@ -343,6 +379,7 @@ def _apply_credit_events(
                 member,
                 name=str(row.get("name") or "信用评级"),
                 value=after,
+                after_save=after_save,
                 reason=f"幕间信用评级：{event}",
                 actor=actor,
                 actor_id=actor_id,
@@ -406,10 +443,10 @@ def _apply_credit_events(
         )
         del batches[MAX_CREDIT_BATCHES:]
         settlement["credit_batches"] = batches
-    room_rules.save_room_info(room_dir, info)
     return results, skipped
 
 
+@_serialized_transition
 def settle_interlude(
     room_dir: Any,
     info: dict[str, Any],
@@ -421,6 +458,23 @@ def settle_interlude(
     include_growth: bool = True,
 ) -> dict[str, Any]:
     """一次性结算幕间成长、90%+ SAN 恢复与信用评级变动。"""
+    return _settle_loaded(room_dir, info, actor=actor, actor_id=actor_id, rng=rng,
+                          credit_events=credit_events, include_growth=include_growth)
+
+
+def _settle_loaded(
+    room_dir: Any,
+    info: dict[str, Any],
+    *,
+    actor: Any,
+    actor_id: Any,
+    rng: Callable[[int], int] | None,
+    credit_events: list[dict[str, Any]] | None,
+    include_growth: bool,
+    entering: bool = False,
+) -> dict[str, Any]:
+    """调用方已在房间锁内重读存档。阶段、成长、理智和待写回记录一次提交。"""
+    after_save: list[Callable[[], None]] = []
     _require_not_archived(info)
     state = _ensure_state(info)
     if not state["active"]:
@@ -473,6 +527,7 @@ def settle_interlude(
                                     member,
                                     name=row["skill"],
                                     value=row["after"],
+                                    after_save=after_save,
                                     reason="幕间成长检定",
                                     actor=actor,
                                     actor_id=actor_id,
@@ -498,6 +553,7 @@ def settle_interlude(
                             info,
                             member,
                             delta=award["san"],
+                            after_save=after_save,
                             reason=f"幕间恢复：技能「{award['skill']}」达到90%+",
                             actor=actor,
                             actor_id=actor_id,
@@ -519,31 +575,31 @@ def settle_interlude(
             }
         )
 
+    skipped = []
     if credit_events:
         _, skipped = _apply_credit_events(
             room_dir,
             info,
             state,
             credit_events,
+            after_save=after_save,
             rng=rng,
             actor=actor,
             actor_id=actor_id,
         )
-        if skipped:
-            _log(
-                room_dir,
-                info,
-                f"信用事件批次已结算，跳过 {len(skipped)} 条重复事件",
-                actor=actor,
-                actor_id=actor_id,
-                source="interlude",
-            )
-
     room_rules.save_room_info(room_dir, info)
+    if entering:
+        _log(room_dir, info, "进入幕间", actor=actor, actor_id=actor_id)
+    for log_change in after_save:
+        log_change()
+    if skipped:
+        _log(room_dir, info, f"信用事件批次已结算，跳过 {len(skipped)} 条重复事件",
+             actor=actor, actor_id=actor_id)
     _log(room_dir, info, "幕间结算完成", actor=actor, actor_id=actor_id, source="interlude")
     return settlement
 
 
+@_serialized_transition
 def start_interlude(
     room_dir: Any,
     info: dict[str, Any],
@@ -552,12 +608,20 @@ def start_interlude(
     actor_id: Any = None,
     rng: Callable[[int], int] | None = None,
     credit_events: list[dict[str, Any]] | None = None,
+    request_id: str | None = None,
+    can_manage: Callable[[dict[str, Any]], bool] | None = None,
 ) -> dict[str, Any]:
     """进入幕间并立即结算一次。调用方必须先完成权限校验。"""
+    if can_manage is not None and not can_manage(info):
+        raise InterludeError("只有房主或管理员可以确认进入幕间", code="forbidden", status=403)
     _require_not_archived(info)
-    state = _ensure_state(info)
-    if state["active"]:
+    if is_active(info):
         raise InterludeError("房间已经处于幕间", code="already_active", status=409)
+    if request_id is not None:
+        pending = interlude_state(info)["request"]
+        if not request_id.strip() or not pending or request_id != pending.get("id"):
+            raise InterludeError("幕间提议已变更或失效，请刷新后再确认", code="stale_request", status=409)
+    state = _ensure_state(info)
     now = _now()
     clock = room_clock.read_clock(info)
     # 幕间意味着剧情结束：补齐结束时间，结束后才能走现有归档链路。
@@ -575,20 +639,20 @@ def start_interlude(
         }
     )
     # 习惯恐惧按幕间衰减一次（规则开关关闭时内部直接跳过）。
-    room_sanity.interlude_decay(room_dir, info)
+    room_sanity.interlude_decay(room_dir, info, save=False)
     info.pop("interlude_request", None)
     info[INTERLUDE_KEY] = state
-    room_rules.save_room_info(room_dir, info)
-    _log(room_dir, info, "进入幕间", actor=actor, actor_id=actor_id, source="interlude")
-    settlement = settle_interlude(
-        room_dir,
-        info,
+    settlement = _settle_loaded(
+        entering=True,
+        room_dir=room_dir,
+        info=info,
         actor=actor,
         actor_id=actor_id,
         rng=rng,
         credit_events=credit_events,
         include_growth=True,
     )
+    _broadcast_updated(room_dir, info)
     return {"state": snapshot(info), "settlement": settlement}
 
 

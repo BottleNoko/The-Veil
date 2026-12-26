@@ -8,7 +8,7 @@ REST 路由、房间控制台与 AI 工具都通过本模块结算检定；具�
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from trpg_server.ruleset import CheckRequest, get_plugin
 from trpg_server.ruleset.capabilities import check_outcome_of, target_bounds_of
@@ -80,23 +80,24 @@ def _room_check_summary(
     return f"{name} d%: [{roll}] = {roll} / {threshold} {'成功' if success else '失败'}"
 
 
-def run_room_check(
+class PercentileInputs(NamedTuple):
+    checks: Any
+    card: Mapping[str, Any]
+    player_name: str
+    name: str
+    difficulty: str
+    base_target: int
+
+
+def prepare_percentile(
     member: Mapping[str, Any],
     *,
-    context: Any = None,
     player_name: str | None = None,
     name: str,
     difficulty: str = "regular",
-    adjustment: Any = None,
-    bonus: int = 0,
-    penalty: int = 0,
-    critical_threshold: Any = None,
-    fumble_threshold: Any = None,
     ruleset_id: str | None = None,
-    rng: Callable[[int], int] | None = None,
-    faces: list[int] | tuple[int, ...] | None = None,
-) -> dict[str, Any]:
-    """结算一次房间检定，返回与旧骰子工具兼容的结果字典。"""
+) -> PercentileInputs:
+    """Validate the card, skill, difficulty and target without rolling or writing state."""
     dice = _dice_module()
     if not isinstance(member, Mapping):
         raise CheckServiceError("player was not found in current room")
@@ -162,6 +163,29 @@ def run_room_check(
         raise CheckServiceError(
             f"{check_name} value must be between {lower_bound if lower_bound is not None else 0} and {upper_bound}"
         )
+    return PercentileInputs(checks, card, resolved_name, check_name, difficulty_key, base_target)
+
+
+def run_room_check(
+    member: Mapping[str, Any],
+    *,
+    context: Any = None,
+    player_name: str | None = None,
+    name: str,
+    difficulty: str = "regular",
+    adjustment: Any = None,
+    bonus: int = 0,
+    penalty: int = 0,
+    critical_threshold: Any = None,
+    fumble_threshold: Any = None,
+    ruleset_id: str | None = None,
+    rng: Callable[[int], int] | None = None,
+    faces: list[int] | tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """结算一次房间检定，返回与旧骰子工具兼容的结果字典。"""
+    dice = _dice_module()
+    checks, card, resolved_name, check_name, difficulty_key, base_target = prepare_percentile(
+        member, player_name=player_name, name=name, difficulty=difficulty, ruleset_id=ruleset_id)
     bonus_dice = max(0, min(10, int(bonus or 0)))
     penalty_dice = max(0, min(10, int(penalty or 0)))
     # 奖励与惩罚同时存在时互相抵消，只有净额生效（上限 2 颗）。
