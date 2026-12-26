@@ -1,3 +1,15 @@
+## 帷幕 · BottleNoko 开发版存档
+
+本仓库基于 [Nobook1121/The-Veil](https://github.com/Nobook1121/The-Veil/tree/b79abda1d36a2a49a82c09257a5c1133faa68bd5) 修改。保留上游作者署名、[Apache 2.0 许可证](LICENSE)和[第三方许可说明](THIRD-PARTY-LICENSES.md)。
+
+[2026 年 12 月 26 日源码快照](https://github.com/BottleNoko/The-Veil/tree/archive-2026-12-26) · [相对上游的文件与修改记录](https://github.com/BottleNoko/The-Veil/compare/b79abda1d36a2a49a82c09257a5c1133faa68bd5...dad1c0b0a59df396406e73f8aed392841e2e721d)
+
+这一版增加了调查员手册、地图同步和语音支持。KP 会区分不同调查员与 NPC 的交谈经历，按剧情时间执行有依据的约定，记录抓捕、释放与设伏结果。启用[调查员手册插件](data/plugins/investigator-book/README.md)后，可在「证据」页查看 KP 密函。对于同场已听过的回答，KP 会优先补充变化，保留主动要求的复述。
+
+此标签保存本地开发源码，未包含构建产物、实例配置、玩家数据及私有模组。源码使用 Node.js 安装依赖并构建前端，依次运行 `npm ci` 和 `npm run build:frontend`。Python 环境与启动方式见[部署说明](DEPLOYMENT.md)。下文的预编译发行包和自动更新指向上游项目，使用本分支时请以存档标签为准。
+
+---
+
 <div align="center">
 
 # 帷幕 The Veil
