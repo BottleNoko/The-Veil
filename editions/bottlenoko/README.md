@@ -2,7 +2,7 @@
 
 原作出自 [Nobook1121/The-Veil](https://github.com/Nobook1121/The-Veil)，Copyright 2026 NobookStudio。BottleNoko 改版与维护，OpenAI Codex 协作开发。保留仓库根目录的 [Apache 2.0 许可证](../../LICENSE)和[第三方许可说明](../../THIRD-PARTY-LICENSES.md)。
 
-本目录保存独立维护的杭州版增量源码。2026 年 12 月 31 日这一版调整了大厅、回房加载、聊天长消息、主持人剧本导入审核、战桌迷雾与棋子显示。房间权限和底图裁剪仍由服务端控制。主程序与杭州运行环境的历史版本不同，因此在此目录单独构建，根目录的常规构建不包含这批增量。
+本目录保存 BottleNoko 改版的增量源码。2026 年 12 月 31 日这一版调整了大厅、回房加载、聊天长消息、主持人剧本导入审核、战桌迷雾与棋子显示。房间权限和底图裁剪仍由服务端控制。这批改动基于较新的运行版本，需按下方步骤单独构建。
 
 ## 复现构建
 
@@ -12,7 +12,7 @@
 
 ```sh
 npm ci
-node editions/hangzhou/build.cjs /path/to/baseline /path/to/new-output
+node editions/bottlenoko/build.cjs /path/to/baseline /path/to/new-output
 ```
 
 `public` 存放未压缩的界面源码，`lobby` 为大厅资源。构建器按 `bundles.json` 组合模块，逐个校验 51 个程序文件的 SHA-256，校验全部通过才写出目录。它不会连接远程服务或改写基线。请保留原来的旧指纹文件，让已打开的页面仍可使用。
