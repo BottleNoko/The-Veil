@@ -1,0 +1,5394 @@
+"use strict";
+let currentRoom = null;
+// 连点不同房间或切换账号后，旧的列表入口不能再打开详情。
+let roomDetailVersion = 0;
+/** 正在由本端发起删除的房间：服务端广播先于 HTTP 响应到达时，避免重复收尾。 */
+const roomDeletionInFlight = new Set();
+let roomNodeView = null;
+let roomEntryCharacterModal = null;
+let roomEntrySelectionResolver = null;
+let roomEntrySelectionSettled = false;
+let roomEntrySelectionAction = "join";
+let roomEntrySelectionRoomId = null;
+// 无 AI 房间允许不绑定角色卡进入；其余模式仍强制选择。
+let roomEntryAllowCardless = false;
+// 目标房间的房规技能基础值上限（进入房间选择角色卡时用于校验）。
+let roomEntrySkillBases = {};
+// 目标房间的规则集：加入 5e 房间时角色卡列表必须来自 5e 模块。
+let roomEntryRulesetId = "";
+let roomEntryPulpLevel;
+// 仅保留当前对话的选卡回调，不把邀请码、密码或待绑定卡写入浏览器存储。
+let roomEntryDraft = null;
+const roomPulpNames = { low: "低通俗", medium: "中通俗", high: "高通俗" };
+function matchRoomLevel(card, level) {
+    return level === undefined || (card.pulp?.level || "") === level;
+}
+function roomCardLabel(card) {
+    return card.pulp ? card.name + " · " + roomPulpNames[card.pulp.level] + " · " + card.pulp.archetype : card.name;
+}
+// 进房选卡弹窗里的「剧本预设角色卡」：选中的 preset id 与最近一次拉取结果。
+let roomEntryPresetCards = [];
+let roomEntrySelectedPresetId = "";
+const roomActionLocks = new Set();
+// 创建房间弹窗的剧本选择器状态（点击后展开下拉搜索，避免结果撑高弹窗）。
+// 每批摘要单独排序和创建选项，切换账号或重新加载时随列表一起释放。
+let roomScenarioPickerScenarios = [];
+let roomScenarioPickerVersion = 0;
+let roomSwitchScenarioVersion = 0;
+// 剧本 id 既可能是数字（常规剧本），也可能是字符串（如仓库里的 5e 演示剧本），
+// 不能只按数字解析，否则这类剧本会渲染出来却无法选中。
+let roomScenarioPickerSelected = null;
+// 下拉浮层已挪到 body 下，避免任何祖先的 transform/filter/contain 成为 fixed 包含块。
+let roomScenarioDropdownHosted = false;
+let roomScenarioDropdownFrame = 0;
+let roomScenarioDropdownObserver = null;
+function initRoomManagement() {
+    window.currentRoom = currentRoom;
+    const roomEntryModalElement = document.getElementById("roomEntryCharacterModal");
+    roomEntryCharacterModal = roomEntryModalElement && typeof bootstrap !== "undefined" ? new bootstrap.Modal(roomEntryModalElement) : null;
+    roomEntryModalElement?.addEventListener("hidden.bs.modal", () => {
+        if (!roomEntryDraft)
+            settleRoomEntrySelection(null);
+    });
+    window.addEventListener("trpg:character-saved", event => {
+        const detail = event.detail;
+        if (roomEntryDraft && detail?.rulesetId === "coc7")
+            roomEntryDraft.savedId = detail.cardId;
+    });
+    window.addEventListener("trpg:character-editor-closed", () => void resumeRoomEntryDraft());
+    document.getElementById("createSave")?.addEventListener("click", () => {
+        void openCreateRoomModal();
+    });
+    const roomScenarioSearch = document.getElementById("roomScenarioSearch");
+    roomScenarioSearch?.addEventListener("focus", openRoomScenarioPicker);
+    roomScenarioSearch?.addEventListener("click", openRoomScenarioPicker);
+    roomScenarioSearch?.addEventListener("input", openRoomScenarioPicker);
+    roomScenarioSearch?.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+            closeRoomScenarioPicker();
+            return;
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const dropdown = document.getElementById("roomScenarioDropdown");
+            if (dropdown?.hidden)
+                openRoomScenarioPicker();
+            else
+                moveRoomScenarioActive(event.key === "ArrowDown");
+            return;
+        }
+        if (event.key !== "Enter")
+            return;
+        const active = document.querySelector("#roomScenarioList .room-scenario-option.is-active");
+        if (!active)
+            return;
+        event.preventDefault();
+        selectRoomScenarioOption(active);
+    });
+    document.getElementById("roomScenarioList")?.addEventListener("click", (event) => {
+        const option = event.target.closest(".room-scenario-option");
+        if (option)
+            selectRoomScenarioOption(option);
+    });
+    document.addEventListener("click", (event) => {
+        const target = event.target;
+        // 浮层已 portal 到 body，不再是 combobox 的子节点，需要单独排除。
+        if (!target?.closest(".room-scenario-combobox, .room-scenario-dropdown"))
+            closeRoomScenarioPicker();
+    });
+    window.addEventListener("resize", scheduleRoomScenarioDropdownPosition);
+    document.addEventListener("scroll", scheduleRoomScenarioDropdownPosition, true);
+    // 浏览器缩放、移动端软键盘等只触发 visualViewport，不触发 window resize。
+    window.visualViewport?.addEventListener("resize", scheduleRoomScenarioDropdownPosition);
+    window.visualViewport?.addEventListener("scroll", scheduleRoomScenarioDropdownPosition);
+    const createSaveModalElement = document.getElementById("createSaveModal");
+    const createSaveModalContent = createSaveModalElement?.querySelector(".modal-content");
+    createSaveModalElement?.addEventListener("shown.bs.modal", scheduleRoomScenarioDropdownPosition);
+    // 弹窗入场动画（translate/scale）期间 getBoundingClientRect 是动画中的值，结束后要重算一次。
+    createSaveModalContent?.addEventListener("animationend", scheduleRoomScenarioDropdownPosition);
+    createSaveModalContent?.addEventListener("transitionend", scheduleRoomScenarioDropdownPosition);
+    createSaveModalElement?.addEventListener("hidden.bs.modal", closeRoomScenarioPicker);
+    document.getElementById("confirmCreateSave")?.addEventListener("click", () => {
+        void createRoom();
+    });
+    const roomInput = document.querySelector("#roomCodeInput");
+    const password = document.querySelector("#roomJoinPassword");
+    roomInput?.addEventListener("input", () => {
+        if (password) {
+            password.value = "";
+            password.hidden = !/^\d{6}$/.test(roomInput.value.trim());
+        }
+    });
+    document.querySelector("#inviteNumberEnabled")?.addEventListener("change", () => {
+        const field = document.querySelector("#invitePassword");
+        if (field)
+            field.hidden = !document.querySelector("#inviteNumberEnabled")?.checked;
+    });
+    document.getElementById("joinRoom")?.addEventListener("click", () => {
+        void joinRoomByCode();
+    });
+    document.getElementById("backToSaveList")?.addEventListener("click", showRoomListView);
+    document.getElementById("deleteSave")?.addEventListener("click", () => {
+        void deleteCurrentRoom();
+    });
+    document.getElementById("archiveRoom")?.addEventListener("click", () => {
+        void archiveCurrentRoom();
+    });
+    document.getElementById("confirmInterlude")?.addEventListener("click", () => {
+        void runRoomAction("confirmInterlude", "confirmInterlude", confirmPendingInterlude);
+    });
+    document.getElementById("leaveRoom")?.addEventListener("click", () => {
+        void leaveCurrentRoom();
+    });
+    document.getElementById("transferRoomOwner")?.addEventListener("click", () => {
+        openRoomOwnerTransferModal();
+    });
+    document.getElementById("confirmTransferRoomOwner")?.addEventListener("click", () => {
+        void transferCurrentRoomOwner();
+    });
+    const rulesModal = document.getElementById("roomHouseRulesModal");
+    rulesModal?.addEventListener("input", syncRuleCards);
+    rulesModal?.addEventListener("change", syncRuleCards);
+    document.getElementById("roomStatistics")?.addEventListener("toggle", event => {
+        const stats = event.currentTarget;
+        if (!stats.open || stats.hidden)
+            return;
+        void refreshRoomAiUsagePanel();
+        void refreshRoomFeedbackSummary();
+    });
+    document.getElementById("editHouseRules")?.addEventListener("click", () => {
+        void openHouseRulesModal();
+    });
+    document.getElementById("importWorldPackage")?.addEventListener("click", () => {
+        // DM 视图的房间维度世界导入：弹层走 inspect → 三个房间端点按需勾选。
+        if (!currentRoom?.id)
+            return;
+        window.TrpgWorldImport?.importWorldPackageToRoom(String(currentRoom.id), currentRoom.name || "");
+    });
+    document.getElementById("switchScenario")?.addEventListener("click", () => {
+        void openSwitchScenarioModal();
+    });
+    document.getElementById("saveHouseRules")?.addEventListener("click", () => {
+        void saveHouseRules();
+    });
+    document.getElementById("openRoomSkillBaseSettings")?.addEventListener("click", () => {
+        const sheet = defaultRoomCharacterSheet();
+        if (!sheet?.openSkillBaseSettings) {
+            blockMissingCharacterSheet(null);
+            return;
+        }
+        sheet.openSkillBaseSettings("room");
+    });
+    document.getElementById("startScenario")?.addEventListener("click", () => {
+        void window.startScenario?.();
+    });
+    document.getElementById("createSaveNode")?.addEventListener("click", () => {
+        void createRoomNode();
+    });
+    document.getElementById("saveNodePreviewModal")?.addEventListener("hide.bs.modal", clearRoomNodePreview);
+    document.getElementById("loadNodeFromPreviewBtn")?.addEventListener("click", () => {
+        const view = roomNodeView;
+        const filename = view?.previewFilename;
+        if (!filename || !isCurrentRoomNodeView(view))
+            return;
+        bootstrap.Modal.getInstance(document.getElementById("saveNodePreviewModal"))?.hide();
+        void restoreRoomNode(filename, view);
+    });
+    document.getElementById("confirmRoomCharacterBind")?.addEventListener("click", () => {
+        void confirmRoomCharacterBinding();
+    });
+    document.getElementById("confirmRoomEntryCharacter")?.addEventListener("click", () => {
+        void confirmRoomEntryCharacterSelection();
+    });
+    // 「我的角色卡」与「剧本预设角色卡」二选一：改了自己的卡就取消预设卡的选择。
+    document.getElementById("roomEntryCharacterSelect")?.addEventListener("change", () => {
+        clearRoomEntryPresetSelection();
+    });
+    // 房内「绑定角色卡」弹窗同样是二选一。
+    document.getElementById("roomBindCharacterSelect")?.addEventListener("change", () => {
+        clearRoomBindPresetSelection();
+    });
+    document.getElementById("roomEntryInvisible")?.addEventListener("click", () => {
+        settleRoomEntrySelection({ action: "invisible" });
+        roomEntryCharacterModal?.hide();
+    });
+    const cardless = document.getElementById("roomEntryCardless");
+    if (cardless) {
+        const watch = document.createElement("button");
+        watch.id = "roomEntrySpectator";
+        watch.className = cardless.className;
+        watch.type = "button";
+        watch.textContent = "旁观进入";
+        watch.hidden = true;
+        watch.onclick = () => {
+            settleRoomEntrySelection({ action: "join", spectator: true });
+            roomEntryCharacterModal?.hide();
+        };
+        cardless.before(watch);
+    }
+    document.getElementById("roomEntryCardless")?.addEventListener("click", () => {
+        settleRoomEntrySelection({ action: roomEntrySelectionAction });
+        roomEntryCharacterModal?.hide();
+    });
+    document.getElementById("roomModeSelect")?.addEventListener("change", updateRoomModeFields);
+    document.getElementById("roomPulpLevel")?.addEventListener("change", updateRoomPulpField);
+    document.getElementById("roomEntryCreateCharacter")?.addEventListener("click", () => {
+        createCharacterFromRoomEntry();
+    });
+    // 点击右侧成员栏中的成员，在该成员旁弹出资料卡（参考 Discord）
+    document.addEventListener("click", (event) => {
+        const target = event.target;
+        const item = target?.closest("#roomMemberList .home-room-member");
+        if (!item || !currentRoom)
+            return;
+        const userId = item.dataset.userId;
+        if (!userId)
+            return;
+        const member = (currentRoom.members || []).find((entry) => String(entry.user_id) === String(userId));
+        if (!member)
+            return;
+        AuthModule.openMemberProfileCard(currentRoom, member, item);
+    });
+    // 点击房间码即可复制（房间列表卡片与房间详情都使用同一套委托处理）
+    document.addEventListener("click", (event) => {
+        const target = event.target;
+        const trigger = target?.closest("[data-copy-room-code], #copyRoomDetailCode");
+        if (!trigger)
+            return;
+        const code = trigger.dataset.copyRoomCode
+            || document.getElementById("roomDetailCode")?.textContent
+            || "";
+        void copyRoomCodeToClipboard(code);
+    });
+    // 房间分享：统一的「邀请玩家」入口（弹窗内展示链接 + 二维码，并可复制/刷新）。
+    document.getElementById("roomInvitePlayersBtn")?.addEventListener("click", () => {
+        void openRoomInviteModal();
+    });
+    document.getElementById("roomInviteCopyBtn")?.addEventListener("click", () => {
+        void copyRoomInviteLink();
+    });
+    document.getElementById("roomInviteRotateBtn")?.addEventListener("click", () => {
+        void rotateRoomInviteToken();
+    });
+    populateCharacterSelectors();
+    window.loadRoomsList = loadRoomsList;
+    document.getElementById("saveList")?.addEventListener("click", (event) => {
+        const button = event.target.closest(".view-room-btn");
+        const roomId = button?.closest(".save-card")?.dataset.roomId;
+        if (roomId)
+            void openRoomDetail(roomId);
+    });
+    window.addEventListener("trpg:user-changed", () => {
+        if (roomListAccount !== roomListAccountKey())
+            void loadRoomsList();
+    });
+    window.addEventListener("trpg:tab-changed", (event) => {
+        if (event.detail?.tabId === "save")
+            void retryFailedRoomList();
+    });
+    window.addEventListener("trpg:locale-changed", () => renderRoomMemberList(currentRoom));
+    void loadRoomsList();
+}
+function getLastRoomStorageKey() {
+    return `trpg_last_room_${window.currentUser?.user_id}`;
+}
+function getLastRoomCharacterStorageKey(roomId) {
+    const scopedRoomId = roomId || TrpgCookies.get(getLastRoomStorageKey()) || "";
+    return `trpg_last_room_character_${window.currentUser?.user_id}_${scopedRoomId}`;
+}
+function isElevatedUser() {
+    return ["ADMIN", "OWNER"].includes(window.currentUser?.role || "");
+}
+/** 房规中的技能基础值覆盖表（未配置时为空对象）。 */
+function roomSkillBaseOverrides(room) {
+    const bases = room?.house_rules?.skill_bases;
+    return bases && typeof bases === "object" ? bases : {};
+}
+/** 按角色卡的 rulesetId 从注册表取模块；缺省 / 空值走默认模块（历史卡兼容）。 */
+function characterSheetForCard(card) {
+    return window.TrpgCharacterSheetRegistry?.forRuleset?.(card?.rulesetId);
+}
+function defaultRoomCharacterSheet() {
+    return window.TrpgCharacterSheetRegistry?.defaultModule?.();
+}
+/** 明确阻断：规则集模块缺失时不静默返回空列表或空卡面。 */
+function blockMissingCharacterSheet(rulesetId) {
+    const label = String(rulesetId || "").trim() || "默认规则集";
+    showNotification(`规则集「${label}」没有已注册的角色卡模块，已阻断操作。`, "error");
+}
+/**
+ * 校验角色卡技能基础值是否超过房规上限：超上限时提示，用户确认后返回按上限裁剪后的卡片。
+ * 返回 null 表示用户放弃使用该角色卡；无上限或无超限时原样返回。
+ */
+async function enforceSkillBaseLimits(characterCard, overrides, actionLabel) {
+    if (!characterCard)
+        return null;
+    if (!Object.keys(overrides).length)
+        return characterCard;
+    const card = characterCard;
+    const sheet = characterSheetForCard(card);
+    if (!sheet) {
+        blockMissingCharacterSheet(card.rulesetId);
+        return null;
+    }
+    const overflows = sheet.collectCardSkillBaseOverflows?.(card, overrides) || [];
+    if (!overflows.length)
+        return characterCard;
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: actionLabel,
+        message: `以下技能基础值超过房间规则上限：${overflows.join("、")}\n继续将自动把超出部分降低为房间规则上限。`,
+        confirmText: "继续",
+    });
+    if (!confirmed)
+        return null;
+    return sheet.clampCardSkillBases?.(card, overrides) || characterCard;
+}
+function getCharacterCards(rulesetIdOverride) {
+    const override = String(rulesetIdOverride || "").trim().toLowerCase();
+    const resolved = override
+        ? window.TrpgCharacterSheetRegistry?.forRuleset?.(override) || defaultRoomCharacterSheet()
+        : defaultRoomCharacterSheet();
+    if (!resolved) {
+        blockMissingCharacterSheet(null);
+        throw new Error("没有已注册的角色卡模块，无法列出角色卡。");
+    }
+    const lister = resolved.listCharacterCards;
+    if (typeof lister !== "function") {
+        showNotification("当前规则集未实现角色卡列表，无法展示角色卡。", "error");
+        throw new Error("当前规则集未实现角色卡列表。");
+    }
+    return lister.call(resolved);
+}
+function getRoomEntryCards(rulesetId) {
+    const cards = getCharacterCards(rulesetId);
+    if (isElevatedUser())
+        return cards;
+    const user = window.currentUser;
+    if (!user)
+        return [];
+    return cards.filter((card) => {
+        const playerId = String(card.playerId || "");
+        return playerId === String(user.user_id) || playerId === user.username;
+    });
+}
+function isActiveRoomMember(member) {
+    return member.is_active !== false && member.status !== "removed";
+}
+function activeRoomMembers(room) {
+    return (room.members || []).filter(isActiveRoomMember);
+}
+function populateCharacterSelect(selectId, rulesetId) {
+    const select = document.getElementById(selectId);
+    if (!select)
+        return;
+    const currentValue = select.value;
+    // 房内绑卡以房间规则集为准；进入流程中则沿用当前目标房间的规则集。
+    const targetRuleset = String(rulesetId || "").trim().toLowerCase() || roomEntryRulesetId;
+    const cards = getCharacterCards(targetRuleset).filter(card => matchRoomLevel(card, currentRoom?.pulp_level));
+    select.innerHTML = window.TrpgTemplates.render("select-placeholder-option", { label: "请选择角色卡" });
+    cards.forEach((card) => {
+        const option = document.createElement("option");
+        option.value = card.id;
+        option.textContent = roomCardLabel(card);
+        select.appendChild(option);
+    });
+    if (cards.some((card) => card.id === currentValue))
+        select.value = currentValue;
+}
+function populateCharacterSelectors() {
+    populateCharacterSelect("roomBindCharacterSelect");
+}
+function populateRoomEntryCharacterSelect() {
+    const select = document.getElementById("roomEntryCharacterSelect");
+    const emptyMessage = document.getElementById("roomEntryCharacterEmpty");
+    if (!select)
+        return;
+    const currentValue = select.value;
+    const cards = getRoomEntryCards(roomEntryRulesetId).filter(card => matchRoomLevel(card, roomEntryPulpLevel));
+    select.innerHTML = window.TrpgTemplates.render("select-placeholder-option", { label: "请选择角色卡" });
+    cards.forEach((card) => {
+        const option = document.createElement("option");
+        option.value = card.id;
+        option.textContent = roomCardLabel(card);
+        select.appendChild(option);
+    });
+    const rememberedCardId = roomEntrySelectionRoomId ? TrpgCookies.get(getLastRoomCharacterStorageKey(roomEntrySelectionRoomId)) : "";
+    const nextValue = cards.some((card) => card.id === rememberedCardId)
+        ? rememberedCardId
+        : (cards.some((card) => card.id === currentValue) ? currentValue : "");
+    if (nextValue)
+        select.value = nextValue;
+    // 选了预设卡就不再预选自己的卡：两者二选一。
+    if (roomEntrySelectedPresetId)
+        select.value = "";
+    if (emptyMessage) {
+        // 有剧本预设卡时不能再说「没有角色卡」——玩家仍然有卡可用。
+        emptyMessage.hidden = cards.length > 0 || roomEntryPresetCards.length > 0;
+        emptyMessage.textContent = roomEntrySelectionAction === "bind"
+            ? "当前账户还没有角色卡：可直接进入房间（旁观玩家），之后可在房间内绑定角色卡。"
+            : roomEntryAllowCardless
+                ? "当前账户还没有角色卡：无 AI 房间仍可直接进入，但只能使用基础掷骰。"
+                : "当前账户还没有角色卡，请先创建角色卡再进入房间。";
+        if (roomEntryPulpLevel !== undefined && roomEntryRulesetId === "coc7") {
+            emptyMessage.textContent = "没有匹配的角色卡。请新建同档位角色，或从已有卡另存一份。";
+        }
+    }
+    updateRoomEntryConfirmState();
+    const cardlessButton = document.getElementById("roomEntryCardless");
+    document.getElementById("roomEntrySpectator")?.toggleAttribute("hidden", !window.currentUser?.access || roomEntrySelectionAction !== "join");
+    if (cardlessButton) {
+        cardlessButton.hidden = !roomEntryAllowCardless;
+        // 建房后的补绑弹窗里，这个按钮就是「直接进入房间」（旁观）。
+        cardlessButton.textContent = roomEntrySelectionAction === "bind" ? "直接进入房间" : "不绑定角色卡进入";
+    }
+    const invisibleButton = document.getElementById("roomEntryInvisible");
+    if (invisibleButton) {
+        invisibleButton.hidden = !isElevatedUser()
+            || roomEntrySelectionAction === "create"
+            || roomEntrySelectionAction === "bind";
+    }
+    const cancelButton = document.getElementById("roomEntryCancel");
+    if (cancelButton)
+        cancelButton.textContent = roomEntrySelectionAction === "bind" ? "稍后绑定" : "取消";
+}
+/** 预设卡的占用文案：可用 / 已被某某使用 / 你正在使用。 */
+function roomPresetCardStateText(card) {
+    const selfId = String(window.currentUser?.user_id || "");
+    if (card.occupied && String(card.bound_user_id || "") === selfId) {
+        return roomText("room.preset.state.mine", "你正在使用");
+    }
+    if (card.occupied) {
+        const who = card.bound_username || roomText("room.preset.state.someone", "其他玩家");
+        return roomText("room.preset.state.in_use", "已被 {name} 使用", { name: who });
+    }
+    return roomText("room.preset.state.available", "可用");
+}
+/** 已占用且不是自己占用的预设卡不可选（要先在房管面板解绑）。 */
+function isRoomPresetCardSelectable(card) {
+    if (!card.occupied)
+        return true;
+    return String(card.bound_user_id || "") === String(window.currentUser?.user_id || "");
+}
+/** 拉房间预设卡（玩家视角，只有 id / 名字 / 占用状态）；失败按「没有预设卡」处理。 */
+async function loadRoomPresetCards(roomId) {
+    const target = String(roomId || "").trim();
+    if (!target)
+        return [];
+    try {
+        const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(target)}/preset-cards/available`);
+        // 还没进房（非成员）时后端按权限拒绝：静默隐藏分组，不打断进房流程。
+        if (!response.success || !response.data)
+            return [];
+        const cards = response.data.preset_cards;
+        return Array.isArray(cards) ? cards : [];
+    }
+    catch (error) {
+        console.warn("加载剧本预设角色卡失败:", error);
+        return [];
+    }
+}
+/** 把预设卡渲染进进房选卡弹窗；没有预设卡时整组不出现。 */
+function renderRoomEntryPresetCards() {
+    const group = document.getElementById("roomEntryPresetGroup");
+    const list = document.getElementById("roomEntryPresetList");
+    if (!group || !list)
+        return;
+    if (!roomEntryPresetCards.length) {
+        group.hidden = true;
+        list.innerHTML = "";
+        roomEntrySelectedPresetId = "";
+        return;
+    }
+    group.hidden = false;
+    list.innerHTML = roomEntryPresetCards
+        .map((card) => {
+        const selectable = isRoomPresetCardSelectable(card);
+        const selected = card.id === roomEntrySelectedPresetId;
+        return window.TrpgTemplates.render("room-preset-card-item", {
+            presetId: card.id || "",
+            name: card.name || roomText("room.preset.unnamed", "未命名预设角色卡"),
+            stateText: roomPresetCardStateText(card),
+            stateClass: `${selected ? "is-selected" : ""}${selectable ? "" : " is-disabled"}`,
+            disabledAttr: selectable ? "" : "disabled",
+        });
+    })
+        .join("");
+    list.querySelectorAll("[data-preset-card-id]").forEach((button) => {
+        button.addEventListener("click", () => selectRoomEntryPresetCard(button.dataset.presetCardId || ""));
+    });
+}
+function selectRoomEntryPresetCard(presetId) {
+    const card = roomEntryPresetCards.find((item) => item.id === presetId);
+    if (!card || !isRoomPresetCardSelectable(card))
+        return;
+    roomEntrySelectedPresetId = card.id;
+    // 与自己的角色卡二选一：选预设卡就把自己的选卡清空。
+    const select = document.getElementById("roomEntryCharacterSelect");
+    if (select)
+        select.value = "";
+    renderRoomEntryPresetCards();
+    updateRoomEntryConfirmState();
+}
+/** 选了「我的角色卡」就取消预设卡的选择（反之亦然）。 */
+function clearRoomEntryPresetSelection() {
+    if (roomEntrySelectedPresetId) {
+        roomEntrySelectedPresetId = "";
+        renderRoomEntryPresetCards();
+    }
+    // 即使没选过预设卡，第一次选择自己的卡时也要解锁确认按钮。
+    updateRoomEntryConfirmState();
+}
+// 「绑定角色卡」弹窗（成员在房间内换卡）里的剧本预设角色卡：与下拉里自己的卡二选一。
+// 只对「给自己换卡」生效——房管替别人换卡走房间管理的预设卡面板（preset-cards/<id>/bind），
+// AI 玩家没有账号，都不该出现这一组。
+let roomBindPresetCards = [];
+let roomBindSelectedPresetId = "";
+function renderRoomBindPresetCards() {
+    const group = document.getElementById("roomBindPresetGroup");
+    const list = document.getElementById("roomBindPresetList");
+    if (!group || !list)
+        return;
+    if (!roomBindPresetCards.length) {
+        group.hidden = true;
+        list.innerHTML = "";
+        roomBindSelectedPresetId = "";
+        return;
+    }
+    group.hidden = false;
+    list.innerHTML = roomBindPresetCards
+        .map((card) => {
+        const selectable = isRoomPresetCardSelectable(card);
+        const selected = card.id === roomBindSelectedPresetId;
+        return window.TrpgTemplates.render("room-preset-card-item", {
+            presetId: card.id || "",
+            name: card.name || roomText("room.preset.unnamed", "未命名预设角色卡"),
+            stateText: roomPresetCardStateText(card),
+            stateClass: `${selected ? "is-selected" : ""}${selectable ? "" : " is-disabled"}`,
+            disabledAttr: selectable ? "" : "disabled",
+        });
+    })
+        .join("");
+    list.querySelectorAll("[data-preset-card-id]").forEach((button) => {
+        button.addEventListener("click", () => selectRoomBindPresetCard(button.dataset.presetCardId || ""));
+    });
+}
+function selectRoomBindPresetCard(presetId) {
+    const card = roomBindPresetCards.find((item) => item.id === presetId);
+    if (!card || !isRoomPresetCardSelectable(card))
+        return;
+    roomBindSelectedPresetId = card.id;
+    // 与自己的角色卡二选一：选预设卡就把下拉里的选卡清空。
+    const select = document.getElementById("roomBindCharacterSelect");
+    if (select)
+        select.value = "";
+    renderRoomBindPresetCards();
+}
+/** 在下拉里选了自己的角色卡就取消预设卡的选择（反之亦然）。 */
+function clearRoomBindPresetSelection() {
+    if (!roomBindSelectedPresetId)
+        return;
+    roomBindSelectedPresetId = "";
+    renderRoomBindPresetCards();
+}
+/**
+ * 打开「绑定角色卡」弹窗时重置预设卡分组。
+ *
+ * 先同步清空，避免上一次选择残留；只有「自己给自己换卡」时才去拉取列表
+ * （预设卡列表接口按房间成员权限开放，房管替别人换卡用不到这一组）。
+ */
+function resetRoomBindPresetCards(allowPresets) {
+    roomBindPresetCards = [];
+    roomBindSelectedPresetId = "";
+    renderRoomBindPresetCards();
+    if (!allowPresets || !currentRoom?.id)
+        return;
+    const roomId = currentRoom.id;
+    void loadRoomPresetCards(roomId).then((cards) => {
+        // 期间换了房间：丢弃过期结果。
+        if (currentRoom?.id !== roomId)
+            return;
+        roomBindPresetCards = cards;
+        renderRoomBindPresetCards();
+    });
+}
+function updateRoomEntryConfirmState() {
+    const select = document.getElementById("roomEntryCharacterSelect");
+    const confirmButton = document.getElementById("confirmRoomEntryCharacter");
+    if (!confirmButton)
+        return;
+    const hasPreset = Boolean(roomEntrySelectedPresetId);
+    const hasOwnCard = Boolean(select?.value);
+    confirmButton.disabled = !hasPreset && !hasOwnCard;
+    const bindFlow = roomEntrySelectionAction === "bind";
+    confirmButton.textContent = hasPreset
+        ? (bindFlow ? "使用该预设卡" : "使用预设卡进入")
+        : (bindFlow ? "绑定角色卡" : "进入房间");
+}
+async function promptRoomEntryCharacterSelection(action, roomId = null, skillBases = {}, options = {}) {
+    if (roomEntryDraft) {
+        roomEntryDraft.resolve(null);
+        roomEntryDraft = null;
+    }
+    roomEntrySelectionAction = action;
+    roomEntrySelectionRoomId = roomId;
+    roomEntrySkillBases = skillBases;
+    roomEntryAllowCardless = options.allowCardless === true;
+    roomEntryRulesetId = String(options.rulesetId || "").trim().toLowerCase();
+    roomEntryPulpLevel = options.pulpLevel ?? (currentRoom?.id === roomId ? currentRoom?.pulp_level : undefined);
+    // Character management loads cards asynchronously during application
+    // startup. Refreshing the room list can happen before that request ends.
+    // 目标房间声明了规则集时，先让对应模块加载自己的卡，再打开选择器。
+    const entryModule = roomEntryRulesetId
+        ? window.TrpgCharacterSheetRegistry?.forRuleset?.(roomEntryRulesetId)
+        : undefined;
+    await (entryModule?.reloadCharacterManagement?.() || window.reloadCharacterManagement?.());
+    // 剧本预设角色卡与自己的卡并列展示：非成员（还没进房）时后端拒绝，按空列表处理。
+    roomEntrySelectedPresetId = "";
+    roomEntryPresetCards = await loadRoomPresetCards(roomId);
+    populateRoomEntryCharacterSelect();
+    renderRoomEntryPresetCards();
+    roomEntrySelectionSettled = false;
+    setText("roomEntryCharacterModalLabel", action === "bind" ? "选择角色卡进入房间" : "进入房间前选择角色卡");
+    let message;
+    if (options.message) {
+        message = options.message;
+    }
+    else if (action === "bind") {
+        // 建房后：房间已创建并进入，这里只决定要不要立刻绑卡。
+        message = "房间已创建。选择一张角色卡绑定，或直接进入房间（旁观玩家，不绑定角色卡，之后可在房间内绑定）。";
+    }
+    else {
+        message = action === "create" ? "创建房间前请选择要使用的角色卡。" : "进入房间前请选择要使用的角色卡。";
+        if (roomEntryAllowCardless)
+            message += "本房间未启用 AI KP，也可以不绑定角色卡直接进入。";
+    }
+    const mode = roomEntryPulpLevel ? roomPulpNames[roomEntryPulpLevel] :
+        roomEntryPulpLevel === "" && roomEntryRulesetId === "coc7" ? "经典调查" : "";
+    setText("roomEntryCharacterMessage", mode ? "【" + mode + "】" + message : message);
+    if (!roomEntryCharacterModal)
+        return Promise.resolve(null);
+    return new Promise((resolve) => {
+        roomEntrySelectionResolver = resolve;
+        roomEntryCharacterModal?.show();
+    });
+}
+/**
+ * 进房后才问要不要用剧本预设卡。
+ *
+ * 预设卡列表接口只对房间成员开放，所以「加入房间 → 成为成员 → 再问一次」
+ * 是玩家加入别人房间时唯一可行的顺序；没有预设卡时这里什么都不做。
+ */
+async function offerPresetCardAfterEntry(roomId) {
+    const presets = await loadRoomPresetCards(roomId);
+    if (!presets.length)
+        return;
+    const selection = await promptRoomEntryCharacterSelection("bind", roomId, roomSkillBaseOverrides(currentRoom), {
+        allowCardless: true,
+        rulesetId: String(currentRoom?.ruleset_id || roomEntryRulesetId || ""),
+        message: "本房间提供剧本预设角色卡。选一张直接使用（与自己角色卡二选一），或先以旁观身份进入、之后在房间内再选。",
+    });
+    if (!selection || selection.createCharacter)
+        return;
+    if (selection.presetCardId) {
+        const bound = await bindSelfPresetCard(roomId, selection.presetCardId);
+        if (bound)
+            showNotification("已使用剧本预设角色卡", "success");
+        return;
+    }
+    if (selection.characterCard)
+        await bindSelfCharacterCard(roomId, selection.characterCard);
+}
+function settleRoomEntrySelection(result) {
+    if (roomEntrySelectionSettled || !roomEntrySelectionResolver)
+        return;
+    roomEntrySelectionSettled = true;
+    const resolve = roomEntrySelectionResolver;
+    roomEntrySelectionResolver = null;
+    resolve(result);
+}
+async function confirmRoomEntryCharacterSelection() {
+    // 预设卡没有本地卡面，房规上限由后端在绑定时把关；这里只提交 preset_card_id。
+    if (roomEntrySelectedPresetId) {
+        settleRoomEntrySelection({ action: roomEntrySelectionAction, presetCardId: roomEntrySelectedPresetId });
+        roomEntryCharacterModal?.hide();
+        return;
+    }
+    const selectedCard = getSelectedCharacterCardSnapshot("roomEntryCharacterSelect");
+    if (!selectedCard) {
+        showNotification("请选择要使用的角色卡", "error");
+        return;
+    }
+    // 超出房规上限时提示；用户取消则停留在选择弹窗，可改选其他角色卡。
+    const characterCard = await enforceSkillBaseLimits(selectedCard, roomEntrySkillBases, "该角色卡的基础值超过本房间规则上限。");
+    if (!characterCard)
+        return;
+    settleRoomEntrySelection({ action: roomEntrySelectionAction, characterCard });
+    if (roomEntrySelectionRoomId) {
+        syncRoomCharacterSelection(roomEntrySelectionRoomId, characterCard);
+    }
+    roomEntryCharacterModal?.hide();
+}
+async function resumeRoomEntryDraft() {
+    const draft = roomEntryDraft;
+    if (!draft)
+        return;
+    roomEntryDraft = null;
+    const stillCurrent = () => draft.resolve === roomEntrySelectionResolver
+        && draft.userId === String(window.currentUser?.user_id) && draft.previousRoom === currentRoom?.id;
+    if (!stillCurrent()) {
+        draft.resolve(null);
+        return;
+    }
+    try {
+        const editor = window.TrpgCharacterSheetRegistry?.forRuleset?.("coc7");
+        await editor?.reloadCharacterManagement?.();
+        if (!stillCurrent()) {
+            draft.resolve(null);
+            return;
+        }
+        window.switchMainTab?.(roomEntrySelectionAction === "bind" ? "home" : "save");
+        roomEntrySelectedPresetId = "";
+        populateRoomEntryCharacterSelect();
+        renderRoomEntryPresetCards();
+        const select = document.querySelector("#roomEntryCharacterSelect");
+        if (select && draft.savedId) {
+            select.value = draft.savedId;
+            if (!select.value) {
+                select.selectedIndex = 0;
+                showNotification("新卡已保存，请选择与本房档位相同的英雄卡。", "warning");
+            }
+        }
+        updateRoomEntryConfirmState();
+        roomEntryCharacterModal?.show();
+    }
+    catch (error) {
+        if (stillCurrent())
+            settleRoomEntrySelection(null);
+        else
+            draft.resolve(null);
+        showNotification("请重新打开房间选卡。" + roomErrorMessage(error), "warning");
+    }
+}
+async function createCharacterFromRoomEntry() {
+    const profile = roomEntryPulpLevel || "";
+    const rulesetId = String(roomEntryRulesetId || (profile ? "coc7" : "")).trim();
+    if (profile && roomEntrySelectionResolver && !roomEntrySelectionSettled) {
+        if (roomEntryDraft)
+            return;
+        roomEntryDraft = {
+            userId: String(window.currentUser?.user_id), previousRoom: currentRoom?.id,
+            resolve: roomEntrySelectionResolver,
+        };
+        await hideModalAndWait("roomEntryCharacterModal");
+        if (!roomEntryDraft)
+            return;
+    }
+    else {
+        settleRoomEntrySelection({ action: roomEntrySelectionAction, createCharacter: true });
+        roomEntryCharacterModal?.hide();
+    }
+    window.switchMainTab?.("character");
+    // 指定目标规则集，避免同时加载 CoC / 5e 时误建另一种卡导致房间仍提示没有角色卡。
+    if (window.TrpgCharacterSheetHost?.createCharacterForRuleset) {
+        window.TrpgCharacterSheetHost.createCharacterForRuleset(rulesetId || undefined, { profile });
+        return;
+    }
+    const module = rulesetId ? window.TrpgCharacterSheetRegistry?.forRuleset(rulesetId) : undefined;
+    if (module?.createCharacter) {
+        void module.createCharacter({ profile });
+        return;
+    }
+    document.getElementById("createCharacter")?.click();
+}
+function getSelectedCharacterCardSnapshot(selectId, rulesetId) {
+    const cardId = document.getElementById(selectId)?.value;
+    if (!cardId)
+        return null;
+    const registry = window.TrpgCharacterSheetRegistry;
+    if (!registry) {
+        blockMissingCharacterSheet(null);
+        throw new Error("没有已注册的角色卡模块，无法读取角色卡。");
+    }
+    // 目标房间声明了规则集时只问对应模块；否则遍历时按快照的 rulesetId 归位，
+    // 避免 CoC 模块把 5e 卡先转成 CoC 骨架。
+    const targetRuleset = String(rulesetId || "").trim().toLowerCase() || roomEntryRulesetId;
+    const preferred = targetRuleset ? registry.forRuleset(targetRuleset) : undefined;
+    const modules = preferred
+        ? [{ id: targetRuleset, sheet: preferred }]
+        : registry.ids()
+            .map((id) => ({ id: String(id).toLowerCase(), sheet: registry.get(id) }))
+            .filter((item) => Boolean(item.sheet));
+    let fallback = null;
+    let supported = false;
+    for (const { id, sheet } of modules) {
+        if (!sheet?.getCharacterCardSnapshot)
+            continue;
+        supported = true;
+        const snapshot = sheet.getCharacterCardSnapshot(cardId);
+        if (!snapshot)
+            continue;
+        const snapshotRuleset = String(snapshot.rulesetId || id).toLowerCase();
+        if (snapshotRuleset === id)
+            return snapshot;
+        if (!fallback)
+            fallback = snapshot;
+    }
+    if (!supported) {
+        blockMissingCharacterSheet(null);
+        throw new Error("已注册的角色卡模块无法读取角色卡快照。");
+    }
+    return fallback;
+}
+function syncRoomCharacterSelection(roomId, characterCard) {
+    if (!window.currentUser?.user_id || !roomId)
+        return;
+    const storageKey = getLastRoomCharacterStorageKey(roomId);
+    const characterId = String(characterCard?.id || "").trim();
+    if (!characterId) {
+        TrpgCookies.remove(storageKey);
+        return;
+    }
+    TrpgCookies.set(storageKey, characterId);
+}
+function scenarioSearchText(scenario) {
+    return [
+        scenario.title,
+        scenario.author,
+        scenario.creator_username,
+        scenario.notes,
+        scenario.public_id,
+        String(scenario.id),
+    ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+}
+/** 解析搜索框的筛选语法：star: 只看收藏，title:/author:/desc:/id: 限定字段。 */
+function buildRoomScenarioFilter(raw) {
+    const terms = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    let favoritesOnly = false;
+    const tests = [];
+    const includes = (value, needle) => (value || "").toLowerCase().includes(needle);
+    for (const term of terms) {
+        const separator = term.indexOf(":");
+        const prefix = separator > 0 ? term.slice(0, separator) : "";
+        const value = separator > 0 ? term.slice(separator + 1) : term;
+        switch (prefix) {
+            case "star":
+                favoritesOnly = true;
+                if (value)
+                    tests.push((scenario) => scenarioSearchText(scenario).includes(value));
+                break;
+            case "title":
+                tests.push((scenario) => includes(scenario.title, value));
+                break;
+            case "author":
+                tests.push((scenario) => includes(scenario.author || scenario.creator_username, value));
+                break;
+            case "desc":
+            case "notes":
+                tests.push((scenario) => includes(scenario.notes, value));
+                break;
+            case "id":
+                tests.push((scenario) => includes(scenario.public_id || String(scenario.id), value));
+                break;
+            default:
+                tests.push((scenario) => scenarioSearchText(scenario).includes(term));
+        }
+    }
+    return {
+        favoritesOnly,
+        matches: (scenario) => tests.every((test) => test(scenario)),
+    };
+}
+function highlightRoomScenario(option) {
+    option?.classList.add("is-active");
+    option?.scrollIntoView({ block: "nearest" });
+}
+function moveRoomScenarioActive(forward) {
+    const list = document.getElementById("roomScenarioList");
+    const active = list?.querySelector(".room-scenario-option.is-active");
+    if (!list || !active)
+        return;
+    active.classList.remove("is-active");
+    highlightRoomScenario(forward
+        ? active.nextElementSibling ?? list.firstElementChild
+        : active.previousElementSibling ?? list.lastElementChild);
+}
+/**
+ * 下拉浮层用 fixed 定位并跟随输入框；创建房间的 modal-body 有 60vh 滚动容器，
+ * 绝对定位会被裁掉，fixed 可以稳定地浮在弹窗内容之上。
+ *
+ * 注意：fixed 的包含块不一定是视口 —— 祖先只要带 transform / filter /
+ * backdrop-filter / contain，fixed 就会改为相对该祖先定位，而我们写入的是
+ * getBoundingClientRect() 的视口坐标，两者叠加就表现为“下拉整体飘走”。
+ * 创建房间弹窗的入场动画（abyssModalIn）正好给 .modal-content 加了
+ * transform + filter，因此这里把浮层挂到 body 下，隔离所有祖先的包含块。
+ */
+function ensureRoomScenarioDropdownHost(dropdown) {
+    if (roomScenarioDropdownHosted && dropdown.parentElement === document.body)
+        return;
+    document.body.appendChild(dropdown);
+    roomScenarioDropdownHosted = true;
+}
+function positionRoomScenarioDropdown() {
+    const dropdown = document.getElementById("roomScenarioDropdown");
+    const input = document.getElementById("roomScenarioSearch");
+    if (!dropdown || dropdown.hidden || !input)
+        return;
+    const rect = input.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0)
+        return;
+    const margin = 8;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+    const below = viewportHeight - rect.bottom - margin;
+    const above = rect.top - margin;
+    const openUp = below < 200 && above > below;
+    const available = Math.max(0, (openUp ? above : below) - 6);
+    // 视口坐标直接写死；同时显式清掉 CSS 里的 right/bottom，避免出现 over-constrained 的拉伸。
+    const left = Math.max(margin, Math.min(rect.left, viewportWidth - rect.width - margin));
+    dropdown.style.position = "fixed";
+    dropdown.style.left = `${Math.round(left)}px`;
+    dropdown.style.right = "auto";
+    dropdown.style.width = `${Math.round(rect.width)}px`;
+    dropdown.style.maxHeight = `${Math.round(Math.min(340, Math.max(140, available)))}px`;
+    if (openUp) {
+        dropdown.style.top = "auto";
+        dropdown.style.bottom = `${Math.round(viewportHeight - rect.top + 6)}px`;
+    }
+    else {
+        dropdown.style.bottom = "auto";
+        dropdown.style.top = `${Math.round(rect.bottom + 6)}px`;
+    }
+}
+/** 合并同一帧内的重复请求（滚动/缩放/动画结束可能连续触发）。 */
+function scheduleRoomScenarioDropdownPosition() {
+    if (roomScenarioDropdownFrame)
+        return;
+    roomScenarioDropdownFrame = window.requestAnimationFrame(() => {
+        roomScenarioDropdownFrame = 0;
+        positionRoomScenarioDropdown();
+    });
+}
+function openRoomScenarioPicker() {
+    const dropdown = document.getElementById("roomScenarioDropdown");
+    const input = document.getElementById("roomScenarioSearch");
+    if (!dropdown)
+        return;
+    ensureRoomScenarioDropdownHost(dropdown);
+    // 输入框宽度会随弹窗尺寸变化，监听它比自己推窗口尺寸更可靠。
+    if (!roomScenarioDropdownObserver && input && typeof ResizeObserver !== "undefined") {
+        roomScenarioDropdownObserver = new ResizeObserver(scheduleRoomScenarioDropdownPosition);
+        roomScenarioDropdownObserver.observe(input);
+    }
+    dropdown.hidden = false;
+    input?.setAttribute("aria-expanded", "true");
+    renderRoomScenarioPicker();
+    scheduleRoomScenarioDropdownPosition();
+}
+function closeRoomScenarioPicker() {
+    const dropdown = document.getElementById("roomScenarioDropdown");
+    const input = document.getElementById("roomScenarioSearch");
+    if (dropdown)
+        dropdown.hidden = true;
+    input?.setAttribute("aria-expanded", "false");
+}
+function selectRoomScenarioOption(option) {
+    const rawId = (option.dataset.scenarioId || "").trim();
+    if (!rawId)
+        return;
+    const numericId = Number(rawId);
+    const id = Number.isFinite(numericId) && String(numericId) === rawId ? numericId : rawId;
+    roomScenarioPickerSelected = {
+        id,
+        title: option.dataset.title || "",
+        ...(option.dataset.rulesetId ? { rulesetId: option.dataset.rulesetId } : {}),
+    };
+    renderRoomScenarioPicker();
+    closeRoomScenarioPicker();
+}
+function createRoomScenarioOption(scenario, favorite) {
+    const span = (part, text = "") => {
+        const node = document.createElement("span");
+        node.className = "room-scenario-option-" + part;
+        node.textContent = text;
+        return node;
+    };
+    const option = document.createElement("button");
+    option.type = "button";
+    option.dataset.scenarioId = String(scenario.id);
+    option.dataset.title = scenario.title;
+    option.dataset.rulesetId = String(scenario.ruleset_id || "");
+    option.setAttribute("role", "option");
+    const body = span("body");
+    const meta = span("meta");
+    if (favorite) {
+        const badge = span("favorite");
+        const star = document.createElement("i");
+        star.className = "fa fa-star";
+        star.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.textContent = "收藏";
+        badge.append(star, label);
+        meta.append(badge);
+    }
+    meta.append(span("author", scenario.author || scenario.creator_username || "未知作者"), span("players", `${scenario.playerCount} 人`));
+    body.append(span("title", scenario.title), meta);
+    option.append(body);
+    return option;
+}
+function renderRoomScenarioPicker() {
+    updateRoomPulpField();
+    const list = document.getElementById("roomScenarioList");
+    const empty = document.getElementById("roomScenarioEmpty");
+    const selectedLabel = document.getElementById("roomScenarioSelected");
+    if (!list)
+        return;
+    const input = document.getElementById("roomScenarioSearch");
+    const filter = buildRoomScenarioFilter(input?.value || "");
+    const favoriteIds = new Set(ScenarioFavorites.list());
+    const favorites = [];
+    const others = [];
+    let selectedOption = null;
+    for (const entry of roomScenarioPickerScenarios) {
+        const { scenario } = entry;
+        const favorite = favoriteIds.has(scenario.id);
+        if ((filter.favoritesOnly && !favorite) || !filter.matches(scenario))
+            continue;
+        if (entry.favorite !== favorite) {
+            entry.favorite = favorite;
+            entry.option = createRoomScenarioOption(scenario, favorite);
+        }
+        const option = entry.option;
+        const selected = String(roomScenarioPickerSelected?.id ?? "") === option.dataset.scenarioId;
+        if (selected)
+            selectedOption = option;
+        option.className = `room-scenario-option${selected ? " selected" : ""}`;
+        option.setAttribute("aria-selected", String(selected));
+        (favorite ? favorites : others).push(option);
+    }
+    const options = favorites.concat(others);
+    if (list.children.length !== options.length || options.some((option, i) => list.children[i] !== option)) {
+        list.replaceChildren(...options);
+    }
+    highlightRoomScenario(selectedOption ?? list.firstElementChild);
+    if (empty)
+        empty.hidden = options.length > 0;
+    if (selectedLabel) {
+        selectedLabel.hidden = !roomScenarioPickerSelected;
+        selectedLabel.textContent = roomScenarioPickerSelected ? `已选择：${roomScenarioPickerSelected.title}` : "";
+    }
+    positionRoomScenarioDropdown();
+}
+async function loadRoomScenarioPicker(scenarioId) {
+    const version = ++roomScenarioPickerVersion;
+    roomScenarioPickerScenarios = [];
+    const list = document.getElementById("roomScenarioList");
+    if (list)
+        list.innerHTML = `<p class="room-scenario-loading">正在加载剧本…</p>`;
+    try {
+        const summaries = await loadScenarioSummaries();
+        if (version !== roomScenarioPickerVersion)
+            return;
+        const favorites = new Set(ScenarioFavorites.list());
+        roomScenarioPickerScenarios = summaries.map((scenario) => {
+            const favorite = favorites.has(scenario.id);
+            return { scenario, favorite, option: createRoomScenarioOption(scenario, favorite) };
+        }).sort((a, b) => a.scenario.title.localeCompare(b.scenario.title, "zh-Hans-CN"));
+        if (scenarioId !== undefined && scenarioId !== null && scenarioId !== "") {
+            const match = summaries.find((scenario) => String(scenario.id) === String(scenarioId));
+            if (match) {
+                roomScenarioPickerSelected = {
+                    id: match.id,
+                    title: match.title,
+                    ...(match.ruleset_id ? { rulesetId: String(match.ruleset_id) } : {}),
+                };
+            }
+        }
+    }
+    catch (error) {
+        if (version !== roomScenarioPickerVersion)
+            return;
+        console.error("加载剧本列表失败:", error);
+    }
+    renderRoomScenarioPicker();
+}
+function updateRoomPulpField() {
+    const select = document.querySelector("#roomPulpLevel");
+    const field = document.getElementById("roomPulpField");
+    if (!select || !field)
+        return;
+    const ruleset = roomScenarioPickerSelected?.rulesetId;
+    field.hidden = select.disabled = !!ruleset && ruleset !== "coc7";
+    if (field.hidden)
+        select.value = "";
+    const hint = {
+        low: "最多 1 项天赋，沿用经典生命上限，不能用幸运避死。",
+        medium: "最多 2 项天赋，生命上限按体质与体型之和除以 5，可用幸运避死。",
+        high: "最多 4 项天赋，生命上限按体质与体型之和除以 5，可用幸运避死。",
+    }[select.value];
+    setText("roomPulpHint", hint ? hint + " 需绑定同档英雄卡。" : "使用经典调查员卡。年代由剧本和角色卡决定。");
+}
+function updateRoomModeFields() {
+    const mode = document.getElementById("roomModeSelect")?.value || "scripted";
+    const scenarioField = document.getElementById("roomScenarioField");
+    const requiredMark = document.getElementById("roomScenarioRequiredMark");
+    const hint = document.getElementById("roomModeHint");
+    const assisted = mode === "human_assisted";
+    const claim = document.querySelector("#claimKpOnCreate");
+    if (claim) {
+        claim.checked = assisted;
+        claim.disabled = assisted;
+    }
+    const searchInput = document.getElementById("roomScenarioSearch");
+    if (mode === "freeform") {
+        if (scenarioField)
+            scenarioField.hidden = true;
+        if (requiredMark)
+            requiredMark.hidden = true;
+        if (searchInput)
+            searchInput.value = "";
+        roomScenarioPickerSelected = null;
+        updateRoomPulpField();
+        closeRoomScenarioPicker();
+        if (hint)
+            hint.textContent = "无需选择剧本，AI KP 将自由发挥。天意权限按房规设置。";
+    }
+    else if (assisted) {
+        if (scenarioField)
+            scenarioField.hidden = false;
+        if (requiredMark)
+            requiredMark.hidden = true;
+        if (hint)
+            hint.textContent = "由你担任守密人，剧本可选。可用守密人手册、带团速查、AI 参谋、AI 记账建议与沉浸音画。聊天不会自动触发 AI 回复。";
+    }
+    else if (mode === "manual") {
+        if (scenarioField)
+            scenarioField.hidden = false;
+        if (requiredMark)
+            requiredMark.hidden = true;
+        if (hint)
+            hint.textContent = "AI 不参与叙事，玩家自行推进；剧本仅作自查资料，可不选。";
+    }
+    else {
+        if (scenarioField)
+            scenarioField.hidden = false;
+        if (requiredMark)
+            requiredMark.hidden = false;
+        if (hint)
+            hint.textContent = "需要选择剧本，由 AI KP 主持叙事。";
+    }
+}
+async function openCreateRoomModal(scenarioId) {
+    populateCharacterSelectors();
+    const pulp = document.querySelector("#roomPulpLevel");
+    if (pulp)
+        pulp.value = "";
+    roomScenarioPickerSelected = null;
+    closeRoomScenarioPicker();
+    const searchInput = document.getElementById("roomScenarioSearch");
+    if (searchInput)
+        searchInput.value = "";
+    const modeSelect = document.getElementById("roomModeSelect");
+    if (modeSelect)
+        modeSelect.value = "scripted";
+    const claimKp = document.querySelector("#claimKpOnCreate");
+    if (claimKp)
+        claimKp.checked = false;
+    updateRoomModeFields();
+    updateRoomPulpField();
+    const roomNameInput = document.getElementById("saveName");
+    if (roomNameInput)
+        roomNameInput.value = "";
+    // 每次打开创建窗口都重置为默认的私人房间
+    const visibilitySelect = document.getElementById("roomVisibilitySelect");
+    if (visibilitySelect)
+        visibilitySelect.value = "private";
+    const modalElement = document.getElementById("createSaveModal");
+    if (modalElement)
+        bootstrap.Modal.getOrCreateInstance(modalElement).show();
+    await loadRoomScenarioPicker(scenarioId);
+}
+async function createRoom() {
+    return runRoomAction("create-room", "confirmCreateSave", async () => {
+        await createRoomUnlocked();
+    });
+}
+async function createRoomUnlocked() {
+    const roomName = document.getElementById("saveName")?.value.trim() || "";
+    const roomMode = document.getElementById("roomModeSelect")?.value || "scripted";
+    const scenarioId = roomMode === "freeform" ? undefined : roomScenarioPickerSelected?.id;
+    const scenarioTitle = roomMode === "freeform" ? "" : (roomScenarioPickerSelected?.title || "");
+    if (!roomName) {
+        showNotification("请输入房间名称", "error");
+        return;
+    }
+    if (roomMode === "scripted" && !scenarioId) {
+        showNotification("AI 主持剧本的房间必须选择剧本", "error");
+        return;
+    }
+    // 剧本决定房间规则集：建房后用房间实际规则集筛选可绑定角色卡。
+    const scenarioRulesetId = roomMode === "freeform" ? "" : String(roomScenarioPickerSelected?.rulesetId || "").trim();
+    let createdRoom;
+    try {
+        // 先建房（不绑卡）：创建者以无卡成员身份成为房主，随后再决定要不要绑卡。
+        const data = await TrpgApi.post("/api/rooms", {
+            name: roomName,
+            room_mode: roomMode === "human_assisted" ? (scenarioId ? "scripted" : "freeform") : roomMode,
+            claim_kp: roomMode === "human_assisted" || document.querySelector("#claimKpOnCreate")?.checked === true,
+            pulp_level: roomInputValue("roomPulpLevel"),
+            ...(scenarioId ? { scenario_id: scenarioId, scenario_title: scenarioTitle } : {}),
+            visibility: document.getElementById("roomVisibilitySelect")?.value || "private",
+        });
+        if (!data.success || !data.data) {
+            showNotification(`创建房间失败：${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        createdRoom = data.data;
+    }
+    catch (error) {
+        showNotification(`创建房间失败：${roomErrorMessage(error)}`, "error");
+        return;
+    }
+    const roomLabel = createdRoom.room_code || createdRoom.code || createdRoom.id;
+    try {
+        // 先关闭建房弹窗并等动画结束，再弹出选卡弹窗，避免两个弹窗叠在一起。
+        await hideModalAndWait("createSaveModal");
+        await enterRoom(createdRoom);
+        void loadRoomsList("changed");
+        if (createdRoom.kp_control === "human_assisted") {
+            showNotification("已就任主 KP，可从聊天框上方打开守密人手册", "success");
+            return;
+        }
+        const roomEntrySelection = await promptRoomEntryCharacterSelection("bind", createdRoom.id, roomSkillBaseOverrides(createdRoom), { allowCardless: true, rulesetId: String(createdRoom.ruleset_id || scenarioRulesetId || ""), pulpLevel: createdRoom.pulp_level });
+        // 去建角色卡：房间已创建并进入，建完卡后可在房间内自行绑定。
+        if (roomEntrySelection?.createCharacter) {
+            showNotification(`房间已创建：${roomLabel}，已以旁观玩家身份进入`, "success");
+            return;
+        }
+        if (roomEntrySelection?.presetCardId) {
+            const bound = await bindSelfPresetCard(createdRoom.id, roomEntrySelection.presetCardId);
+            if (bound) {
+                showNotification(`房间已创建：${roomLabel}，已使用剧本预设角色卡`, "success");
+                return;
+            }
+        }
+        if (roomEntrySelection?.characterCard) {
+            const bound = await bindSelfCharacterCard(createdRoom.id, roomEntrySelection.characterCard);
+            if (bound) {
+                showNotification(`房间已创建：${roomLabel}，角色卡已绑定`, "success");
+                return;
+            }
+        }
+        // 直接进入 / 取消：保持旁观玩家身份，之后仍可在房间成员栏绑定角色卡。
+        showNotification(`房间已创建：${roomLabel}，已以旁观玩家身份进入，可在房间内绑定角色卡`, "success");
+    }
+    catch (error) {
+        // 房间已经创建成功，这里失败只影响进入 / 选卡，不要把提示说成创建失败。
+        console.error("房间已创建，但进入或选卡流程出错:", error);
+        showNotification(`房间已创建：${roomLabel}，可在房间列表中找到它`, "warning");
+    }
+}
+/** 关闭弹窗并等待动画结束；两个弹窗连续切换时避免遮罩层叠加。 */
+function hideModalAndWait(modalId) {
+    const element = document.getElementById(modalId);
+    if (!element || typeof bootstrap === "undefined")
+        return Promise.resolve();
+    const instance = bootstrap.Modal.getInstance(element);
+    if (!instance || !element.classList.contains("show"))
+        return Promise.resolve();
+    return new Promise((resolve) => {
+        let settled = false;
+        const retryHideOnShown = () => {
+            if (!settled)
+                instance.hide();
+        };
+        const finish = () => {
+            if (settled)
+                return;
+            settled = true;
+            element.removeEventListener("hidden.bs.modal", finish);
+            element.removeEventListener("shown.bs.modal", retryHideOnShown);
+            resolve();
+        };
+        element.addEventListener("hidden.bs.modal", finish);
+        // 若弹窗仍在入场过渡中，Bootstrap 5 的 hide() 会直接忽略；待 shown 后立即补关一次。
+        element.addEventListener("shown.bs.modal", retryHideOnShown, { once: true });
+        instance.hide();
+        // 兜底：动画被外部环境打断时也要继续流程。
+        window.setTimeout(finish, 600);
+    });
+}
+/**
+ * 选中剧本预设卡后把自己绑上去。
+ *
+ * 走的是成员卡接口的 ``preset_card_id`` 分支：预设卡不属于任何账号，玩家可以
+ * 自己绑自己，不需要房管权限（``preset-cards/<id>/bind`` 是房管改绑用的）。
+ */
+async function bindSelfPresetCard(roomId, presetCardId) {
+    const userId = String(window.currentUser?.user_id || "");
+    if (!userId || !roomId || !presetCardId)
+        return null;
+    const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character?message_limit=50`, { preset_card_id: presetCardId });
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "使用剧本预设角色卡失败", "error");
+        return null;
+    }
+    // 预设卡不是自己的资产，不进「上次使用的角色卡」这类按 id 记住的本地状态。
+    TrpgCookies.remove(getLastRoomCharacterStorageKey(roomId));
+    await enterRoom(response.data);
+    return response.data;
+}
+/** 建房后补绑自己的角色卡；失败时提示并保持旁观状态。 */
+async function bindSelfCharacterCard(roomId, characterCard) {
+    const userId = String(window.currentUser?.user_id || "");
+    if (!userId)
+        return null;
+    const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character?message_limit=50`, { character_card: characterCard });
+    if (!response.success || !response.data) {
+        showNotification(characterCardConflictMessage(response) || response.message || response.error || "绑定角色卡失败", "error");
+        return null;
+    }
+    syncRoomCharacterSelection(roomId, characterCard);
+    await enterRoom(response.data);
+    return response.data;
+}
+/**
+ * 角色卡已被其它活跃房间占用时，返回一条能指导下一步的提示。
+ *
+ * 后端在 409 里带了占用房间与角色卡名，这里拼成「哪张卡、在哪个房间、
+ * 该换卡还是该退出」，避免用户只看到一句无法处理的通用错误。
+ */
+function characterCardConflictMessage(response) {
+    const conflict = response.conflict;
+    if (response.error !== "character_card_in_use" || !conflict)
+        return "";
+    const roomName = conflict.room_name || conflict.room_id || "另一个房间";
+    const cardName = conflict.card_name ? `角色卡「${conflict.card_name}」` : "这张角色卡";
+    return `${cardName}正在《${roomName}》中使用：换一张角色卡再进入，或先让房主把你移出那个房间。`;
+}
+async function joinRoomByCode() {
+    return runRoomAction("join-room", "joinRoom", async () => {
+        await joinRoomByCodeUnlocked();
+    });
+}
+async function joinRoomByCodeUnlocked() {
+    const roomCode = document.getElementById("roomCodeInput")?.value.trim() || "";
+    if (!roomCode) {
+        showNotification("请输入房间码", "error");
+        return;
+    }
+    const numbered = /^\d{6}$/.test(roomCode);
+    const passwordField = document.querySelector("#roomJoinPassword");
+    const roomPassword = numbered ? passwordField?.value.trim() || "" : "";
+    if (passwordField) {
+        passwordField.hidden = !numbered;
+        passwordField.value = "";
+    }
+    // 先用房间码查询模式：无 AI 房间允许不绑定角色卡进入。
+    let allowCardless = false;
+    let lookedUpRoomId = null;
+    let entryInfo;
+    try {
+        const lookup = numbered
+            ? await TrpgApi.post("/api/rooms/lookup", { room_code: roomCode, room_password: roomPassword })
+            : await TrpgApi.get(`/api/rooms/lookup?code=${encodeURIComponent(roomCode)}`);
+        if (!lookup.success || !lookup.data) {
+            showNotification(`加入房间失败：${lookup.message || lookup.error || "房间码无效"}`, "error");
+            return;
+        }
+        allowCardless = lookup.data.ai_kp_enabled === false;
+        // 已知房间 id 才能拉「剧本预设角色卡」（仅对已是成员的账号可见）。
+        lookedUpRoomId = lookup.data.id ? String(lookup.data.id) : null;
+        entryInfo = lookup.data;
+    }
+    catch (error) {
+        showNotification(`加入房间失败：${roomErrorMessage(error)}`, "error");
+        return;
+    }
+    let roomEntrySelection = await promptRoomEntryCharacterSelection("join", lookedUpRoomId, {}, {
+        allowCardless, rulesetId: entryInfo.ruleset_id || "", pulpLevel: entryInfo.pulp_level,
+    });
+    if (!roomEntrySelection)
+        return;
+    if (roomEntrySelection.createCharacter || roomEntrySelection.action === "create")
+        return;
+    try {
+        // 角色卡冲突时重新打开选卡弹窗，让用户当场换卡；每次重试都由用户确认，不会空转。
+        while (true) {
+            const endpoint = roomEntrySelection.action === "invisible" ? "/api/rooms/spectate" : "/api/rooms/join?message_limit=50";
+            const data = await TrpgApi.post(endpoint, {
+                room_code: roomCode,
+                ...(roomEntrySelection.spectator ? { participation: "spectator" } : {}),
+                ...(numbered ? { room_password: roomPassword } : {}),
+                ...(roomEntrySelection.action === "invisible" || !roomEntrySelection.characterCard
+                    ? {}
+                    : { character_card: roomEntrySelection.characterCard }),
+            });
+            if (data.success && data.data) {
+                const wasInvisible = roomEntrySelection.action === "invisible";
+                await enterRoom(data.data);
+                void loadRoomsList("changed");
+                if (wasInvisible) {
+                    showNotification("已隐身进入房间", "success");
+                    return;
+                }
+                showNotification("已加入房间", "success");
+                // 无卡进入时，房间若提供剧本预设角色卡，进房后再问一次（预设卡接口只对成员开放）。
+                if (!roomEntrySelection.characterCard && !roomEntrySelection.spectator) {
+                    await offerPresetCardAfterEntry(String(data.data.id));
+                }
+                return;
+            }
+            const conflictMessage = characterCardConflictMessage(data);
+            if (!conflictMessage) {
+                showNotification(`加入房间失败：${data.message || data.error || "未知错误"}`, "error");
+                return;
+            }
+            showNotification(conflictMessage, "error");
+            const retry = await promptRoomEntryCharacterSelection("join", lookedUpRoomId, {}, {
+                allowCardless, rulesetId: entryInfo.ruleset_id || "", pulpLevel: entryInfo.pulp_level,
+            });
+            if (!retry || retry.createCharacter || retry.action === "create" || retry.action === "invisible")
+                return;
+            roomEntrySelection = retry;
+        }
+    }
+    catch (error) {
+        showNotification(`加入房间失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+let roomListAccount = "";
+let roomListController = new AbortController();
+let roomListRequest = null;
+let roomArchiveRequest = null;
+let roomListVersion = 0;
+let roomListFailed = false;
+const pendingRoomPresence = new Map();
+function roomListAccountKey() {
+    const user = window.currentUser;
+    return user ? [user.user_id, user.role, user.access, user.impersonated_by].join("/") : "";
+}
+function invalidateRoomList() {
+    roomListController.abort();
+    roomListController = new AbortController();
+    roomListRequest = null;
+    roomArchiveRequest = null;
+    roomListFailed = false;
+    pendingRoomPresence.clear();
+}
+// 首次连接或进入房间页可能早于首个请求结束。等这一轮明确失败才补拉一次，
+// 后续若又失败，等下次进入或重连，不自动循环。多个触发点只由第一个发起重试。
+async function retryFailedRoomList() {
+    const version = roomListVersion;
+    if (roomListRequest)
+        await roomListRequest;
+    if (version === roomListVersion && roomListFailed)
+        await loadRoomsList();
+}
+async function fetchRoomList(path, signal) {
+    const response = await TrpgApi.get(path, { signal });
+    if (!response.success || !Array.isArray(response.data))
+        throw new Error(response.message || response.error || path);
+    return response.data;
+}
+// 同账号只合并在途读取。写操作和断线重连必须重新取数，不能复用写入前的请求。
+function loadRoomsList(reason = "read") {
+    const account = roomListAccountKey();
+    if (account !== roomListAccount || reason === "changed")
+        invalidateRoomList();
+    if (account !== roomListAccount) {
+        if (roomListAccount)
+            window.roomArrival?.cancel();
+        roomListAccount = account;
+        const list = document.getElementById("saveList");
+        if (list) {
+            list.replaceChildren();
+            delete list.dataset.loaded;
+        }
+        if (roomNodeView && roomNodeView.userId !== window.currentUser?.user_id)
+            resetRoomNodes();
+        ++roomDetailVersion;
+        ++roomScenarioPickerVersion;
+        ++roomSwitchScenarioVersion;
+        roomScenarioPickerScenarios = [];
+        roomScenarioPickerSelected = null;
+        closeRoomScenarioPicker();
+        document.getElementById("roomScenarioList")?.replaceChildren();
+        document.getElementById("roomScenarioSelected")?.replaceChildren();
+        const modal = document.getElementById("roomSwitchScenarioModal");
+        if (modal)
+            bootstrap.Modal.getInstance(modal)?.hide();
+    }
+    if (!account)
+        return Promise.resolve();
+    if (roomListRequest)
+        return roomListRequest;
+    roomListFailed = false;
+    const { signal } = roomListController;
+    const version = ++roomListVersion;
+    const isCurrent = () => !signal.aborted && version === roomListVersion && account === roomListAccountKey();
+    const rooms = fetchRoomList("/api/rooms", signal);
+    // 旧版归档可能很慢。新一轮普通刷新可继续共用仍在途的归档，不能让它挡住房间列表。
+    roomArchiveRequest ??= fetchRoomList("/api/room-archives", signal)
+        .catch((error) => {
+        if (!signal.aborted)
+            console.warn("加载历史归档失败:", error);
+        return [];
+    })
+        .finally(() => { if (!signal.aborted)
+        roomArchiveRequest = null; });
+    const archives = roomArchiveRequest;
+    roomListRequest = rooms.then((list) => {
+        if (!isCurrent())
+            return;
+        renderRoomsList(list);
+        const ids = new Set(list.map((room) => room.id));
+        // 原地归档已在主列表里，只追加老版本单独保存的归档，保留已有节点及实时在线人数。
+        void archives.then((items) => {
+            if (!isCurrent())
+                return;
+            const extra = items.filter((item) => !ids.has(item.id))
+                .map((item) => ({ ...item, archived: true, invisible_view: true, members: [] }));
+            if (extra.length)
+                renderRoomsList(extra, true);
+        }).catch((error) => console.error("显示历史归档失败:", error));
+    }).catch((error) => {
+        if (isCurrent()) {
+            roomListFailed = true;
+            const list = document.getElementById("saveList");
+            if (list) list.dataset.loaded = "failed";
+            console.error("加载房间列表失败:", error);
+        }
+    }).finally(() => {
+        if (isCurrent()) {
+            roomListRequest = null;
+            pendingRoomPresence.clear();
+        }
+    });
+    return roomListRequest;
+}
+function renderRoomsList(rooms, append = false) {
+    const roomListContainer = document.getElementById("saveList");
+    if (!roomListContainer)
+        return;
+    roomListContainer.dataset.loaded = "true";
+    if (rooms.length === 0) {
+        roomListContainer.innerHTML = window.TrpgTemplates.render("room-empty-list");
+        return;
+    }
+    const cardsHtml = rooms.map((room) => renderRoomCard(room)).join("");
+    const grid = append && roomListContainer.querySelector(":scope > .row");
+    if (grid)
+        grid.insertAdjacentHTML("beforeend", cardsHtml);
+    else
+        roomListContainer.innerHTML = window.TrpgTemplates.render("room-card-grid", { cardsHtml });
+}
+/** 房间卡右上角的规则集标签；与角色卡共用 `.character-card-tag` 样式。 */
+function roomRulesetTagHtml(room) {
+    const rulesetId = String(room.ruleset_id || room.scenario?.ruleset_id || "").trim().toLowerCase();
+    if (!rulesetId)
+        return "";
+    const tag = room.pulp_level ? "COC7 · " + roomPulpNames[room.pulp_level] : window.TrpgRulesetMeta?.tag(rulesetId) || "";
+    if (!tag)
+        return "";
+    const escape = window.TrpgTemplates.escapeHtml;
+    return `<span class="character-card-tag" data-ruleset="${escape(rulesetId)}">${escape(tag)}</span>`;
+}
+function roomCoverHtml(room) {
+    // 没有封面时整块不渲染：空 src 会让浏览器显示破图图标。
+    if (!room.cover || !String(room.cover).trim()) {
+        return "";
+    }
+    const src = String(room.cover).replace(/[&<>"']/g, (ch) => {
+        switch (ch) {
+            case "&": return "&amp;";
+            case "<": return "&lt;";
+            case ">": return "&gt;";
+            case '"': return "&quot;";
+            default: return "&#39;";
+        }
+    });
+    return `<img class="room-card-cover" src="${src}" alt="" loading="lazy" decoding="async" style="width:100%;height:120px;object-fit:cover;border-radius:0.25rem 0.25rem 0 0">`;
+}
+function renderRoomCard(room) {
+    const isActive = currentRoom?.id === room.id;
+    const members = activeRoomMembers(room).map((member) => member.username).join(", ") || "-";
+    return window.TrpgTemplates.render("room-card", {
+        roomId: room.id,
+        activeClass: isActive ? "border-primary border-2 shadow-lg" : "",
+        activeHeaderHtml: isActive ? window.TrpgTemplates.render("room-active-header") : "",
+        coverHtml: roomCoverHtml(room),
+        archivedBadgeHtml: room.archived || room.archived_at ? window.TrpgTemplates.render("room-archived-badge", { archivedAt: room.archived_at || "" }) : "",
+        name: room.name,
+        rulesetTagHtml: roomRulesetTagHtml(room),
+        visibilityBadgeHtml: roomVisibilityBadge(room),
+        modeBadgeHtml: roomModeBadge(room),
+        roomCode: room.room_code || room.code || "-",
+        scenarioTitle: room.scenario_title ||
+            (room.scenario_binding === "none" || room.room_mode === "freeform"
+                ? "自由叙事（无剧本）"
+                : room.ai_kp_enabled === false || room.room_mode === "manual"
+                    ? "无 AI 主持（无剧本）"
+                    : "未知"),
+        members,
+        onlineCount: pendingRoomPresence.get(String(room.id)) ?? formatRoomOnlineCount(room),
+        usageHtml: room.usage && room.ai_kp_enabled !== false
+            ? `<br><small class="text-muted room-card-usage">AI 用量：${roomUsageText(room.usage)}</small>`
+            : "",
+        actionLabel: isActive ? "管理房间" : "进入房间",
+    });
+}
+function readRoomDetail(roomId) {
+    return TrpgApi.get('/api/rooms/' + encodeURIComponent(roomId) + '?message_limit=50');
+}
+async function openRoomDetail(roomId, initialRead) {
+    const curtain = window.roomArrival;
+    const attempt = curtain?.begin(roomId);
+    const version = ++roomDetailVersion;
+    try {
+        // Prefer the live room so that archived rooms (kept in place) retain all
+        // non-AI features (dice, history, tools). Fall back to the archive
+        // snapshot only for legacy rooms that were moved/removed.
+        const data = await (initialRead ?? readRoomDetail(roomId));
+        if (version !== roomDetailVersion)
+            return;
+        if (attempt !== undefined && !curtain?.valid(attempt))
+            return;
+        if (!data.success || !data.data) {
+            const archiveResponse = await TrpgApi.get(`/api/room-archives/${encodeURIComponent(roomId)}`);
+            if (version !== roomDetailVersion)
+                return;
+            if (attempt !== undefined && !curtain?.valid(attempt))
+                return;
+            if (archiveResponse.success && archiveResponse.data) {
+                const legacyArchive = { ...archiveResponse.data, archived: true, invisible_view: true };
+                if (archiveResponse.data.archived_at)
+                    legacyArchive.archived_at = archiveResponse.data.archived_at;
+                await enterRoom(legacyArchive);
+                return;
+            }
+            showNotification(`加载房间失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        // A refresh restores the room from its cookie. If the server already
+        // has an active member record with a bound card, re-enter directly.
+        // Prompting here races character-card loading and can incorrectly
+        // present an empty selector, while also rebinding the card.
+        const currentUserId = String(window.currentUser?.user_id || "");
+        const existingMember = currentUserId
+            ? activeRoomMembers(data.data).find((member) => String(member.user_id) === currentUserId)
+            : undefined;
+        // 已有成员记录（即使没有角色卡）直接恢复房间：旁观进入的玩家可以在房内再绑定。
+        if (existingMember || isElevatedUser()) {
+            await enterRoom(data.data);
+            return;
+        }
+        curtain?.cancel();
+        // 无 AI 房间允许不绑定角色卡进入；其余模式在进入前仍引导选择。
+        const cardlessAllowed = data.data.ai_kp_enabled === false;
+        const roomEntrySelection = await promptRoomEntryCharacterSelection("join", roomId, roomSkillBaseOverrides(data.data), {
+            allowCardless: cardlessAllowed,
+            pulpLevel: data.data.pulp_level,
+            rulesetId: String(data.data.ruleset_id || ""),
+        });
+        if (version !== roomDetailVersion || !roomEntrySelection || roomEntrySelection.createCharacter || roomEntrySelection.action === "create")
+            return;
+        if (roomEntrySelection.action === "invisible") {
+            const spectateResponse = await TrpgApi.get(`/api/rooms/${encodeURIComponent(roomId)}/spectate`);
+            if (version !== roomDetailVersion)
+                return;
+            if (!spectateResponse.success || !spectateResponse.data) {
+                showNotification(spectateResponse.message || spectateResponse.error || "隐身进入房间失败", "error");
+                return;
+            }
+            await enterRoom(spectateResponse.data);
+            showNotification("已隐身进入房间", "success");
+            return;
+        }
+        if (!currentUserId)
+            return;
+        const { characterCard, presetCardId } = roomEntrySelection;
+        const joined = await TrpgApi.post("/api/rooms/join?message_limit=50", {
+            room_code: data.data.room_code || data.data.code,
+            ...(characterCard ? { character_card: characterCard } : roomEntrySelection.spectator ? { participation: "spectator" } : {}),
+        });
+        if (version !== roomDetailVersion)
+            return;
+        if (!joined.success || !joined.data) {
+            showNotification(characterCardConflictMessage(joined) || joined.message || joined.error || "加入房间失败", "error");
+            return;
+        }
+        await enterRoom(joined.data);
+        void loadRoomsList("changed");
+        if (characterCard) {
+            showNotification("已加入房间", "success");
+            return;
+        }
+        if (roomEntrySelection.spectator) {
+            showNotification("已以旁观者身份进入房间", "success");
+            return;
+        }
+        // 预设卡列表接口只对房间成员开放（进房前调用会 403），所以顺序固定为
+        // 「先成为成员 → 再拉预设卡 → 再让玩家选」，与建房的预设卡流程一致。
+        if (presetCardId) {
+            const bound = await bindSelfPresetCard(roomId, presetCardId);
+            if (bound) {
+                showNotification("已加入房间，已使用剧本预设角色卡", "success");
+                return;
+            }
+        }
+        showNotification("已进入房间（未绑定角色卡，仅可使用基础掷骰）", "success");
+        await offerPresetCardAfterEntry(roomId);
+    }
+    catch (error) {
+        if (version !== roomDetailVersion)
+            return;
+        if (attempt === undefined || curtain?.valid(attempt)) {
+            curtain?.cancel();
+            showNotification(`加载房间失败: ${roomErrorMessage(error)}`, "error");
+        }
+    }
+    finally {
+        if (attempt !== undefined && curtain?.valid(attempt) && String(currentRoom?.id) !== String(roomId))
+            curtain.cancel();
+    }
+}
+async function enterRoom(room) {
+    window.roomArrival?.describe(room);
+    const previousRoomId = currentRoom?.id ? String(currentRoom.id) : "";
+    if (currentRoom?.id)
+        window.leaveSocketRoom?.(currentRoom.id);
+    currentRoom = room;
+    window.currentRoom = currentRoom;
+    if (!isCurrentRoomNodeView(roomNodeView))
+        resetRoomNodes(room);
+    if (previousRoomId !== "" && previousRoomId !== String(room.id || "")) {
+        window.TrpgThemeFx?.emit("scene_transition");
+    }
+    // 角色卡面按房间规则集切换模块；进入房间后立即同步一次。
+    window.dispatchEvent(new CustomEvent("trpg:room-changed", { detail: { room } }));
+    // 只有进入房间后才会启用该房间的背景音乐（离开房间时清空）。
+    window.TrpgBgm?.setRoom(room);
+    // 实时配乐/配图同样按房间作用域恢复：读取上次段落与最近场景图。
+    window.TrpgImmersive?.setRoom(room);
+    // 房间规则优先级最高：切换房间后重建技能基础值，使新房规即时生效。
+    void defaultRoomCharacterSheet()?.reloadSkillBases?.();
+    const invisibleView = room.invisible_view === true;
+    if (invisibleView)
+        TrpgCookies.remove(getLastRoomStorageKey());
+    else
+        TrpgCookies.set(getLastRoomStorageKey(), room.id);
+    showRoomDetailView();
+    updateRoomDetail(room);
+    updateHomeRoomMeta();
+    const messages = Array.isArray(room.messages)
+        ? room.messages
+        : previousRoomId === String(room.id) ? window.getCurrentChatMessages?.() || [] : [];
+    window.renderChatMessages?.(messages, room.messages_before);
+    renderRoomRecap(messages);
+    window.restoreThinkingState?.();
+    window.resumePendingAIRequest?.();
+    setText("homeRoomTitle", room.name);
+    setText("homeRoomOnlineCount", formatRoomOnlineCount(room));
+    // workspace 顶栏/场景名与在线人数由统一事件同步，避免重复查询 DOM。
+    window.dispatchEvent(new CustomEvent("trpg:room-meta", { detail: { room } }));
+    const selfMember = activeRoomMembers(room).find((member) => String(member.user_id) === String(window.currentUser?.user_id));
+    if (selfMember?.character_card) {
+        syncRoomCharacterSelection(room.id, selfMember.character_card);
+    }
+    window.setChatReadOnly?.(invisibleView || !!selfMember?.is_spectator || (!!selfMember?.kp_suspended && !selfMember.kp_seat));
+    const user = window.currentUser;
+    document.getElementById("roomInvitePlayersBtn")?.toggleAttribute("hidden", !!user?.access && !canManageRoom(room));
+    applyInvisibleRoomView(invisibleView);
+    window.roomArrival?.ready(room.id, "chat");
+    if (invisibleView) {
+        window.RoomNarrative?.clear();
+        renderRoomNodeList([]);
+        return;
+    }
+    window.joinSocketRoom?.(room.id);
+    const arrival = window.roomArrival;
+    const attempt = arrival?.sequence;
+    void Promise.resolve(window.RoomNarrative?.load(room.id)).then(() => {
+        if (attempt === arrival?.sequence)
+            arrival?.ready(room.id, "scene");
+    }, () => {
+        if (attempt === arrival?.sequence)
+            arrival?.ready(room.id, "scene", true);
+    });
+    window.TrpgWorldOverride?.refresh(room);
+    void window.TrpgCombat?.refresh();
+    const nodeView = roomNodeView;
+    await enforceSelfCardSkillBaseLimit(room);
+    if (!isCurrentRoomNodeView(nodeView))
+        return;
+    await loadRoomNodes();
+}
+/**
+ * 进入房间后兜底校验当前用户角色卡：超过房规上限时提示，用户确认后按上限裁剪并回写服务器。
+ * 覆盖「按房间码加入」这类进入前拿不到房规的场景。
+ */
+async function enforceSelfCardSkillBaseLimit(room) {
+    const overrides = roomSkillBaseOverrides(room);
+    if (!Object.keys(overrides).length)
+        return;
+    const userId = String(window.currentUser?.user_id || "");
+    if (!userId)
+        return;
+    const card = (room.members || []).find((member) => String(member.user_id) === userId)?.character_card;
+    if (!card)
+        return;
+    const clamped = await enforceSkillBaseLimits(card, overrides, "该角色卡的基础值超过本房间规则上限。");
+    if (!clamped || clamped === card)
+        return;
+    const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(room.id)}/members/${encodeURIComponent(userId)}/character?message_limit=50`, { character_card: clamped });
+    if (!response.success || !response.data)
+        return;
+    currentRoom = response.data;
+    window.currentRoom = currentRoom;
+    updateRoomDetail(currentRoom);
+}
+function applyInvisibleRoomView(invisible) {
+    document.querySelectorAll("[data-room-sensitive]").forEach((element) => {
+        // data-room-sensitive-self：显隐由面板自己的渲染函数决定（例如「剧本预设角色卡」
+        // 没预设卡时整块收起、对普通成员也收起）。上帝视角回到普通视图时不能在这轮
+        // 「整体显示」里把它硬拉出来，否则无内容的房间会露出一个空壳卡片。
+        if (!invisible && element.dataset.roomSensitiveSelf === "true")
+            return;
+        element.hidden = invisible;
+    });
+    const onlineCount = document.getElementById("homeRoomOnlineCount");
+    if (onlineCount)
+        onlineCount.hidden = invisible;
+    const memberPanel = document.getElementById("homeRoomMembers");
+    if (memberPanel)
+        memberPanel.hidden = invisible;
+    updateHomeRoomMeta();
+    const deleteButton = document.getElementById("deleteSave");
+    const createNodeButton = document.getElementById("createSaveNode");
+    if (deleteButton)
+        deleteButton.hidden = invisible;
+    if (createNodeButton)
+        createNodeButton.hidden = invisible;
+    // 上帝视角不是房间成员，退出/移交入口随之隐藏。
+    const leaveButton = document.getElementById("leaveRoom");
+    if (leaveButton && invisible)
+        leaveButton.hidden = true;
+    const transferOwnerButton = document.getElementById("transferRoomOwner");
+    if (transferOwnerButton && invisible)
+        transferOwnerButton.hidden = true;
+}
+function showRoomListView() {
+    clearRoomNodePreview();
+    void hideModalAndWait("saveNodePreviewModal");
+    window.RoomNarrative?.clear();
+    setDisplay("save-list-view", "block");
+    setDisplay("save-detail-view", "none");
+    void loadRoomsList();
+}
+function showRoomDetailView() {
+    setDisplay("save-list-view", "none");
+    setDisplay("save-detail-view", "block");
+}
+function updateRoomDetail(room) {
+    const aiEnabled = room.ai_kp_enabled !== false;
+    const freeformRoom = room.scenario_binding === "none" || room.room_mode === "freeform";
+    const manualRoom = !aiEnabled || room.room_mode === "manual";
+    setText("saveDetailTitle", room.name);
+    const modeBadge = document.getElementById("roomDetailModeBadge");
+    if (modeBadge) {
+        modeBadge.textContent = roomModeLabel(room);
+        modeBadge.className = `badge mt-1 ${roomModeBadgeClass(room)}`;
+        modeBadge.style.display = "inline-block";
+    }
+    setText("roomDetailModeHint", roomModeDescription(room));
+    setText("saveCreatedAt", room.created_at || "-");
+    setText("saveScenarioTitle", room.scenario_title || (freeformRoom ? "自由叙事（无剧本）" : manualRoom ? "无 AI 主持（无剧本）" : "-"));
+    setText("saveParticipants", activeRoomMembers(room).map((member) => member.username).join(", ") || "-");
+    setText("roomDetailCode", room.room_code || room.code || "-");
+    const visibilityBadge = document.getElementById("roomDetailVisibility");
+    if (visibilityBadge) {
+        const isPublic = roomVisibility(room) === "public";
+        visibilityBadge.textContent = roomVisibilityLabel(room);
+        visibilityBadge.className = `badge ms-1 ${isPublic ? "bg-info text-dark" : "bg-secondary"}`;
+        visibilityBadge.style.display = "inline-block";
+    }
+    setText("homeRoomOnlineCount", formatRoomOnlineCount(room));
+    renderRoomCharacterBindings(room);
+    // 剧本预设角色卡面板（房主 / 房管可见，异步拉取，非房管时内部直接收起）。
+    void renderRoomPresetCards(room);
+    renderRoomMemberList(room);
+    updateStartScenarioButton(room);
+    renderInterludeProposal(room);
+    const archiveButton = document.getElementById("archiveRoom");
+    if (archiveButton) {
+        // 仅 scripted 房间需要先到达结局；无剧本 / 无 AI 房间可显式归档。
+        // 幕间中即使 completed_at 缺失也允许归档（走「结束幕间 + 归档」链路）。
+        const requiresEnding = room.scenario_binding === "required";
+        const interludeActive = room.interlude?.active === true;
+        archiveButton.hidden = Boolean(room.archived
+            || !canManageRoom(room)
+            || (requiresEnding && !room.completed_at && !interludeActive));
+        archiveButton.textContent = roomText("room.action.archive", "归档房间");
+    }
+    const houseRulesButton = document.getElementById("editHouseRules");
+    const stats = document.getElementById("roomStatistics");
+    if (stats) {
+        stats.hidden = !!room.invisible_view || !canManageRoom(room);
+        if (stats.hidden || stats.dataset.room !== String(room.id))
+            stats.open = false;
+        stats.dataset.room = String(room.id);
+    }
+    if (houseRulesButton)
+        houseRulesButton.hidden = Boolean(room.archived) || !canManageRoom(room);
+    // 「导入世界包」仅 dnd5e 房间对房主/房管开放（插件端点按 ruleset 拒绝非 5e 房间）。
+    const worldImportButton = document.getElementById("importWorldPackage");
+    if (worldImportButton) {
+        worldImportButton.hidden = Boolean(room.archived)
+            || !canManageRoom(room)
+            || !window.TrpgRulesetMeta.supports(room.ruleset_id, "worldImport");
+    }
+    // 「切换剧本」仅管理员/房主可见，且已归档或自由叙事房间不再允许换绑。
+    const switchScenarioButton = document.getElementById("switchScenario");
+    if (switchScenarioButton) {
+        switchScenarioButton.hidden = Boolean(room.archived) || !canManageRoom(room) || freeformRoom;
+    }
+    const deleteButton = document.getElementById("deleteSave");
+    if (deleteButton)
+        deleteButton.hidden = Boolean(room.archived);
+    // 「退出房间」只对房间里仍在场的自己显示；上帝视角（invisible_view）不是成员，不提供。
+    const selfId = String(window.currentUser?.user_id);
+    const activeMembers = activeRoomMembers(room);
+    const selfMember = activeMembers.find((member) => String(member.user_id) === selfId);
+    const leaveButton = document.getElementById("leaveRoom");
+    if (leaveButton) {
+        leaveButton.hidden = room.invisible_view === true || !selfMember;
+    }
+    // 「移交房主」仅当前用户是房主、且房间里还有其它活跃成员时显示。
+    const transferOwnerButton = document.getElementById("transferRoomOwner");
+    if (transferOwnerButton) {
+        const otherActiveCount = activeMembers.filter((member) => String(member.user_id) !== selfId).length;
+        transferOwnerButton.hidden = Boolean(room.archived)
+            || room.invisible_view === true
+            || !selfMember
+            || String(room.creator_id) !== selfId
+            || otherActiveCount === 0;
+    }
+    const archivedBadge = document.getElementById("roomDetailArchivedBadge");
+    if (archivedBadge)
+        archivedBadge.style.display = room.archived ? "inline-block" : "none";
+    // 房间内嵌控制台：仅显示本房间日志，房主/管理员可执行房间域命令。
+    window.openRoomConsole?.(room.id, {
+        canExecute: room.kp_control === "human_assisted" ? !!selfMember?.kp_seat : canManageRoom(room),
+        archived: Boolean(room.archived),
+        invisibleView: room.invisible_view === true,
+    });
+    // 房间背景音乐面板：房主/房间管理员可编辑，其他成员只读。
+    void window.TrpgBgm?.renderRoomPlaylist(room, { editable: canManageRoom(room) && !room.archived });
+    renderRoomUsage(aiEnabled ? room.usage : undefined);
+    const chatInput = document.getElementById("chatInput");
+    if (chatInput && !window.syncChatTargetUi) {
+        chatInput.placeholder = manualRoom
+            ? "无 AI KP 房间：消息仅发送给房间玩家，掷骰仍可用"
+            : "向 KP 声明行动或提问…";
+        if (manualRoom)
+            delete chatInput.dataset.i18nPlaceholder;
+        else
+            chatInput.dataset.i18nPlaceholder = "chat.placeholder.room_required";
+    }
+    window.syncChatTargetUi?.();
+}
+window.refreshRoomArchiveUi = () => {
+    if (currentRoom)
+        updateRoomDetail(currentRoom);
+};
+function pendingInterlude(room) {
+    if (!room?.id || room.archived || room.invisible_view || room.interlude?.active)
+        return null;
+    if (room.kp_control === "human_assisted" ? !activeRoomMembers(room).some(m => String(m.user_id) === String(window.currentUser?.user_id) && m.kp_seat === "primary") : !canManageRoom(room))
+        return null;
+    const proposal = room.interlude?.request;
+    return proposal?.id ? proposal : null;
+}
+function renderInterludeProposal(room) {
+    const bar = document.getElementById("interludeProposal");
+    const label = document.getElementById("interludeProposalLabel");
+    if (!bar || !label)
+        return;
+    const proposal = pendingInterlude(room);
+    bar.hidden = !proposal;
+    const name = proposal?.source === "ai" ? "KP" : proposal?.by || "玩家";
+    label.textContent = proposal ? roomText("room.interlude.proposed", name + " 提议进入幕间", { name }) : "";
+    label.title = label.textContent;
+}
+async function confirmPendingInterlude() {
+    const room = currentRoom;
+    const proposal = pendingInterlude(room);
+    if (!room || !proposal?.id)
+        return;
+    const { id: roomId, name } = room;
+    const requestId = proposal.id;
+    const combat = document.getElementById("combatPanel");
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: roomText("room.interlude.title", "进入幕间并结算？"),
+        message: [
+            proposal.reason?.trim(),
+            combat && !combat.hidden ? roomText("room.interlude.combat", "战斗仍在进行，建议先完成战斗结算。") : "",
+            roomText("room.interlude.description", "剧情将结束，并立即结算。房间会保留，大家可以继续复盘。", { room: name }),
+        ].filter(Boolean).join("\n\n"),
+        confirmText: roomText("room.interlude.confirm", "确认进入幕间"),
+        cancelText: roomText("room.interlude.later", "稍后再说"),
+    });
+    if (!confirmed || currentRoom?.id !== roomId)
+        return;
+    if (pendingInterlude(currentRoom)?.id !== requestId) {
+        showNotification(roomText("room.interlude.changed", "幕间提议已变更，请查看最新状态。"), "info");
+        return;
+    }
+    // 直接确认这一条提议。保留输入框草稿，避免把系统命令当成玩家行动。
+    let data;
+    try {
+        const result = await TrpgApi.post(`/api/rooms/${encodeURIComponent(roomId)}/interlude/start`, { request_id: requestId });
+        if (currentRoom?.id !== roomId)
+            return;
+        if (!result?.success || !result.data?.state?.active) {
+            showNotification(result?.error || roomText("room.interlude.failed", "未能确认幕间状态，正在刷新房间。"), "error");
+            await refreshCurrentRoomMembers();
+            return;
+        }
+        data = result.data;
+        currentRoom.interlude = result.data.state;
+        renderInterludeProposal(currentRoom);
+    }
+    catch {
+        if (currentRoom?.id !== roomId)
+            return;
+        showNotification(roomText("room.interlude.failed", "未能确认幕间状态，正在刷新房间。"), "error");
+        await refreshCurrentRoomMembers();
+        return;
+    }
+    void refreshCurrentRoomMembers();
+    try {
+        await sendVisibleMessage("system", roomText("room.interlude.started", "已进入幕间并完成结算。") + "\n" + formatInterludeData(data));
+    }
+    catch {
+        if (currentRoom?.id === roomId)
+            showNotification(roomText("room.interlude.notice_failed", "已进入幕间，可用 /interlude status 查看结果。"), "info");
+    }
+    if (currentRoom?.id === roomId && data.kp_prompt)
+        window.triggerInterludeKpOpening?.(data.kp_prompt);
+}
+// 广播、玩家主动刷新与重连快照可能乱序到达。
+function olderRoomSnapshot(next, live) {
+    return (next.kp_revision ?? 0) < (live.kp_revision ?? 0)
+        || (next.pulp_revision ?? 0) < (live.pulp_revision ?? 0);
+}
+/**
+ * 收到「房间成员变化」事件时重新拉取当前房间，刷新在线状态、角色配色与成员列表。
+ * 只更新成员相关 UI，不重绘聊天记录，避免打断正在阅读的消息。
+ */
+async function refreshCurrentRoomMembers() {
+    const room = currentRoom;
+    if (!room?.id || room.invisible_view)
+        return;
+    try {
+        const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}?message_limit=0`);
+        if (!response.success || !response.data || currentRoom?.id !== room.id)
+            return;
+        if (olderRoomSnapshot(response.data, currentRoom))
+            return;
+        const nextRoom = { ...response.data, messages: currentRoom.messages ?? [], messages_before: currentRoom.messages_before ?? null };
+        currentRoom = nextRoom;
+        window.currentRoom = nextRoom;
+        window.setChatReadOnly?.(nextRoom.members?.some(m => String(m.user_id) === String(window.currentUser?.user_id)
+            && !m.kp_seat && (!!m.is_spectator || !!m.kp_suspended)) ?? false);
+        window.TrpgWorldOverride?.refresh(nextRoom);
+        updateRoomDetail(nextRoom);
+    }
+    catch {
+        /* 网络异常时静默忽略，等待下一次事件刷新 */
+    }
+}
+window.refreshCurrentRoomMembers = refreshCurrentRoomMembers;
+window.updateRoomCardPresence = updateRoomCardPresence;
+window.refreshRoomNodes = loadRoomNodes;
+function canManageRoom(room) {
+    if (isElevatedUser())
+        return true;
+    const selfId = String(window.currentUser?.user_id || "");
+    // 房主身份以 creator_id 为准：成员记录里的 room_role 可能缺失或滞后（老房间、
+    // 转让房主后的旧快照、手工改过的 info.json），只看 room_role 会把房主自己挡在外面。
+    if (selfId && String(room.creator_id || "") === selfId)
+        return true;
+    const self = activeRoomMembers(room).find((member) => String(member.user_id) === selfId);
+    return Boolean(self && (self.room_role === "owner" || self.room_role === "admin"));
+}
+const ROOM_CURRENCY_SYMBOLS = { CNY: "¥", USD: "$", EUR: "€", JPY: "¥" };
+function formatRoomTokenCount(value) {
+    const count = Math.max(0, Number(value) || 0);
+    if (count >= 100000000)
+        return `${(count / 100000000).toFixed(2)} 亿`;
+    if (count >= 10000)
+        return `${(count / 10000).toFixed(2)} 万`;
+    return count.toLocaleString("zh-CN");
+}
+function formatRoomCosts(costs) {
+    const entries = Object.entries(costs || {}).filter(([, amount]) => Number(amount) > 0);
+    if (!entries.length)
+        return "未配置单价";
+    return entries
+        .map(([currency, amount]) => `${ROOM_CURRENCY_SYMBOLS[currency] || `${currency} `}${Number(amount).toFixed(4)}`)
+        .join(" + ");
+}
+function roomUsageText(usage) {
+    if (!usage)
+        return "";
+    return `${formatRoomTokenCount(usage.total_tokens)} tokens · ${formatRoomCosts(usage.costs)}`;
+}
+function keeperUsageLines(usage) {
+    const lines = [];
+    for (const [key, name] of [["kp_copilot", "AI 参谋"], ["kp_bookkeeper", "AI 记账"]]) {
+        const item = usage?.sources?.[key];
+        if (item)
+            lines.push(`其中 ${name} · ${item.requests} 次 · 输入 ${item.prompt_tokens} / 输出 ${item.completion_tokens} · 共 ${item.total_tokens} tokens`);
+    }
+    return lines;
+}
+function roomUsageTooltip(usage) {
+    if (!usage)
+        return "";
+    const lines = [
+        `请求次数：${usage.requests || 0}`,
+        `输入 tokens：${formatRoomTokenCount(usage.prompt_tokens)}`,
+        `输出 tokens：${formatRoomTokenCount(usage.completion_tokens)}`,
+        `总 tokens：${formatRoomTokenCount(usage.total_tokens)}`,
+        `累计花费：${formatRoomCosts(usage.costs)}`,
+    ];
+    lines.push(...keeperUsageLines(usage));
+    if (usage.updated_at)
+        lines.push(`最后更新：${usage.updated_at}`);
+    return lines.join("\n");
+}
+/**
+ * 房间用量只对房主/房间管理员返回；role 不满足时后端不会下发 usage 字段。
+ */
+function renderRoomUsage(usage) {
+    const text = roomUsageText(usage);
+    const meter = document.getElementById("roomUsageMeter");
+    if (meter) {
+        meter.hidden = !text;
+        meter.title = roomUsageTooltip(usage);
+        setText("roomUsageTokens", usage ? `${formatRoomTokenCount(usage.total_tokens)} tokens` : "");
+        setText("roomUsageCost", usage ? formatRoomCosts(usage.costs) : "");
+    }
+    const rows = document.getElementById("roomModelRows");
+    const models = Object.entries(usage?.models || {});
+    const sourceLines = keeperUsageLines(usage);
+    document.getElementById("roomModelDetails")?.toggleAttribute("hidden", !models.length && !sourceLines.length);
+    if (rows)
+        rows.replaceChildren(...models.map(([name, item]) => {
+            const row = document.createElement("div");
+            const duration = item.timed_requests ? ((item.elapsed_ms || 0) / item.timed_requests / 1000).toFixed(1) + " 秒" : "暂无计时";
+            const cost = name.startsWith("lmstudio/") && !Object.keys(item.costs || {}).length ? "本地推理" : formatRoomCosts(item.costs);
+            row.textContent = `${name} · ${item.requests} 次 · ${formatRoomTokenCount(item.total_tokens)} tokens · 平均 ${duration} · ${cost}`;
+            return row;
+        }));
+    if (rows) {
+        for (const line of sourceLines) {
+            const row = document.createElement("div");
+            row.textContent = line;
+            rows.append(row);
+        }
+    }
+    const detail = document.getElementById("roomDetailUsage");
+    if (detail) {
+        detail.hidden = !text;
+        detail.textContent = text ? `AI 用量：${text}` : "";
+        detail.title = roomUsageTooltip(usage);
+    }
+}
+async function refreshRoomUsage() {
+    const room = currentRoom;
+    if (!room?.id || room.invisible_view || !canManageRoom(room)) {
+        renderRoomUsage(room?.usage);
+        return;
+    }
+    try {
+        const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}/usage`);
+        if (room.id !== currentRoom?.id)
+            return;
+        if (response.success && response.data) {
+            renderRoomUsage(response.data);
+            if (currentRoom)
+                currentRoom.usage = response.data;
+            return;
+        }
+    }
+    catch {
+        /* 网络异常时保留上一次展示 */
+    }
+    if (room.id === currentRoom?.id)
+        renderRoomUsage(room.usage);
+}
+/**
+ * 房规弹窗里的「AI 用量与缓存」（只读）：今天调了多少次、输入 token、缓存命中率、
+ * 估算花费。命中率来自 `/ai-usage`（AI 请求原文日志），花费来自 `/usage`（累计单价折算）。
+ * 两处口径不同，因此花费取不到时就写「未配置单价」，不要拿 token 硬估。
+ */
+function renderRoomAiUsage(summary, usage, error) {
+    const setValue = (id, value) => {
+        const element = document.getElementById(id);
+        if (element)
+            element.textContent = value;
+    };
+    const requests = Number(summary?.requests) || 0;
+    const rate = Math.max(0, Math.min(1, Number(summary?.cache_hit_rate) || 0));
+    const percent = Math.round(rate * 100);
+    setValue("roomAiUsageRequests", summary ? `${requests} 次` : "—");
+    setValue("roomAiUsagePrompt", summary ? formatRoomTokenCount(Number(summary.prompt_tokens) || 0) : "—");
+    setValue("roomAiUsageRate", requests ? `${percent}%` : "暂无调用");
+    setValue("roomAiUsageCost", summary ? formatRoomCosts(usage?.costs) : "—");
+    const bar = document.getElementById("roomAiUsageRateBar");
+    if (bar) {
+        const width = requests ? Math.max(2, percent) : 0;
+        bar.style.width = `${width}%`;
+        bar.setAttribute("aria-valuenow", String(width));
+        bar.className = rate >= 0.5 ? "progress-bar bg-success" : "progress-bar bg-warning";
+    }
+    const detail = document.getElementById("roomAiUsageDetail");
+    if (detail) {
+        if (error) {
+            detail.textContent = error;
+        }
+        else if (!requests) {
+            detail.textContent = "最近一天没有模型调用记录（新房间或日志尚未写入）。";
+        }
+        else {
+            const cached = formatRoomTokenCount(Number(summary?.cached_tokens) || 0);
+            const completion = formatRoomTokenCount(Number(summary?.completion_tokens) || 0);
+            const latency = Math.round(Number(summary?.avg_latency_ms) || 0);
+            const failed = Number(summary?.failed) || 0;
+            detail.textContent = `命中缓存 ${cached} token · 输出 ${completion} token · 平均 ${latency} ms`
+                + (failed ? ` · 失败 ${failed} 次` : "");
+        }
+    }
+    // 命中率低说明每轮都在重新付全额输入：给一行可执行的省钱提示。
+    const hint = document.getElementById("roomAiUsageHint");
+    if (hint)
+        hint.hidden = error !== undefined || !requests || rate >= 0.5;
+}
+/** 拉房间级用量与缓存汇总；失败时保留面板并写一行错误说明，不弹通知打断房规编辑。 */
+async function refreshRoomAiUsagePanel() {
+    const panel = document.getElementById("roomAiUsagePanel");
+    if (!panel)
+        return;
+    const room = currentRoom;
+    if (!room?.id || room.invisible_view || !canManageRoom(room)) {
+        panel.hidden = true;
+        return;
+    }
+    panel.hidden = false;
+    renderRoomAiUsage(undefined, room.usage);
+    try {
+        const [summaryResponse, usageResponse] = await Promise.all([
+            TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}/ai-usage?days=1`),
+            TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}/usage`).catch(() => null),
+        ]);
+        // 切房后丢弃旧房间的统计结果。
+        if (!panel.isConnected || currentRoom?.id !== room.id)
+            return;
+        const usage = usageResponse?.success ? usageResponse.data : room.usage;
+        if (!summaryResponse.success || !summaryResponse.data) {
+            renderRoomAiUsage(undefined, usage, summaryResponse.message || "无法加载 AI 用量");
+            return;
+        }
+        renderRoomAiUsage(summaryResponse.data, usage);
+    }
+    catch (error) {
+        if (!panel.isConnected || currentRoom?.id !== room.id)
+            return;
+        renderRoomAiUsage(undefined, room.usage, `无法加载 AI 用量：${roomErrorMessage(error)}`);
+    }
+}
+// Never expose the KP's private rolling summary. Use only visible narration.
+function renderRoomRecap(messages) {
+    document.getElementById("roomRecap")?.remove();
+    const chat = document.getElementById("chatHistory");
+    const recent = messages.filter(m => m.type === "kp" && typeof m.content === "string" && m.content.trim()).slice(-3);
+    if (!chat || !recent.length)
+        return;
+    const recap = document.createElement("details");
+    recap.id = "roomRecap";
+    recap.className = "small px-3 py-2 border-bottom";
+    recap.style.cssText = "max-height:26vh;overflow:auto;flex-shrink:0";
+    const title = document.createElement("summary");
+    title.textContent = "上回剧情 · 最近 " + recent.length + " 段旁白";
+    recap.append(title);
+    for (const msg of recent) {
+        const line = document.createElement("p");
+        line.className = "my-2";
+        const text = String(msg.content).replace(/!\[[^\]]*\]\([^)]*\)/g, "").trim();
+        line.textContent = text.length > 180 ? text.slice(0, 95) + "…" + text.slice(-85) : text;
+        recap.append(line);
+    }
+    chat.before(recap);
+}
+async function reloadRoomMessages(reconnect = false) {
+    const room = currentRoom;
+    if (!room?.id || room.invisible_view)
+        return;
+    try {
+        const url = `/api/rooms/${encodeURIComponent(room.id)}?message_limit=50`;
+        let response = await TrpgApi.get(url);
+        if (!response.success || !response.data || currentRoom?.id !== room.id)
+            return;
+        if (olderRoomSnapshot(response.data, currentRoom)) {
+            // 补拉一次聊天记录，既不能把成员退回旧状态，也不能漏掉断线期间的消息。
+            response = await TrpgApi.get(url);
+            if (!response.success || !response.data || currentRoom?.id !== room.id
+                || olderRoomSnapshot(response.data, currentRoom))
+                return;
+        }
+        const nextRoom = { ...response.data, messages: response.data.messages ?? [] };
+        currentRoom = nextRoom;
+        window.currentRoom = nextRoom;
+        const pending = Array.from(document.querySelectorAll("#chatHistory .thinking[data-ai-request-id]"));
+        const messages = nextRoom.messages ?? [];
+        window.renderChatMessages?.(messages, nextRoom.messages_before, true);
+        const completed = pending.length && new Set(messages.map(m => m.metadata?.aiRequestId));
+        for (const bubble of pending) {
+            if (!completed.has(bubble.dataset.aiRequestId)) {
+                document.getElementById("chatHistory")?.append(bubble);
+            }
+        }
+        window.setChatReadOnly?.(nextRoom.members?.some(m => String(m.user_id) === String(window.currentUser?.user_id)
+            && !m.kp_seat && (!!m.is_spectator || !!m.kp_suspended)) ?? false);
+        window.TrpgWorldOverride?.refresh(nextRoom);
+        updateRoomDetail(nextRoom);
+        if (reconnect) {
+            const member = activeRoomMembers(nextRoom).find(m => String(m.user_id) === String(window.currentUser?.user_id));
+            syncRoomCharacterSelection(nextRoom.id, member?.character_card || null);
+            renderRoomRecap(messages);
+            window.dispatchEvent(new CustomEvent("trpg:room-meta", { detail: { room: nextRoom } }));
+            void window.RoomNarrative?.load(nextRoom.id);
+            void window.TrpgCombat?.refresh();
+        }
+    }
+    catch {
+        /* 网络异常时等待下一次房间事件 */
+    }
+}
+window.refreshRoomUsage = refreshRoomUsage;
+window.reloadRoomMessages = reloadRoomMessages;
+async function archiveCurrentRoom() {
+    if (!currentRoom?.id || currentRoom.archived)
+        return;
+    // 幕间中必须走「结束幕间 + 归档」接口：它内部复用 room_admin.archive_room，
+    // 只调用 /archive 会归档房间但把幕间状态留在进行中。
+    const interludeActive = currentRoom.interlude?.active === true;
+    const confirmed = await window.TrpgDialog?.confirm(interludeActive
+        ? {
+            title: roomText("room.archive.interlude_title", "结束幕间并归档房间"),
+            message: roomText("room.archive.interlude_confirm", "房间仍在幕间。归档会先结束幕间并保留幕间结算结果，再关闭房间并写入结局记录与不可变归档快照；房间仍保留在房间管理列表中，可查看历史并使用骰娘。确定结束幕间并归档吗？"),
+            confirmText: roomText("room.archive.interlude_submit", "结束幕间并归档"),
+            danger: true,
+        }
+        : {
+            title: roomText("room.archive.title", "归档房间"),
+            message: roomText("room.archive.confirm", "归档后房间将关闭 AI，但仍保留在房间管理列表中，可继续使用骰娘等工具并查看历史记录。"),
+            confirmText: roomText("room.archive.submit", "归档"),
+            danger: true,
+        });
+    if (!confirmed)
+        return;
+    try {
+        const endpoint = interludeActive ? "interlude/end" : "archive";
+        const response = await TrpgApi.post(`/api/rooms/${encodeURIComponent(currentRoom.id)}/${endpoint}`, interludeActive ? { confirm: true } : {});
+        if (!response.success)
+            throw new Error(response.message || response.error || roomText("room.archive.failed", "归档失败"));
+        currentRoom.archived = true;
+        const archivedAt = response.data?.archived_at || response.data?.archive?.archived_at;
+        if (archivedAt)
+            currentRoom.archived_at = archivedAt;
+        if (currentRoom.interlude)
+            currentRoom.interlude.active = false;
+        currentRoom.completed_at = currentRoom.completed_at || currentRoom.archived_at || new Date().toISOString();
+        updateRoomDetail(currentRoom);
+        applyInvisibleRoomView(false);
+        void loadRoomsList("changed");
+        const archive = response.data?.archive ?? response.data;
+        const report = archive?.writeback;
+        if (report) {
+            const issues = [
+                report.failed && `${report.failed} 张角色卡未通过写回核验`,
+                report.history_failed && `${report.history_failed} 张卡未能保存模组经历`,
+                archive?.snapshot === false && "归档快照或模组经历未确认",
+                report.skipped === "no_app_context" && "个人卡写回未执行",
+            ].filter(Boolean);
+            const saved = report.skipped === "disabled" ? "房规已关闭数值写回"
+                : report.persisted ? `已核验 ${report.persisted} 张个人卡的数值写回` : "没有已写回的数值变更";
+            showNotification(["房间已归档", saved, ...issues].join("；"), issues.length ? "error" : "success");
+            return;
+        }
+        showNotification(interludeActive
+            ? roomText("room.archive.interlude_done", "幕间已结束，房间已归档；仍停留在房间内，可查看历史并使用骰娘")
+            : roomText("room.archive.done", "房间已归档，仍停留在房间内；AI 已关闭，骰娘等工具可继续使用"), "success");
+    }
+    catch (error) {
+        showNotification(`${roomText("room.archive.failed", "归档失败")}：${roomErrorMessage(error)}`, "error");
+    }
+}
+/**
+ * 管理员/房主强制把房间切换到另一个剧本（或同一剧本的最新版本）。
+ * 高风险：默认会重置剧情进度，因此弹窗内先给出明确的文字风险提示并要求勾选确认。
+ * 若选择的是同一剧本（例如升级到最新版本），可勾选「继承剧情进度」保留线索/物品/任务等。
+ */
+async function openSwitchScenarioModal() {
+    const room = currentRoom;
+    if (!room?.id || document.getElementById("roomSwitchScenarioModal"))
+        return;
+    const version = ++roomSwitchScenarioVersion;
+    const isCurrent = () => version === roomSwitchScenarioVersion && currentRoom?.id === room.id;
+    let scenarios;
+    try {
+        // 保留当前剧本：便于切换到同一剧本的最新版本并继承剧情进度。
+        scenarios = await loadScenarioSummaries();
+    }
+    catch (error) {
+        if (!isCurrent())
+            return;
+        showNotification(`加载剧本列表失败：${roomErrorMessage(error)}`, "error");
+        return;
+    }
+    if (!isCurrent())
+        return;
+    if (!scenarios.length) {
+        showNotification("没有可切换的剧本", "error");
+        return;
+    }
+    const modal = document.createElement("div");
+    modal.className = "modal fade";
+    modal.id = "roomSwitchScenarioModal";
+    modal.tabIndex = -1;
+    modal.innerHTML = `
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">切换房间剧本</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-danger" role="alert">
+                        <strong><i class="fa fa-exclamation-triangle" aria-hidden="true"></i> 高风险操作，请谨慎确认</strong>
+                        <ul class="mb-0 mt-2 ps-3">
+                            <li>聊天记录会<b>保留</b>，但其中涉及旧剧本的内容可能与新剧本冲突，导致<b>剧本错乱</b>。</li>
+                            <li><b>不勾选</b>「继承剧情进度」时，线索、物品、任务、已触发事件、场景指针、滚动摘要会被<b>全部重置</b>，且无法撤回，切换后需重新点击「开启剧本」。</li>
+                            <li><b>勾选</b>「继承剧情进度」时（建议用于切换到同一剧本的最新版本），将<b>保留</b>现有剧情进度；若旧场景在新剧本中已不存在，场景指针会回退到新剧本的开场。</li>
+                        </ul>
+                    </div>
+                    <label class="form-label" for="roomSwitchScenarioSelect">切换到</label>
+                    <select class="form-select" id="roomSwitchScenarioSelect"></select>
+                    <div class="form-check mt-3">
+                        <input class="form-check-input" type="checkbox" id="roomSwitchScenarioInheritProgress">
+                        <label class="form-check-label" for="roomSwitchScenarioInheritProgress">继承剧情进度（切换到同一剧本的最新版本时建议勾选）</label>
+                    </div>
+                    <div class="form-check mt-2">
+                        <input class="form-check-input" type="checkbox" id="roomSwitchScenarioConfirmRisk">
+                        <label class="form-check-label" for="roomSwitchScenarioConfirmRisk">我已了解上述风险，确认强制切换</label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">取消</button>
+                    <button type="button" class="btn btn-danger" id="roomSwitchScenarioConfirm" disabled>强制切换</button>
+                </div>
+            </div>
+        </div>`;
+    document.body.appendChild(modal);
+    const select = modal.querySelector("#roomSwitchScenarioSelect");
+    // 用 DOM API 填充剧本选项，避免标题中的特殊字符被当成 HTML。
+    scenarios.forEach((scenario) => {
+        const isCurrent = String(scenario.id) === String(room.scenario_id);
+        const option = document.createElement("option");
+        option.value = String(scenario.id);
+        // 当前剧本标注为「最新版本」，避免与其它剧本混淆。
+        option.textContent = isCurrent ? `${scenario.title}（当前剧本·最新版本）` : scenario.title;
+        option.dataset.title = scenario.title;
+        option.dataset.current = isCurrent ? "1" : "0";
+        select?.appendChild(option);
+    });
+    const confirmButton = modal.querySelector("#roomSwitchScenarioConfirm");
+    const riskCheckbox = modal.querySelector("#roomSwitchScenarioConfirmRisk");
+    const inheritCheckbox = modal.querySelector("#roomSwitchScenarioInheritProgress");
+    // 选到同一剧本时默认勾选「继承剧情进度」，切到其它剧本时默认取消。
+    const syncDefaultInherit = () => {
+        const option = select?.options[select.selectedIndex];
+        if (inheritCheckbox)
+            inheritCheckbox.checked = option?.dataset.current === "1";
+    };
+    const syncConfirmState = () => {
+        if (confirmButton)
+            confirmButton.disabled = !(riskCheckbox?.checked && select?.value);
+    };
+    riskCheckbox?.addEventListener("change", syncConfirmState);
+    select?.addEventListener("change", () => {
+        syncDefaultInherit();
+        syncConfirmState();
+    });
+    confirmButton?.addEventListener("click", () => {
+        if (!select?.value || !riskCheckbox?.checked)
+            return;
+        const option = select.options[select.selectedIndex];
+        void switchRoomScenario(modal, Number.parseInt(select.value, 10), option?.dataset.title || "", inheritCheckbox?.checked === true);
+    });
+    const instance = new bootstrap.Modal(modal);
+    modal.addEventListener("hidden.bs.modal", () => modal.remove());
+    syncDefaultInherit();
+    syncConfirmState();
+    instance.show();
+}
+async function switchRoomScenario(modal, scenarioId, scenarioTitle, preserveProgress) {
+    const room = currentRoom;
+    if (!room?.id || !Number.isFinite(scenarioId))
+        return;
+    const confirmButton = modal.querySelector("#roomSwitchScenarioConfirm");
+    if (confirmButton)
+        confirmButton.disabled = true;
+    try {
+        const response = await TrpgApi.post(`/api/rooms/${encodeURIComponent(room.id)}/scenario-switch`, {
+            scenario_id: scenarioId,
+            scenario_title: scenarioTitle,
+            preserve_progress: preserveProgress,
+        });
+        if (!response.success || !response.data)
+            throw new Error(response.message || response.error || "切换剧本失败");
+        currentRoom = { ...room, ...response.data, messages: room.messages ?? [] };
+        window.currentRoom = currentRoom;
+        bootstrap.Modal.getInstance(modal)?.hide();
+        updateRoomDetail(currentRoom);
+        void loadRoomsList("changed");
+        const suffix = preserveProgress ? "，剧情进度已继承" : "，请重新开启剧本";
+        showNotification(`已切换到剧本：${currentRoom.scenario_title || scenarioTitle}${suffix}`, "success");
+    }
+    catch (error) {
+        if (confirmButton)
+            confirmButton.disabled = false;
+        showNotification(`切换剧本失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+/** 读取房规弹窗中的重投次数输入；留空返回 null 表示继承管理员默认值。 */
+function readHouseRuleDiceRerollLimit() {
+    const input = document.getElementById("houseRuleDiceRerollLimit");
+    const raw = input?.value.trim() || "";
+    if (!raw)
+        return null;
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isFinite(value))
+        return null;
+    return Math.max(1, Math.min(20, value));
+}
+/** 房规里只有「指定次数」时才允许编辑重投次数，跟随默认/关闭/无限均置灰。 */
+function syncHouseRuleDiceRerollLimit() {
+    const mode = document.getElementById("houseRuleDiceRerollMode");
+    const limit = document.getElementById("houseRuleDiceRerollLimit");
+    if (!mode || !limit)
+        return;
+    if (mode.dataset.rerollBound !== "1") {
+        mode.dataset.rerollBound = "1";
+        mode.addEventListener("change", syncHouseRuleDiceRerollLimit);
+    }
+    const editable = mode.value === "limited";
+    limit.disabled = !editable;
+    limit.closest(".form-group")?.classList.toggle("setting-disabled", !editable);
+}
+/** 读取房规弹窗中的大成功/大失败阈值输入；留空返回 null 表示沿用管理员默认值。 */
+function readHouseRuleDiceThreshold(elementId) {
+    const input = document.getElementById(elementId);
+    const raw = input?.value.trim() || "";
+    if (!raw)
+        return null;
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isFinite(value))
+        return null;
+    return Math.max(0, Math.min(100, value));
+}
+/** 战斗房规：DEX 额外行动阈值，留空表示关闭（核心规则没有额外行动）。 */
+function readCombatDexExtraAction() {
+    const raw = document.getElementById("houseRuleCombatDexExtraAction")?.value.trim() || "";
+    if (!raw)
+        return null;
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isFinite(value))
+        return null;
+    return Math.max(1, Math.min(100, value));
+}
+/** 即时症状安全阀分钟数：留空表示用默认 60，0 表示关闭兜底。 */
+function readHouseRuleBoutSafety() {
+    const raw = document.getElementById("houseRuleCoc7SanityBoutSafety")?.value.trim() || "";
+    if (!raw)
+        return null;
+    const value = Number.parseInt(raw, 10);
+    if (!Number.isFinite(value))
+        return null;
+    return Math.max(0, Math.min(1440, value));
+}
+/** 沉浸房规三态布尔：留空（""）表示跟随管理员设置，on/off 为房间显式覆盖。 */
+function readHouseRuleNullableBoolean(elementId) {
+    const select = document.getElementById(elementId);
+    const value = select?.value || "";
+    if (value === "on")
+        return true;
+    if (value === "off")
+        return false;
+    return null;
+}
+function setHouseRuleNullableBoolean(elementId, value) {
+    const select = document.getElementById(elementId);
+    if (!select)
+        return;
+    select.value = value === null || value === undefined ? "" : value ? "on" : "off";
+}
+/** 房间音频块：环境音可叠加，配乐四选一；服务端再做一次「管理员子集」校验。 */
+function readHouseRuleAudioBlocks() {
+    const picker = document.getElementById("roomAudioBlocksPicker");
+    // 选择器没渲染成功时返回 null（沿用默认组合），避免把「未初始化」误存成空清单。
+    if (!picker || !picker.querySelector("[data-audio-tags-control]"))
+        return null;
+    return window.TrpgAudioBlocks?.getSelection("roomAudioBlocksPicker") || [];
+}
+function legacyAudioBlocks(legacyEngine) {
+    const engine = String(legacyEngine || "").trim().toLowerCase();
+    if (engine !== "external" && engine !== "procedural" && engine !== "off")
+        return null;
+    return ["ambient", engine];
+}
+function setHouseRuleAudioBlocks(value, legacyEngine, fallback, options, allowed) {
+    const selected = Array.isArray(value) && value.length
+        ? value.map((item) => String(item))
+        : (legacyAudioBlocks(legacyEngine) || fallback || []);
+    window.TrpgAudioBlocks?.render("roomAudioBlocksPicker", options || [], selected, {
+        mode: "select",
+        allowed: Array.isArray(allowed) ? allowed : [],
+    });
+}
+/** 房规弹窗里的世界意志白名单：复用音频块标签控件，按 user_id 预选。 */
+function renderHouseRuleWorldOverrideMembers(selectedIds) {
+    if (!currentRoom)
+        return;
+    const seen = new Set();
+    const options = [];
+    for (const member of activeRoomMembers(currentRoom)) {
+        const userId = String(member.user_id || "").trim();
+        if (!userId || seen.has(userId))
+            continue;
+        seen.add(userId);
+        const character = member.character_card?.name;
+        const label = character ? `${member.username || userId}（${character}）` : (member.username || userId);
+        options.push({ value: userId, label, description: "", stackable: true, available: true });
+    }
+    window.TrpgAudioBlocks?.render("houseRuleWorldOverrideUsers", options, selectedIds, {
+        mode: "allow",
+        placeholder: "输入成员姓名筛选…",
+        hint: "",
+        noun: "成员",
+        allowEmptyNotice: "成员白名单已清空：保存后只有房主、房管与站点管理员可用。",
+    });
+}
+const COC7_HOUSE_RULE_FIELDS = [
+    ["houseRuleCoc7SocialDifficulty", "coc7_social_difficulty"],
+    ["houseRuleCoc7CombinedChecks", "coc7_combined_checks"],
+    ["houseRuleCoc7GroupLuck", "coc7_group_luck"],
+    ["houseRuleCoc7Contacts", "coc7_contacts"],
+    ["houseRuleCoc7Economy", "coc7_economy"],
+    ["houseRuleCoc7AgeAdjustments", "coc7_age_adjustments"],
+];
+// 战斗房规：布尔项与枚举项分开映射；枚举为空时由后端回落到默认值。
+const COMBAT_BOOL_FIELDS = [
+    ["houseRuleCombatCastDefenseAllowed", "combat_cast_defense_allowed"],
+    ["houseRuleCombatDyingCheck", "combat_dying_check"],
+    ["houseRuleCoc7CombatAimTracking", "coc7_combat_aim_tracking"],
+    ["houseRuleCoc7CombatCoverDodge", "coc7_combat_cover_dodge"],
+    ["houseRuleCoc7CombatFriendlyFire", "coc7_combat_friendly_fire"],
+    ["houseRuleCoc7CombatKnockout", "coc7_combat_knockout"],
+    ["houseRuleCoc7CombatHitLocations", "coc7_combat_hit_locations"],
+    ["houseRuleCoc7CombatPoison", "coc7_combat_poison"],
+    ["houseRuleCoc7HealingNatural", "coc7_healing_natural"],
+    ["houseRuleCoc7HealingRequireRest", "coc7_healing_require_rest"],
+    ["houseRuleCoc7GameClock", "coc7_game_clock"],
+    ["houseRuleCoc7ChaseEnabled", "coc7_chase_enabled"],
+    ["houseRuleCoc7MagicEnabled", "coc7_magic_enabled"],
+    ["houseRuleCoc7MagicCatalogEnabled", "coc7_magic_catalog_enabled"],
+    ["houseRuleCoc7SanityState", "coc7_sanity_state"],
+    ["houseRuleCoc7SanityMythos", "coc7_sanity_mythos"],
+    ["houseRuleCoc7SanityHabituation", "coc7_sanity_habituation"],
+    ["houseRuleCoc7SanityReality", "coc7_sanity_reality"],
+    ["houseRuleCoc7SanityBout", "coc7_sanity_bout"],
+    ["houseRuleCoc7SanityTraits", "coc7_sanity_traits"],
+];
+const COMBAT_SELECT_FIELDS = [
+    ["houseRuleCombatSurpriseModel", "combat_surprise_model"],
+    ["houseRuleCombatReadyWeaponCost", "combat_ready_weapon_cost"],
+    ["houseRuleCombatCastInterrupt", "combat_cast_interrupt"],
+    ["houseRuleCombatMajorWoundPenalty", "combat_major_wound_penalty"],
+    ["houseRuleCombatShieldAction", "combat_shield_action"],
+];
+let activeRulesetHouseRules = {};
+function houseRuleLocale() {
+    return document.documentElement.lang || "zh-CN";
+}
+function houseRuleText(value, translations) {
+    if (translations && typeof translations === "object") {
+        const locale = houseRuleLocale();
+        return translations[locale] || translations["zh-CN"] || translations["en-US"] || "";
+    }
+    return value || "";
+}
+/** 只渲染插件声明为 scope=ruleset 的房规；核心不认识任何具体字段名。 */
+function renderRulesetHouseRules(payload) {
+    const container = document.getElementById("roomRulesetHouseRules");
+    if (!container)
+        return;
+    const entries = Object.entries(payload.definitions || {}).filter(([, spec]) => spec && spec.scope === "ruleset");
+    activeRulesetHouseRules = Object.fromEntries(entries);
+    container.replaceChildren();
+    if (!entries.length) {
+        container.hidden = true;
+        return;
+    }
+    container.hidden = false;
+    const title = document.createElement("h6");
+    title.textContent = houseRuleLocale().startsWith("en") ? "Ruleset House Rules" : "规则集房规";
+    container.appendChild(title);
+    const groups = new Map();
+    entries.forEach(([key, spec]) => {
+        const keyName = spec.group || "general";
+        if (!groups.has(keyName)) {
+            groups.set(keyName, {
+                label: houseRuleText(spec.group_label, spec.group_label_i18n) || keyName,
+                items: [],
+            });
+        }
+        groups.get(keyName).items.push([key, spec]);
+    });
+    const values = (payload.house_rules || {});
+    groups.forEach((group) => {
+        const heading = document.createElement("div");
+        heading.className = "text-muted small text-uppercase mt-3 mb-2";
+        heading.textContent = group.label;
+        container.appendChild(heading);
+        group.items.forEach(([key, spec]) => {
+            const value = values[key];
+            const labelText = houseRuleText(spec.label, spec.label_i18n) || key;
+            const descriptionText = houseRuleText(spec.description, spec.description_i18n);
+            if (spec.type === "boolean") {
+                const wrapper = document.createElement("div");
+                wrapper.className = "form-check";
+                const input = document.createElement("input");
+                input.className = "form-check-input";
+                input.type = "checkbox";
+                input.dataset.houseRuleKey = key;
+                input.checked = value === undefined || value === null ? Boolean(spec.default) : Boolean(value);
+                const label = document.createElement("label");
+                label.className = "form-check-label";
+                label.textContent = labelText;
+                wrapper.append(input, label);
+                container.appendChild(wrapper);
+            }
+            else {
+                const wrapper = document.createElement("div");
+                wrapper.className = "mb-3";
+                const label = document.createElement("label");
+                label.className = "form-label";
+                label.textContent = labelText;
+                wrapper.appendChild(label);
+                if (spec.type === "nullable_boolean") {
+                    const select = document.createElement("select");
+                    select.className = "form-select form-select-sm";
+                    select.dataset.houseRuleKey = key;
+                    const nullableOptions = [
+                        ["", "跟随默认"],
+                        ["on", "开启"],
+                        ["off", "关闭"],
+                    ];
+                    nullableOptions.forEach(([optionValue, optionLabel]) => {
+                        const option = document.createElement("option");
+                        option.value = optionValue;
+                        option.textContent = optionLabel;
+                        select.appendChild(option);
+                    });
+                    select.value = value === null ? "" : value === undefined ? "" : value ? "on" : "off";
+                    wrapper.appendChild(select);
+                }
+                else if (spec.type === "nullable_integer") {
+                    const input = document.createElement("input");
+                    input.className = "form-control form-control-sm";
+                    input.type = "number";
+                    input.dataset.houseRuleKey = key;
+                    if (typeof spec.min === "number")
+                        input.min = String(spec.min);
+                    if (typeof spec.max === "number")
+                        input.max = String(spec.max);
+                    input.value = value === null || value === undefined ? "" : String(value);
+                    wrapper.appendChild(input);
+                }
+                else {
+                    const select = document.createElement("select");
+                    select.className = "form-select form-select-sm";
+                    select.dataset.houseRuleKey = key;
+                    (spec.values || []).forEach((optionValue) => {
+                        const option = document.createElement("option");
+                        option.value = optionValue;
+                        option.textContent =
+                            houseRuleText(undefined, spec.option_labels?.[optionValue]) || optionValue;
+                        select.appendChild(option);
+                    });
+                    const current = typeof value === "string" ? value : String(spec.default ?? "");
+                    if (current && Array.from(select.options).some((option) => option.value === current)) {
+                        select.value = current;
+                    }
+                    wrapper.appendChild(select);
+                }
+                if (descriptionText) {
+                    const description = document.createElement("p");
+                    description.className = "form-text small mb-0";
+                    description.textContent = descriptionText;
+                    wrapper.appendChild(description);
+                }
+                container.appendChild(wrapper);
+            }
+            if (spec.type === "boolean" && descriptionText) {
+                const description = document.createElement("p");
+                description.className = "form-text small mt-1 ps-4";
+                description.textContent = descriptionText;
+                container.appendChild(description);
+            }
+        });
+    });
+}
+/** 房规弹窗里带 data-house-rule-key 控件的容器：AI 主持（核心）与规则集两组。 */
+const HOUSE_RULE_CONTROL_CONTAINERS = ["roomAiKeeperHouseRules", "roomRulesetHouseRules"];
+/** 「AI 主持」区块的核心房规 group 名（与后端 room_ops/constants.py 保持一致）。 */
+const AI_KEEPER_HOUSE_RULE_GROUP = "ai_kp";
+let activeAiKeeperHouseRules = {};
+/** 最近一次取到的房间用量，只用于「上下文注入」的 token 提示。 */
+let aiKeeperUsage;
+/** 上下文注入的取舍说明：数字取整；取不到房间用量时退回静态口径，不报错。 */
+function kpContextUsageText(mode, usage) {
+    const english = houseRuleLocale().startsWith("en");
+    const requests = Number(usage?.requests) || 0;
+    const promptTokens = Number(usage?.prompt_tokens) || 0;
+    // 只做平均值取整，不推算缓存命中后省下的部分。
+    const average = requests > 0 && promptTokens > 0 ? Math.round(promptTokens / requests) : 0;
+    const lean = mode === "lean" || mode === "off";
+    const prefix = average > 0
+        ? (english
+            ? `This room averages about ${formatRoomTokenCount(average)} input tokens per turn. `
+            : `本房间最近平均每轮输入约 ${formatRoomTokenCount(average)} token。`)
+        : "";
+    if (lean) {
+        return prefix + (english
+            ? "Lean saves roughly 1.5–2k tokens per turn; the trade-off is that weaker models are likelier to invent content the scenario never wrote."
+            : "精简档每轮约省 1.5–2k token，代价是弱模型更容易自行补写剧本外内容。");
+    }
+    if (average > 0) {
+        return prefix + (english
+            ? "Full costs roughly 1.5–3k more input tokens per turn than lean (cheaper once the prompt cache hits)."
+            : "完整档相对精简档每轮约多 1.5–3k（缓存命中后计费更低）。");
+    }
+    return english
+        ? "Full costs roughly 1.5–3k extra input tokens per turn — about 8–12% of the prompt — and is cheaper once the prompt cache hits."
+        : "完整档每轮约多 1.5–3k 输入 token，约为提示词的 8–12%，缓存命中后计费更低。";
+}
+function syncKpContextUsageNote(select, note) {
+    note.textContent = kpContextUsageText(select.value, aiKeeperUsage);
+}
+/** 拉一次房间用量把 token 提示换成真实均值；失败则保留静态口径。 */
+async function refreshKpContextUsageNote() {
+    const room = currentRoom;
+    const select = document.querySelector("#roomAiKeeperHouseRules [data-house-rule-key='kp_context_injection']");
+    const note = document.querySelector("#roomAiKeeperHouseRules [data-kp-context-usage-note]");
+    if (!select || !note)
+        return;
+    if (room?.id && canManageRoom(room)) {
+        try {
+            const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}/usage`);
+            if (response.success && response.data)
+                aiKeeperUsage = response.data;
+        }
+        catch {
+            // 用量接口失败不影响房规面板：提示继续使用静态口径。
+        }
+    }
+    // 弹窗可能已经关闭或重新渲染，旧节点不再插入文档时直接丢弃结果。
+    if (!note.isConnected || !select.isConnected)
+        return;
+    syncKpContextUsageNote(select, note);
+}
+/**
+ * 核心房规里的「AI 主持」区块（group=ai_kp）：跨规则集存在，因此不能依赖
+ * 规则集插件的 scope 标记。每次打开弹窗都整体重建，避免重复插入。
+ */
+function renderAiKeeperHouseRules(payload) {
+    const container = document.getElementById("roomAiKeeperHouseRules");
+    if (!container)
+        return;
+    const entries = Object.entries(payload.definitions || {}).filter(([key, spec]) => spec && spec.group === AI_KEEPER_HOUSE_RULE_GROUP
+        && (currentRoom?.kp_control !== "human_assisted" || key === "kp_bookkeeper_mode"));
+    activeAiKeeperHouseRules = Object.fromEntries(entries);
+    container.replaceChildren();
+    // 没有 AI KP 的房间不展示这组开关（与沉浸规则 / 世界意志的降级矩阵一致）。
+    if (!entries.length || currentRoom?.ai_kp_enabled === false) {
+        container.hidden = true;
+        return;
+    }
+    container.hidden = false;
+    aiKeeperUsage = currentRoom?.usage;
+    const english = houseRuleLocale().startsWith("en");
+    const editable = Boolean(currentRoom && canManageRoom(currentRoom));
+    const title = document.createElement("h6");
+    const groupSpec = entries[0]?.[1];
+    title.textContent = currentRoom?.kp_control === "human_assisted" ? "AI 辅助"
+        : houseRuleText(groupSpec?.group_label, groupSpec?.group_label_i18n) || "AI 主持";
+    container.appendChild(title);
+    const values = (payload.house_rules || {});
+    entries.forEach(([key, spec]) => {
+        const wrapper = document.createElement("div");
+        wrapper.className = "mb-3";
+        const label = document.createElement("label");
+        label.className = "form-label";
+        label.textContent = houseRuleText(spec.label, spec.label_i18n) || key;
+        wrapper.appendChild(label);
+        const select = document.createElement("select");
+        select.className = "form-select form-select-sm";
+        select.dataset.houseRuleKey = key;
+        // 非房管只读：与同页其它只读控件一致，禁用控件而不是隐藏。
+        select.disabled = !editable;
+        (spec.values || []).forEach((optionValue) => {
+            const option = document.createElement("option");
+            option.value = optionValue;
+            option.textContent =
+                houseRuleText(undefined, spec.option_labels?.[optionValue]) || optionValue;
+            select.appendChild(option);
+        });
+        const current = typeof values[key] === "string" ? String(values[key]) : String(spec.default ?? "");
+        if (current && Array.from(select.options).some((option) => option.value === current)) {
+            select.value = current;
+        }
+        wrapper.appendChild(select);
+        const descriptionText = houseRuleText(spec.description, spec.description_i18n);
+        if (descriptionText) {
+            const description = document.createElement("p");
+            description.className = "form-text small mb-0";
+            description.textContent = descriptionText;
+            wrapper.appendChild(description);
+        }
+        if (key === "kp_context_injection") {
+            // token 取舍说明：先按已有用量渲染，再异步换成 /usage 的真实均值。
+            const usageNote = document.createElement("p");
+            usageNote.className = "form-text small mt-1 mb-0";
+            usageNote.dataset.kpContextUsageNote = "1";
+            syncKpContextUsageNote(select, usageNote);
+            select.addEventListener("change", () => syncKpContextUsageNote(select, usageNote));
+            wrapper.appendChild(usageNote);
+        }
+        container.appendChild(wrapper);
+    });
+    if (!editable) {
+        const hint = document.createElement("p");
+        hint.className = "form-text small text-muted mb-0";
+        hint.textContent = english
+            ? "Only the room owner and room admins can change these."
+            : "仅房主与房间管理员可修改。";
+        container.appendChild(hint);
+    }
+    void refreshKpContextUsageNote();
+}
+/** 把一个房规控件读成扁平值：布尔 / 可空整数 / 可空三态布尔 / 枚举；不认识返回 undefined。 */
+function readHouseRuleControlValue(element, spec) {
+    if (element instanceof HTMLInputElement) {
+        if (spec.type === "boolean")
+            return element.checked;
+        if (spec.type === "nullable_integer") {
+            const raw = element.value.trim();
+            return raw === "" ? null : Number(raw);
+        }
+        return element.value;
+    }
+    if (element instanceof HTMLSelectElement) {
+        const raw = element.value;
+        if (spec.type === "nullable_boolean")
+            return raw === "" ? null : raw === "on";
+        return raw === "" ? null : raw;
+    }
+    return undefined;
+}
+function readHouseRuleControlValues() {
+    const values = {};
+    const known = {
+        ...activeAiKeeperHouseRules,
+        ...activeRulesetHouseRules,
+    };
+    HOUSE_RULE_CONTROL_CONTAINERS.forEach((containerId) => {
+        const container = document.getElementById(containerId);
+        if (!container)
+            return;
+        container.querySelectorAll("[data-house-rule-key]").forEach((element) => {
+            const key = element.dataset.houseRuleKey;
+            const spec = key ? known[key] : undefined;
+            if (!key || !spec)
+                return;
+            const value = readHouseRuleControlValue(element, spec);
+            if (value !== undefined)
+                values[key] = value;
+        });
+    });
+    return values;
+}
+/**
+ * 房规弹窗顶部的 dnd5e 档案推荐横幅：仅房主/房管的 dnd5e 房间拉取；
+ * manual（房主手动设置过）与 disabled（站点开关关闭）不渲染；玩家端不拉接口。
+ */
+async function refreshDnd5eProfileBanner() {
+    const banner = document.getElementById("dnd5eProfileBanner");
+    if (!banner)
+        return;
+    banner.hidden = true;
+    banner.replaceChildren();
+    const room = currentRoom;
+    if (!room?.id || !canManageRoom(room))
+        return;
+    if (!window.TrpgRulesetMeta.supports(room.ruleset_id, "profileBanner"))
+        return;
+    try {
+        const response = await TrpgApi.get(`/api/plugins/dnd5e/rooms/${encodeURIComponent(room.id)}/rules/recommendation`);
+        const payload = response.success ? response.data : undefined;
+        if (!payload || payload.status !== "ok" || payload.recommendation_active !== true)
+            return;
+        // 端点首次命中会自动应用并返回 auto_applied；此后档案记忆 source=auto 仍需继续展示。
+        const autoApplied = payload.auto_applied === true || String(payload.current_source || "") === "auto";
+        if (!autoApplied)
+            return;
+        const profileId = String(payload.recommended_profile || payload.current_profile || "");
+        const declared = payload.profiles?.[profileId];
+        const profileLabel = houseRuleText(declared?.label, declared?.label_i18n)
+            || (profileId === "grid-combat" ? "方格战斗" : "剧场式");
+        const reasons = (payload.reasons || []).map((item) => String(item)).filter(Boolean).join("，");
+        const isGrid = profileId === "grid-combat";
+        const target = isGrid ? "theater_of_mind" : "grid";
+        const actionLabel = isGrid ? "撤销，改为剧场式" : "改为方格战斗";
+        banner.innerHTML = `已按剧本形态自动应用「${escapeRoomHtml(profileLabel)}」房规`
+            + (reasons ? `（${escapeRoomHtml(reasons)}）` : "")
+            + `。${isGrid ? "距离以格计（1 格 = 5 尺），可随时在下方手动调整。" : "与默认房规一致。"}`
+            + ` <a href="#" data-dnd5e-profile-switch="${target}">${actionLabel}</a>`;
+        banner.hidden = false;
+        banner.querySelectorAll("[data-dnd5e-profile-switch]").forEach((link) => {
+            link.addEventListener("click", (event) => {
+                event.preventDefault();
+                void switchDnd5ePositioning(String(link.dataset.dnd5eProfileSwitch || ""));
+            });
+        });
+    }
+    catch {
+        // 推荐接口失败不影响房规面板的其它功能。
+    }
+}
+/** 横幅上的「撤销 / 改为另一档」：走现有房规 PUT，只改 dnd5e_positioning。 */
+async function switchDnd5ePositioning(target) {
+    const room = currentRoom;
+    if (!room?.id)
+        return;
+    if (target !== "grid" && target !== "theater_of_mind")
+        return;
+    try {
+        const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(room.id)}/house-rules`, { house_rules: { dnd5e_positioning: target } });
+        if (!response.success || !response.data)
+            throw new Error(response.message || response.error || "保存失败");
+        // room 与 currentRoom 是同一引用，改属性即可同步全局房间状态。
+        room.house_rules = response.data.house_rules;
+        // 弹窗内的 5e 房规控件（含「距离与位置口径」下拉）同步新值。
+        renderRulesetHouseRules(response.data);
+        // AI 主持区块每次都整体重建，避免换口径后与旧控件状态不同步。
+        renderAiKeeperHouseRules(response.data);
+        // 房主一旦手动改过，推荐判定翻为 manual：横幅自动消失。
+        await refreshDnd5eProfileBanner();
+        showNotification(target === "grid"
+            ? "已改为方格战斗口径；自动推荐已停止，可继续在下方手动调整"
+            : "已改为剧场式口径；自动推荐已停止，可继续在下方手动调整", "success");
+    }
+    catch (error) {
+        showNotification(`房规口径修改失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+// ---- 房规弹窗里的「回复反馈（最近 20 条）」汇总 ---------------------------------
+// 服务端 GET /api/rooms/<id>/feedback/summary?limit=20 只统计最近 limit 条评价，
+// 权限与房间管理接口一致（房主 / 房管）。
+const ROOM_FEEDBACK_LABELS = ["too_long", "too_short", "off_script", "just_right"];
+const ROOM_FEEDBACK_LABEL_FALLBACKS = {
+    too_long: "太长",
+    too_short: "太短",
+    off_script: "跑题",
+    just_right: "正好",
+};
+function roomFeedbackLabelText(label) {
+    return roomText(`chat.feedback.${label}`, ROOM_FEEDBACK_LABEL_FALLBACKS[label]);
+}
+/** 一条比例条：标签名 / 占比条 / 计数 + 百分比。 */
+function buildRoomFeedbackRow(label, count, total) {
+    const percent = total > 0 ? Math.round((count / total) * 100) : 0;
+    const row = document.createElement("div");
+    row.className = "room-feedback-row";
+    const name = document.createElement("span");
+    name.className = "room-feedback-row-label";
+    name.textContent = roomFeedbackLabelText(label);
+    const track = document.createElement("span");
+    track.className = "room-feedback-row-track";
+    const fill = document.createElement("span");
+    fill.className = "room-feedback-row-fill";
+    fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    track.appendChild(fill);
+    const value = document.createElement("span");
+    value.className = "room-feedback-row-value";
+    value.textContent = roomText("room.feedback.ratio", "{count} 条 · {percent}%", { count, percent });
+    row.append(name, track, value);
+    return row;
+}
+function renderRoomFeedbackSummary(payload, total) {
+    const block = document.getElementById("roomFeedbackSummary");
+    const bars = document.getElementById("roomFeedbackSummaryBars");
+    const totalLabel = document.getElementById("roomFeedbackSummaryTotal");
+    const suggestion = document.getElementById("roomFeedbackSummarySuggestion");
+    if (!block || !bars)
+        return;
+    bars.replaceChildren();
+    const counts = payload.counts || {};
+    for (const label of ROOM_FEEDBACK_LABELS) {
+        const raw = Number(counts[label] ?? 0);
+        const count = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+        bars.appendChild(buildRoomFeedbackRow(label, count, total));
+    }
+    if (totalLabel) {
+        totalLabel.textContent = roomText("room.feedback.total", "共 {count} 条评价", { count: total });
+    }
+    if (suggestion) {
+        // 后端给中文原文 + suggestion_key：非中文 locale 用 key 取本地化文案。
+        const key = String(payload.suggestion_key || "");
+        const text = key
+            ? roomText(key, String(payload.suggestion || ""))
+            : String(payload.suggestion || "");
+        suggestion.textContent = text;
+        suggestion.hidden = !text;
+    }
+    block.hidden = false;
+}
+/** 拉取并渲染反馈汇总；没有任何反馈（或接口失败）时整块保持隐藏。 */
+async function refreshRoomFeedbackSummary() {
+    const block = document.getElementById("roomFeedbackSummary");
+    if (!block)
+        return;
+    block.hidden = true;
+    document.getElementById("roomFeedbackSummaryBars")?.replaceChildren();
+    const room = currentRoom;
+    if (!room?.id || room.invisible_view || !canManageRoom(room))
+        return;
+    try {
+        const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(room.id)}/feedback/summary?limit=20`);
+        // 切房后丢弃旧房间的统计结果。
+        if (!block.isConnected || currentRoom?.id !== room.id)
+            return;
+        const payload = response.success ? response.data : undefined;
+        const raw = Number(payload?.total ?? 0);
+        const total = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+        if (!payload || total <= 0)
+            return;
+        renderRoomFeedbackSummary(payload, total);
+    }
+    catch {
+        // 汇总只是诊断信息：接口失败不影响房规面板的其它功能。
+    }
+}
+async function openHouseRulesModal() {
+    if (!currentRoom?.id)
+        return;
+    const modalElement = document.getElementById("roomHouseRulesModal");
+    const checkbox = document.getElementById("houseRuleActionSuggestions");
+    const globalHint = document.getElementById("houseRuleGlobalHint");
+    const visibilitySelect = document.getElementById("houseRuleVisibility");
+    const criticalInput = document.getElementById("houseRuleDiceCritical");
+    const fumbleInput = document.getElementById("houseRuleDiceFumble");
+    const diceHint = document.getElementById("houseRuleDiceDefaultHint");
+    if (!modalElement)
+        return;
+    const roomId = currentRoom.id;
+    const human = currentRoom.kp_control === "human_assisted";
+    const aiEnabled = currentRoom.ai_kp_enabled !== false;
+    const immersiveSection = document.getElementById("roomImmersiveHouseRules");
+    if (immersiveSection)
+        immersiveSection.hidden = !aiEnabled;
+    const worldOverrideSection = document.getElementById("roomWorldOverrideHouseRules");
+    if (worldOverrideSection)
+        worldOverrideSection.hidden = !aiEnabled || human;
+    document.getElementById("rulePrimaryOnly")?.toggleAttribute("hidden", !human);
+    try {
+        const [response, immersiveConfig] = await Promise.all([
+            TrpgApi.get(`/api/rooms/${encodeURIComponent(currentRoom.id)}/house-rules`),
+            TrpgApi.get(`/api/immersive/config?room_id=${encodeURIComponent(currentRoom.id)}`).catch(() => null),
+        ]);
+        if (!response.success || !response.data) {
+            showNotification(response.message || response.error || "加载房规失败", "error");
+            return;
+        }
+        if (currentRoom?.id !== roomId)
+            return;
+        const globalEnabled = response.data.global_hints_enabled !== false;
+        const pace = document.querySelector("#houseRulePace");
+        if (pace) {
+            pace.value = response.data.house_rules.multiplayer_pace ?? "standard";
+            pace.disabled = !aiEnabled || !canManageRoom(currentRoom);
+            const section = document.getElementById("roomPaceSetting");
+            if (section)
+                section.hidden = !aiEnabled;
+        }
+        if (checkbox) {
+            checkbox.checked = Boolean(response.data.house_rules?.action_suggestions_enabled);
+            checkbox.disabled = !globalEnabled;
+        }
+        if (globalHint)
+            globalHint.hidden = globalEnabled;
+        if (visibilitySelect)
+            visibilitySelect.value = response.data.visibility === "public" ? "public" : "private";
+        // 留空代表沿用管理员设置页配置的默认阈值，占位符展示当前默认值。
+        const defaults = response.data.dice_threshold_defaults;
+        const critical = response.data.house_rules?.dice_critical_threshold;
+        const fumble = response.data.house_rules?.dice_fumble_threshold;
+        if (criticalInput) {
+            criticalInput.value = critical === null || critical === undefined ? "" : String(critical);
+            criticalInput.placeholder = defaults ? `留空使用默认值（${defaults.critical}）` : "留空使用默认值";
+        }
+        if (fumbleInput) {
+            fumbleInput.value = fumble === null || fumble === undefined ? "" : String(fumble);
+            fumbleInput.placeholder = defaults ? `留空使用默认值（${defaults.fumble}）` : "留空使用默认值";
+        }
+        if (diceHint && defaults) {
+            diceHint.textContent = `留空表示使用管理员设置的默认阈值（大成功 ≤ ${defaults.critical}，大失败 ≥ ${defaults.fumble}）。`;
+        }
+        const animationSelect = document.getElementById("houseRuleDiceAnimationLevel");
+        const playerRollSelect = document.getElementById("houseRulePlayerDiceRoll");
+        const rerollModeSelect = document.getElementById("houseRuleDiceRerollMode");
+        const rerollLimitInput = document.getElementById("houseRuleDiceRerollLimit");
+        const animationHint = document.getElementById("houseRuleDiceAnimationHint");
+        if (animationSelect)
+            animationSelect.value = response.data.house_rules?.dice_animation_level || "";
+        const playerRule = response.data.house_rules?.player_dice_roll;
+        if (playerRollSelect)
+            playerRollSelect.value = playerRule === null || playerRule === undefined ? "" : playerRule ? "on" : "off";
+        const rerollMode = response.data.house_rules?.dice_reroll_mode;
+        const rerollLimit = response.data.house_rules?.dice_reroll_limit;
+        if (rerollModeSelect)
+            rerollModeSelect.value = rerollMode || "";
+        if (rerollLimitInput) {
+            rerollLimitInput.value = rerollLimit === null || rerollLimit === undefined ? "" : String(rerollLimit);
+            const defaultsReroll = response.data.dice_animation_defaults;
+            rerollLimitInput.placeholder = defaultsReroll ? `留空继承默认值（${defaultsReroll.reroll_limit}）` : "留空继承默认值";
+        }
+        syncHouseRuleDiceRerollLimit();
+        const worldOverrideEnabled = document.getElementById("houseRuleWorldOverrideEnabled");
+        if (worldOverrideEnabled) {
+            worldOverrideEnabled.checked = response.data.house_rules?.world_override_enabled !== false;
+        }
+        renderHouseRuleWorldOverrideMembers(Array.isArray(response.data.house_rules?.world_override_user_ids)
+            ? response.data.house_rules.world_override_user_ids.map((item) => String(item))
+            : []);
+        // CoC7 扩展房规：关闭时对应运行时入口不存在。
+        COC7_HOUSE_RULE_FIELDS.forEach(([elementId, field]) => {
+            const input = document.getElementById(elementId);
+            if (input)
+                input.checked = Boolean(response.data?.house_rules?.[field]);
+        });
+        // 战斗房规：布尔 / 枚举 / 可空整数三类控件分别回填。
+        COMBAT_BOOL_FIELDS.forEach(([elementId, field]) => {
+            const input = document.getElementById(elementId);
+            if (input)
+                input.checked = Boolean(response.data?.house_rules?.[field]);
+        });
+        COMBAT_SELECT_FIELDS.forEach(([elementId, field]) => {
+            const select = document.getElementById(elementId);
+            const value = response.data?.house_rules?.[field];
+            if (select && typeof value === "string" && value)
+                select.value = value;
+        });
+        const dexExtraInput = document.getElementById("houseRuleCombatDexExtraAction");
+        if (dexExtraInput) {
+            const value = response.data?.house_rules?.combat_dex_extra_action_threshold;
+            dexExtraInput.value = value === null || value === undefined ? "" : String(value);
+        }
+        const boutSafetyInput = document.getElementById("houseRuleCoc7SanityBoutSafety");
+        if (boutSafetyInput) {
+            const value = response.data?.house_rules?.coc7_sanity_bout_safety_minutes;
+            boutSafetyInput.value = value === null || value === undefined ? "" : String(value);
+        }
+        // 沉浸房规：三态选择，留空跟随管理员设置；房间只能收紧开关，不能越过站点总开关。
+        setHouseRuleNullableBoolean("houseRuleImmersiveMusic", response.data.house_rules?.immersive_music_enabled);
+        setHouseRuleNullableBoolean("houseRuleImmersiveMusicAuto", response.data.house_rules?.immersive_music_auto_switch);
+        const blockMeta = immersiveConfig?.success ? immersiveConfig.data?.audio_blocks : undefined;
+        const blockState = immersiveConfig?.success ? immersiveConfig.data?.audio_blocks_state : undefined;
+        const houseRules = response.data.house_rules;
+        setHouseRuleAudioBlocks(houseRules?.immersive_audio_blocks, houseRules?.immersive_music_engine, Array.isArray(blockState?.blocks) ? blockState.blocks : [], blockMeta?.options, blockMeta?.allowed);
+        const audioBlocksHint = document.getElementById("roomAudioBlocksHint");
+        if (audioBlocksHint) {
+            const labels = new Map((blockMeta?.options || []).map((item) => [item.value, item.label]));
+            const effective = (blockState?.blocks || []).map((block) => labels.get(block) || String(block));
+            const parts = [];
+            if (blockState?.degrade_message)
+                parts.push(blockState.degrade_message);
+            if (effective.length)
+                parts.push(`当前生效：${effective.join(" + ")}`);
+            audioBlocksHint.textContent = parts.join(" ");
+            audioBlocksHint.className = blockState?.degrade_message
+                ? "form-text text-warning mt-1 mb-0"
+                : "form-text text-muted mt-1 mb-0";
+        }
+        setHouseRuleNullableBoolean("houseRuleImmersiveIllustration", response.data.house_rules?.immersive_illustration_enabled);
+        setHouseRuleNullableBoolean("houseRuleImmersiveIllustrationAuto", response.data.house_rules?.immersive_illustration_auto);
+        setHouseRuleNullableBoolean("houseRuleImmersiveScenarioRecord", response.data.house_rules?.immersive_scenario_record);
+        setHouseRuleNullableBoolean("houseRuleImmersiveScenarioPrefer", response.data.house_rules?.immersive_scenario_prefer);
+        if (animationHint) {
+            const defaultsAnim = response.data.dice_animation_defaults;
+            const effective = response.data.dice_animation;
+            const levelLabel = { text: "纯文本", simple: "简易动画", "3d": "3D 骰子" };
+            const rerollLabel = { off: "关闭", limited: "指定次数", unlimited: "无限" };
+            const rerollText = (mode, limit) => mode === "limited" ? `${rerollLabel[mode]}（${limit} 次）` : rerollLabel[mode];
+            const parts = [];
+            if (defaultsAnim)
+                parts.push(`管理员默认：${levelLabel[defaultsAnim.level]} / 玩家投掷${defaultsAnim.player_roll ? "开启" : "关闭"} / 重投${rerollText(defaultsAnim.reroll_mode, defaultsAnim.reroll_limit)}`);
+            if (effective)
+                parts.push(`当前生效：${levelLabel[effective.level]} / 玩家投掷${effective.player_roll ? "开启" : "关闭"} / 重投${rerollText(effective.reroll_mode, effective.reroll_limit)}（等待超时 ${effective.timeout} 秒）`);
+            animationHint.textContent = parts.join("；");
+        }
+        renderRulesetHouseRules(response.data);
+        renderAiKeeperHouseRules(response.data);
+        configureRulePresets(response.data);
+        modalElement.querySelectorAll("details").forEach(item => {
+            item.open = item.dataset.section === "base";
+        });
+        syncRuleCards();
+        initialRoomRules = collectRoomRules();
+        modalElement.dataset.visibility = visibilitySelect?.value;
+        modalElement.dataset.room = String(roomId);
+        modalElement.querySelector(".modal-body")?.scrollTo(0, 0);
+        // dnd5e 房规档案推荐横幅：auto/manual/disabled 三态由端点判定，非 dnd5e 或玩家端不拉接口。
+        void refreshDnd5eProfileBanner();
+        bootstrap.Modal.getOrCreateInstance(modalElement).show();
+    }
+    catch (error) {
+        showNotification(`加载房规失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+/** Read the controls even when a card is collapsed, but only persist actual edits. */
+let initialRoomRules = {};
+// Only the CoC7 gameplay cards participate. Leave permissions, pacing, dice
+// presentation, AI and media alone. Never store a preset name on a room.
+const RULE_PRESETS = {
+    story: {
+        help: "简化检定，免去每轮濒死检定，允许自然恢复。",
+        overrides: { combat_dying_check: false, combat_cast_interrupt: "never", coc7_healing_natural: true },
+    },
+    standard: { help: "采用 CoC7 默认房规，兼顾剧情与检定。", overrides: {} },
+    hard: {
+        help: "启用组合检定、战斗细节、理智状态、休息和开支限制。",
+        overrides: {
+            coc7_social_difficulty: true, coc7_combined_checks: true, coc7_group_luck: true, coc7_economy: true,
+            combat_ready_weapon_cost: "action", combat_cast_interrupt: "any_damage", combat_major_wound_penalty: "cannot_act",
+            coc7_combat_aim_tracking: true, coc7_combat_cover_dodge: true, coc7_combat_friendly_fire: true,
+            coc7_combat_knockout: true, coc7_combat_hit_locations: true, coc7_combat_poison: true,
+            coc7_chase_enabled: true, coc7_game_clock: true, coc7_healing_natural: true, coc7_healing_require_rest: true,
+            coc7_sanity_state: true, coc7_sanity_mythos: true, coc7_sanity_reality: true, coc7_sanity_bout: true,
+            coc7_sanity_traits: true,
+        },
+    },
+};
+let syncRulePreset;
+function configureRulePresets(payload) {
+    const panel = document.getElementById("roomRulePresets");
+    syncRulePreset = undefined;
+    if (!panel)
+        return;
+    panel.hidden = true;
+    const room = currentRoom;
+    if (!room || (payload.ruleset_id || room.ruleset_id)?.toLowerCase() !== "coc7")
+        return;
+    const fields = [
+        ...COC7_HOUSE_RULE_FIELDS, ...COMBAT_BOOL_FIELDS, ...COMBAT_SELECT_FIELDS,
+        ["houseRuleCombatDexExtraAction", "combat_dex_extra_action_threshold"],
+        ["houseRuleCoc7SanityBoutSafety", "coc7_sanity_bout_safety_minutes"],
+    ];
+    const controls = fields.map(([id, key]) => ({
+        key, element: document.getElementById(id),
+        standard: payload.definitions?.[key]?.default,
+    }));
+    if (controls.some(item => !item.element || item.standard === undefined))
+        return;
+    const buttons = Array.from(panel.querySelectorAll("button[data-preset]"));
+    const profiles = buttons.map(button => {
+        const preset = RULE_PRESETS[button.dataset.preset];
+        const values = controls.map(({ key, standard }) => preset.overrides[key] ?? standard);
+        button.disabled = !canManageRoom(room);
+        button.title = preset.help;
+        button.onclick = () => {
+            if (!currentRoom || room.id !== currentRoom.id || !canManageRoom(currentRoom))
+                return;
+            controls.forEach(({ element }, i) => {
+                const value = values[i];
+                if (element instanceof HTMLInputElement && element.type === "checkbox")
+                    element.checked = Boolean(value);
+                else
+                    element.value = String(value ?? "");
+            });
+            syncRuleCards();
+        };
+        return { button, preset, values };
+    });
+    syncRulePreset = () => {
+        const match = profiles.find(({ values }) => controls.every(({ element }, i) => element instanceof HTMLInputElement && element.type === "checkbox"
+            ? element.checked === values[i] : element.value === String(values[i] ?? "")));
+        buttons.forEach(button => button.setAttribute("aria-pressed", String(button === match?.button)));
+        panel.querySelector("#rulePresetCurrent").textContent = match?.button.textContent || "自定义";
+        panel.querySelector("#rulePresetHelp").textContent =
+            (match?.preset.help || "保留手动调整的房规。") + "可继续微调，保存后生效。";
+    };
+    panel.hidden = false;
+}
+function syncRuleCards() {
+    const modal = document.getElementById("roomHouseRulesModal");
+    if (!modal || !currentRoom)
+        return;
+    syncRulePreset?.();
+    const human = currentRoom.kp_control === "human_assisted";
+    const ai = currentRoom.ai_kp_enabled !== false;
+    const ruleset = (currentRoom.ruleset_id || "coc7").toLowerCase();
+    const coc = ruleset === "coc7";
+    const select = (key) => document.getElementById("houseRule" + key);
+    const on = (key) => document.getElementById("houseRule" + key).checked;
+    const label = (key) => select(key).selectedOptions[0]?.textContent?.split(/[（·]/)[0]?.trim() || "";
+    const media = (key) => readHouseRuleNullableBoolean("houseRuleImmersive" + key);
+    const enabled = (key) => media(key) === null ? "默认" : media(key) ? "开" : "关";
+    const groups = {
+        pace: ai && !human, threshold: coc, coc,
+        limit: select("DiceRerollMode").value === "limited",
+        whitelist: on("WorldOverrideEnabled"),
+        music: media("Music") !== false, art: media("Illustration") !== false,
+        rest: on("Coc7HealingNatural"), magic: on("Coc7MagicEnabled"),
+        sanity: on("Coc7SanityState"), timer: on("Coc7SanityBout"),
+    };
+    modal.querySelectorAll("[data-rule-group]").forEach(group => {
+        group.hidden = !groups[group.dataset.ruleGroup];
+    });
+    const active = (id) => modal.querySelectorAll(`#${id} input:checked`).length;
+    const summaries = {
+        base: [label("Visibility"), groups.pace && (select("Pace").value === "off" ? "慢节奏关闭" : label("Pace") + "节奏")].filter(Boolean).join(" · "),
+        dice: [select("DiceAnimationLevel").value ? label("DiceAnimationLevel") : "默认动画",
+            groups.limit ? "重投 " + (select("DiceRerollLimit").value || "默认") + " 次" :
+                select("DiceRerollMode").value ? label("DiceRerollMode") : "默认重投规则"].join(" · "),
+        kp: human ? "真人主持 · 天意仅限主 KP" : "AI 主持 · " + (on("WorldOverrideEnabled") ? "天意已开启" : "天意仅限站点管理"),
+        media: "配乐 " + enabled("Music") + " · 配图 " + enabled("Illustration"),
+        rules: coc ? "CoC7 · 已启用 " + active("roomCoc7HouseRules") + " 项扩展" : ruleset.toUpperCase(),
+        combat: "战斗选项 " + active("roomCombatHouseRules") + " 项开启 · 追逐" + (on("Coc7ChaseEnabled") ? "开启" : "关闭"),
+        health: "理智状态" + (groups.sanity ? "开启" : "关闭") + " · 自然恢复" + (groups.rest ? "开启" : "关闭"),
+    };
+    const visible = {
+        base: true, dice: true, kp: human || ai, media: ai,
+        rules: coc || !document.getElementById("roomRulesetHouseRules")?.hidden, combat: coc, health: coc,
+    };
+    modal.querySelectorAll(".rule-card").forEach(card => {
+        const key = card.dataset.section;
+        card.hidden = !visible[key];
+        card.querySelector("summary small").textContent = summaries[key] ?? "";
+    });
+}
+function collectRoomRules() {
+    const checkbox = document.getElementById("houseRuleActionSuggestions");
+    const animationSelect = document.getElementById("houseRuleDiceAnimationLevel");
+    const playerRollSelect = document.getElementById("houseRulePlayerDiceRoll");
+    const rerollModeSelect = document.getElementById("houseRuleDiceRerollMode");
+    const worldOverrideEnabled = document.getElementById("houseRuleWorldOverrideEnabled");
+    const playerRuleValue = playerRollSelect?.value || "";
+    const rerollModeValue = rerollModeSelect?.value || "";
+    const worldOverrideUserIds = window.TrpgAudioBlocks?.getSelection("houseRuleWorldOverrideUsers") || [];
+    return {
+        action_suggestions_enabled: checkbox.checked,
+        multiplayer_pace: document.querySelector("#houseRulePace")?.value || "standard",
+        dice_critical_threshold: readHouseRuleDiceThreshold("houseRuleDiceCritical"),
+        dice_fumble_threshold: readHouseRuleDiceThreshold("houseRuleDiceFumble"),
+        dice_animation_level: animationSelect?.value || null,
+        player_dice_roll: playerRuleValue === "" ? null : playerRuleValue === "on",
+        dice_reroll_mode: rerollModeValue || null,
+        // 非「指定次数」时不写入次数，避免留下与模式无关的覆盖值。
+        dice_reroll_limit: rerollModeValue === "limited" ? readHouseRuleDiceRerollLimit() : null,
+        // 世界意志直执行：房间开关 + 额外允许使用的成员白名单。
+        world_override_enabled: worldOverrideEnabled ? worldOverrideEnabled.checked : true,
+        world_override_user_ids: worldOverrideUserIds,
+        // 沉浸房规：null 表示跟随管理员设置；房间级关闭始终优先。
+        immersive_music_enabled: readHouseRuleNullableBoolean("houseRuleImmersiveMusic"),
+        immersive_music_auto_switch: readHouseRuleNullableBoolean("houseRuleImmersiveMusicAuto"),
+        // 新块模型；旧 music_engine 仅由后端读取迁移，这里显式清空避免两套真相。
+        immersive_music_engine: null,
+        immersive_audio_blocks: readHouseRuleAudioBlocks(),
+        immersive_illustration_enabled: readHouseRuleNullableBoolean("houseRuleImmersiveIllustration"),
+        immersive_illustration_auto: readHouseRuleNullableBoolean("houseRuleImmersiveIllustrationAuto"),
+        immersive_scenario_record: readHouseRuleNullableBoolean("houseRuleImmersiveScenarioRecord"),
+        immersive_scenario_prefer: readHouseRuleNullableBoolean("houseRuleImmersiveScenarioPrefer"),
+        ...Object.fromEntries(COC7_HOUSE_RULE_FIELDS.map(([elementId, field]) => [
+            field,
+            Boolean(document.getElementById(elementId)?.checked),
+        ])),
+        ...Object.fromEntries(COMBAT_BOOL_FIELDS.map(([elementId, field]) => [
+            field,
+            Boolean(document.getElementById(elementId)?.checked),
+        ])),
+        ...Object.fromEntries(COMBAT_SELECT_FIELDS.map(([elementId, field]) => [
+            field,
+            document.getElementById(elementId)?.value || undefined,
+        ]).filter(([, value]) => value !== undefined)),
+        combat_dex_extra_action_threshold: readCombatDexExtraAction(),
+        // 即时症状收尾安全阀：留空沿用默认 60 分钟，0 表示关闭兜底。
+        coc7_sanity_bout_safety_minutes: readHouseRuleBoutSafety(),
+        ...readHouseRuleControlValues(),
+    };
+}
+async function saveHouseRules() {
+    if (!currentRoom?.id)
+        return;
+    const checkbox = document.getElementById("houseRuleActionSuggestions");
+    const visibilitySelect = document.getElementById("houseRuleVisibility");
+    if (!checkbox)
+        return;
+    const modal = document.getElementById("roomHouseRulesModal");
+    if (!modal || modal.dataset.room !== String(currentRoom.id))
+        return;
+    const changes = Object.fromEntries(Object.entries(collectRoomRules()).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(initialRoomRules[key])));
+    try {
+        const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(currentRoom.id)}/house-rules`, {
+            house_rules: changes,
+            visibility: visibilitySelect?.value === modal.dataset.visibility
+                ? undefined : visibilitySelect?.value,
+        });
+        if (!response.success || !response.data) {
+            showNotification(response.message || response.error || "保存房规失败", "error");
+            return;
+        }
+        currentRoom.house_rules = response.data.house_rules;
+        if (response.data.visibility)
+            currentRoom.visibility = response.data.visibility;
+        if (response.data.dice_thresholds)
+            currentRoom.dice_thresholds = response.data.dice_thresholds;
+        if (response.data.dice_animation)
+            currentRoom.dice_animation = response.data.dice_animation;
+        window.TrpgBgm?.setRoom(currentRoom);
+        // 房规变化会改变房间级沉浸开关，重新拉取生效状态（不重置当前画面）。
+        window.TrpgImmersive?.refreshState?.();
+        updateRoomDetail(currentRoom);
+        void defaultRoomCharacterSheet()?.reloadSkillBases?.();
+        bootstrap.Modal.getInstance(document.getElementById("roomHouseRulesModal"))?.hide();
+        showNotification("房规已保存", "success");
+    }
+    catch (error) {
+        showNotification(`保存房规失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+function canStartRoomScenario(room) {
+    if (isElevatedUser())
+        return true;
+    const userId = String(window.currentUser?.user_id || "");
+    if (String(room.creator_id ?? room.owner_id ?? "") === userId)
+        return true;
+    const member = activeRoomMembers(room).find((item) => String(item.user_id) === userId);
+    return member?.room_role === "owner" || member?.room_role === "admin";
+}
+function updateStartScenarioButton(room) {
+    const button = document.getElementById("startScenario");
+    if (!button)
+        return;
+    const aiEnabled = room.ai_kp_enabled !== false;
+    const freeformRoom = room.scenario_binding === "none" || room.room_mode === "freeform";
+    button.hidden =
+        room.invisible_view === true ||
+            room.kp_control === "human_assisted" || Boolean(room.scenario_started_at) ||
+            !aiEnabled ||
+            freeformRoom ||
+            !canStartRoomScenario(room);
+    button.disabled = false;
+}
+function renderRoomCharacterBindings(room) {
+    const container = document.getElementById("roomCharacterBindings");
+    if (!container)
+        return;
+    const members = room.members || [];
+    if (members.length === 0) {
+        container.innerHTML = window.TrpgTemplates.render("room-character-empty");
+        return;
+    }
+    const canManage = canManageRoomMembers(room);
+    const toolbarHtml = canManage
+        ? window.TrpgTemplates.render("room-ai-player-toolbar", {})
+        : "";
+    container.innerHTML = window.TrpgTemplates.render("room-character-binding-table", {
+        toolbarHtml,
+        rowsHtml: members.map((member) => renderRoomMemberBindingRow(room, member)).join(""),
+    });
+    container.querySelectorAll("[data-bind-user-id]").forEach((button) => {
+        button.addEventListener("click", () => openRoomCharacterBindModal(button.dataset.bindUserId || ""));
+    });
+    container.querySelectorAll("[data-add-ai-player]").forEach((button) => {
+        button.addEventListener("click", () => openRoomCharacterBindModal("__new_ai_player__", "选择一张角色卡作为 AI 玩家。"));
+    });
+    container.querySelectorAll("[data-ai-control-user-id]").forEach((button) => {
+        button.addEventListener("click", () => void setRoomMemberAiControl(button.dataset.aiControlUserId || "", button.dataset.aiControlEnabled === "true"));
+    });
+    container.querySelectorAll("[data-ai-act-user-id]").forEach((button) => {
+        button.addEventListener("click", () => void runRoomMemberAiTurn(button.dataset.aiActUserId || "", button));
+    });
+    container.querySelectorAll("[data-takeover-ai-user-id]").forEach((button) => {
+        button.addEventListener("click", () => void takeoverRoomAiPlayer(button.dataset.takeoverAiUserId || ""));
+    });
+    container.querySelectorAll("[data-remove-user-id]").forEach((button) => {
+        button.addEventListener("click", () => void removeRoomMember(button.dataset.removeUserId || ""));
+    });
+    container.querySelectorAll("[data-promote-user-id]").forEach((button) => {
+        button.addEventListener("click", () => void promoteRoomMember(button.dataset.promoteUserId || ""));
+    });
+    container.querySelectorAll("[data-room-character-preview]").forEach((button) => {
+        button.addEventListener("click", () => previewRoomCharacter(button.dataset.roomCharacterPreview || "", button.dataset.roomUserId || ""));
+    });
+}
+// 预设卡面板的渲染序号：切房 / 连续刷新时只认最后一次请求，避免过期结果覆盖面板。
+let roomPresetAdminRenderSeq = 0;
+/**
+ * 房管「剧本预设角色卡」面板：把剧本自带的预设角色卡指派给房间内的玩家。
+ *
+ * 只有房主 / 房管且房间未归档时才出现；接口是房管专属的
+ * （`GET /api/rooms/<id>/preset-cards`，玩家视角只走 `/preset-cards/available`）。
+ * 没有预设卡（或不是房管）时整块隐藏。
+ */
+async function renderRoomPresetCards(room) {
+    const card = document.getElementById("roomPresetCardsCard");
+    const container = document.getElementById("roomPresetCardsTable");
+    if (!card || !container)
+        return;
+    const seq = ++roomPresetAdminRenderSeq;
+    const hide = () => {
+        card.hidden = true;
+        container.innerHTML = "";
+    };
+    // 先按权限收起，换房 / 降权时不会残留上一间房的面板。
+    if (!room?.id || room.invisible_view || room.archived || !canManageRoom(room)) {
+        hide();
+        return;
+    }
+    const roomId = room.id;
+    try {
+        const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(roomId)}/preset-cards`);
+        // 期间换房或又发起了一次刷新：丢弃过期结果。
+        if (seq !== roomPresetAdminRenderSeq || currentRoom?.id !== roomId)
+            return;
+        const payload = response.success ? response.data : undefined;
+        const presets = payload && Array.isArray(payload.preset_cards) ? payload.preset_cards : [];
+        if (presets.length === 0) {
+            hide();
+            return;
+        }
+        const visibleRoom = currentRoom || room;
+        container.innerHTML = window.TrpgTemplates.render("room-preset-admin-table", {
+            rowsHtml: presets.map((preset) => renderRoomPresetAdminRow(visibleRoom, preset)).join(""),
+        });
+        card.hidden = false;
+        container.querySelectorAll("[data-preset-admin-id]").forEach((row) => {
+            const presetId = row.dataset.presetAdminId || "";
+            const select = row.querySelector("[data-preset-admin-select]");
+            const sheet = presets.find(preset => preset.id === presetId)?.sheet;
+            const level = sheet?.pulp?.level || sheet?.sheet?.pulp?.level || "";
+            const mismatch = visibleRoom.ruleset_id === "coc7" && level !== (visibleRoom.pulp_level || "");
+            if (mismatch && select) {
+                select.replaceChildren(new Option("规则模式不匹配", ""));
+                select.disabled = true;
+            }
+            row.querySelectorAll("[data-preset-admin-action]").forEach((button) => {
+                // 旧团尚在使用的预设仍需可见、可解绑。
+                if (mismatch && button.dataset.presetAdminAction === "bind") {
+                    button.disabled = true;
+                    return;
+                }
+                button.addEventListener("click", () => {
+                    // 「解绑」传空 user_id；「绑定」用下拉里选中的玩家。
+                    const targetUserId = button.dataset.presetAdminAction === "unbind" ? "" : (select?.value || "");
+                    if (button.dataset.presetAdminAction !== "unbind" && !targetUserId) {
+                        showNotification("请先选择要绑定该预设卡的玩家", "error");
+                        return;
+                    }
+                    void bindRoomPresetCard(roomId, presetId, targetUserId);
+                });
+            });
+        });
+    }
+    catch (error) {
+        if (seq !== roomPresetAdminRenderSeq)
+            return;
+        // 面板只是房管工具：接口失败不打断房间详情，其余区块照常显示。
+        console.warn("加载剧本预设角色卡失败:", error);
+        hide();
+    }
+}
+function renderRoomPresetAdminRow(room, preset) {
+    const boundUserId = String(preset.bound_user_id || "");
+    const boundName = String(preset.bound_username || "");
+    return window.TrpgTemplates.render("room-preset-admin-row", {
+        presetId: preset.id || "",
+        name: preset.name || roomText("room.preset.unnamed", "未命名预设角色卡"),
+        boundText: boundUserId
+            ? (boundName || roomText("room.preset.state.someone", "其他玩家"))
+            : roomText("room.preset.unbound", "未绑定"),
+        optionsHtml: roomPresetBindOptionsHtml(room, boundUserId, boundName),
+        unbindDisabledAttr: boundUserId ? "" : "disabled",
+    });
+}
+/** 指派下拉：活跃真人成员；已绑定但已离房的玩家也留一项，避免面板显示成「未指派」。 */
+function roomPresetBindOptionsHtml(room, boundUserId, boundName) {
+    const option = (value, text) => `<option value="${escapeRoomHtml(value)}"${value === boundUserId ? " selected" : ""}>${escapeRoomHtml(text)}</option>`;
+    const options = [option("", roomText("room.preset.unassigned", "未指派"))];
+    const selfId = String(window.currentUser?.user_id || "");
+    const listedIds = new Set();
+    activeRoomMembers(room)
+        .filter((member) => member.is_ai_player !== true && String(member.user_id || ""))
+        .forEach((member) => {
+        const userId = String(member.user_id || "");
+        listedIds.add(userId);
+        const username = String(member.username || "-");
+        options.push(option(userId, userId === selfId ? `${username}（${roomText("home.members.you", "你")}）` : username));
+    });
+    if (boundUserId && !listedIds.has(boundUserId)) {
+        options.push(option(boundUserId, `${boundName || boundUserId}（${roomText("room.preset.left_room", "已离开房间")}）`));
+    }
+    return options.join("");
+}
+/** 改绑 / 解绑预设卡（`user_id` 为空串即解绑）；成功后重绘本块并刷新成员列表。 */
+async function bindRoomPresetCard(roomId, presetId, userId) {
+    try {
+        const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(roomId)}/preset-cards/${encodeURIComponent(presetId)}/bind`, { user_id: userId });
+        if (!response.success) {
+            showNotification(response.message || response.error || "更新剧本预设角色卡失败", "error");
+            return;
+        }
+        showNotification(userId ? "已指派剧本预设角色卡" : "已解绑剧本预设角色卡", "success");
+        await renderRoomPresetCards(currentRoom);
+        await refreshCurrentRoomMembers();
+    }
+    catch (error) {
+        showNotification(`更新剧本预设角色卡失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+function renderRoomMemberBindingRow(room, member) {
+    const card = member.character_card;
+    const canManage = canManageRoomMembers(room);
+    const isSelf = String(member.user_id) === String(window.currentUser?.user_id);
+    const isActive = isActiveRoomMember(member);
+    const isAiPlayer = member.is_ai_player === true;
+    const isAiControlled = member.control_mode === "ai";
+    const isOnline = member.is_online === true;
+    const canChangeCard = isActive && (isElevatedUser() || (isAiPlayer ? canManage : (isSelf || canManage)));
+    const canRemove = isActive && canManage && String(member.user_id) !== String(room.creator_id);
+    const canPromote = isActive && !isAiPlayer && canManage && String(member.user_id) !== String(room.creator_id) && member.room_role !== "admin";
+    const canToggleAi = isActive && !isAiPlayer && Boolean(card) && (isSelf || canManage);
+    // 真人主持时仅在守密人手册中手点，普通玩家和排队的自动请求均无此权限。
+    const canAct = isActive && isAiControlled && !room.archived && room.ai_kp_enabled !== false
+        && room.kp_control !== "human_assisted" && (isSelf || canManage);
+    // AI 玩家可由任意活跃真人成员接管；接管即把角色卡与运行状态转给本人。
+    const canTakeover = isActive && isAiPlayer;
+    const cardPreviewHtml = card
+        ? `<button type="button" class="btn btn-link p-0 room-character-preview" data-room-character-preview="${encodeURIComponent(JSON.stringify(card))}" data-room-user-id="${escapeRoomHtml(member.user_id)}">${escapeRoomHtml(card.name || "未命名角色卡")}</button>`
+        : "未绑定";
+    const presenceText = isAiPlayer
+        ? roomText("home.members.ai_player", "AI 玩家")
+        : isOnline ? "在线" : "离线";
+    const controlBadge = isAiPlayer
+        ? `<span class="home-room-member-ai">${escapeRoomHtml(roomText("home.members.ai_player", "AI 玩家"))}</span>`
+        : isAiControlled
+            ? `<span class="home-room-member-ai is-hosted">${escapeRoomHtml(roomText("home.members.ai_hosted", "AI 托管"))}</span>`
+            : "";
+    return window.TrpgTemplates.render("room-character-binding-row", {
+        userId: member.user_id || "",
+        username: `${member.username || "-"}（${presenceText}）`,
+        controlBadgeHtml: controlBadge,
+        rowClass: isActive ? "" : "room-member-removed",
+        cardName: card ? card.name || "未命名角色卡" : "未绑定",
+        cardPreviewHtml,
+        permission: member.permission_label || roomPermissionLabel(room, member),
+        changeButtonHtml: canChangeCard ? window.TrpgTemplates.render("room-bind-character-button", { userId: member.user_id || "" }) : "",
+        aiControlButtonHtml: canToggleAi
+            ? window.TrpgTemplates.render("room-ai-control-button", {
+                userId: member.user_id || "",
+                enabled: isAiControlled ? "true" : "false",
+                label: roomText(isAiControlled ? "room.ai_control.reclaim" : "room.ai_control.enable", isAiControlled ? "收回控制" : "AI 托管"),
+            })
+            : "",
+        aiActButtonHtml: canAct
+            ? window.TrpgTemplates.render("room-ai-act-button", { userId: member.user_id || "" })
+            : "",
+        takeoverButtonHtml: canTakeover
+            ? window.TrpgTemplates.render("room-takeover-ai-button", { userId: member.user_id || "" })
+            : "",
+        removeButtonHtml: canRemove ? window.TrpgTemplates.render("room-remove-member-button", { userId: member.user_id || "" }) : "",
+        promoteButtonHtml: canPromote ? window.TrpgTemplates.render("room-promote-member-button", { userId: member.user_id || "" }) : "",
+    });
+}
+function roomText(key, fallback, values) {
+    return window.TrpgI18n?.t(key, fallback, values) || fallback;
+}
+function renderKeeperSeats(room, members) {
+    const box = document.getElementById("kpSeats");
+    if (!box)
+        return;
+    box.replaceChildren();
+    const uid = String(window.currentUser?.user_id);
+    const me = members.find(m => String(m.user_id) === uid);
+    box.hidden = !room || !me || !!room.archived;
+    if (!room || !me || box.hidden)
+        return;
+    const requests = room.kp_requests || [];
+    const row = (text) => {
+        const line = document.createElement("div");
+        const label = document.createElement("span");
+        label.textContent = text;
+        line.append(label);
+        box.append(line);
+        return line;
+    };
+    const button = (parent, title, path, body = {}, warning = "") => {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.textContent = title;
+        parent.append(el);
+        el.onclick = async () => {
+            if (warning && !window.confirm(warning))
+                return;
+            const url = "/api/rooms/" + encodeURIComponent(room.id) + "/kp/" + path;
+            el.disabled = true;
+            try {
+                const response = path.startsWith("seats/")
+                    ? await TrpgApi.del(url) : await TrpgApi.post(url, body);
+                if (!response.success)
+                    throw Error(response.message || "操作未完成");
+                await refreshCurrentRoomMembers();
+            }
+            catch (error) {
+                showNotification(roomErrorMessage(error), "error");
+            }
+            finally {
+                el.disabled = false;
+            }
+        };
+    };
+    const human = room.kp_control === "human_assisted";
+    const head = row(human ? "守密人席位" : roomModeLabel(room));
+    const hosted = !!window.currentUser?.access;
+    if (hosted && !me.kp_seat && !me.kp_suspended) {
+        button(head, me.is_spectator ? "切换为玩家" : "切换为旁观者", "participation", { role: me.is_spectator ? "player" : "spectator" });
+    }
+    if (me.kp_seat)
+        button(head, "退出 KP", "step-down", { restore_card: !hosted }, hosted ? "退出后保留 KP 查看记录，由房主确认恢复参团。" : "退出后恢复原调查员卡。");
+    else if (requests.some(r => String(r.user_id) === uid))
+        head.append("申请中");
+    else
+        button(head, !hosted ? "我要做 KP" : room.can_manage_kp_seats ? "担任 KP" : "申请成为 KP", "claim", {}, "就任后将挂起调查员卡并留下查看记录。普通成员需等待审批。");
+    if (hosted && !me.kp_seat && me.kp_suspended)
+        head.append("等待房主恢复参团");
+    if (!hosted && !me.kp_seat && me.kp_suspended)
+        button(head, "恢复参团", "step-down", { restore_card: true });
+    for (const seat of ["primary", "assistant"]) {
+        for (const m of members.filter(item => item.kp_seat === seat)) {
+            const line = row((seat === "primary" ? "主 KP · " : "副 KP · ") + m.username);
+            if (room.can_manage_kp_seats && seat === "assistant") {
+                button(line, "移交", "transfer", { transfer_to: m.user_id }, "将主 KP 移交给 " + m.username + "？");
+            }
+            if (room.can_manage_kp_seats && (hosted || seat === "assistant")) {
+                button(line, "撤销", "seats/" + encodeURIComponent(String(m.user_id)), {}, "撤销这位 KP 的席位？");
+            }
+        }
+    }
+    if (!room.can_manage_kp_seats)
+        return;
+    if (hosted) {
+        for (const m of members.filter(item => item.kp_suspended && !item.kp_seat)) {
+            button(row(m.username + " · 看过 KP 视角"), "恢复参团", "restore/" + encodeURIComponent(String(m.user_id)));
+        }
+    }
+    for (const r of requests) {
+        const line = row(r.username + " 申请担任 KP");
+        const path = "requests/" + encodeURIComponent(String(r.user_id)) + "/";
+        if (hosted && human) {
+            button(line, "批准为副 KP", path + "approve", { seat: "assistant" });
+            button(line, "移交主 KP", path + "approve", { seat: "primary" }, "原主 KP 将转为副 KP，确认移交？");
+        }
+        else
+            button(line, hosted ? "批准为主 KP" : "批准", path + "approve");
+        button(line, "拒绝", path + "reject");
+    }
+    if (human && room.ai_kp_enabled !== false) {
+        button(box, "交还 AI 主持", "release-to-ai", {}, "解散全部真人席位并将公开对话交给 AI？");
+    }
+}
+const pulpActions = {
+    avoid_death: ["幸运避死", "花光全部幸运，恢复 1D6+1 点生命。请与 KP 商定如何在下一场景归队。"],
+    scratch: ["擦伤而已", "花费 20 点幸运，恢复 1D6 点生命，最多恢复至上限。"],
+    recover: ["幕间后恢复", "按当前幸运掷 D100，恢复 2D10+10 或 1D10+5 点。每次幕间后限一次。"],
+    retire: ["阵亡退场", "确定放弃本房的幸运避死并让英雄退场？本房会保留其记录，按房规归档写回。退场后不能在本房再选此卡。"],
+};
+async function confirmPulpAction(room, cardId, action) {
+    const [title, message] = pulpActions[action];
+    const revision = room.pulp_revision ?? 0;
+    await runRoomAction("pulp-" + room.id, "pulp-" + action, async () => {
+        const ok = await window.TrpgDialog?.confirm({ title, message, confirmText: "确认结算" });
+        if (!ok || currentRoom?.id !== room.id)
+            return;
+        try {
+            const result = await TrpgApi.post("/api/rooms/" + encodeURIComponent(room.id) + "/rules/pulp", { card_id: cardId, action, revision });
+            if (result.success && result.data) {
+                const { reason, hp, luck } = result.data;
+                showNotification(reason + " · 生命 " + hp + " · 幸运 " + luck, "success");
+            }
+            else
+                showNotification(result.message || "幸运结算未完成", "error");
+        }
+        catch (error) {
+            showNotification("请核对当前幸运与生命，再决定是否重试。" + roomErrorMessage(error), "error");
+        }
+        await refreshCurrentRoomMembers();
+        if (action === "retire" && currentRoom?.id === room.id && !currentRoom.members?.find(m => String(m.user_id) === String(window.currentUser?.user_id))?.character_card?.id) {
+            openRoomCharacterBindModal(String(window.currentUser?.user_id));
+        }
+    });
+}
+/** 房间内玩家主动发起的英雄检定。普通检定留待确认，SAN 在掷前确定最高支出。 */
+function mountHeroChecks(panel, room, card, state, luck) {
+    const pending = state.pulp_check;
+    const last = state.pulp_history?.[0];
+    const details = document.createElement("details");
+    details.className = "room-hero-checks";
+    const summary = document.createElement("summary");
+    summary.textContent = pending ? "确认检定结果" : "英雄检定";
+    const showLast = last && ["settle", "check", "sanity"].includes(last.action);
+    details.open = Boolean(pending);
+    details.append(summary);
+    panel.append(details);
+    function line(text) {
+        const row = document.createElement("div");
+        row.textContent = text;
+        details.append(row);
+        return row;
+    }
+    function select(id, label, choices) {
+        const el = document.createElement("select");
+        el.id = id;
+        el.className = "form-select form-select-sm";
+        el.setAttribute("aria-label", label);
+        for (const [value, title] of choices)
+            el.add(new Option(title, value));
+        details.append(el);
+        return el;
+    }
+    function input(id, label, value, max) {
+        const el = document.createElement("input");
+        el.id = id;
+        el.className = "form-control form-control-sm";
+        el.setAttribute("aria-label", label);
+        el.value = value;
+        if (max !== undefined) {
+            el.type = "number";
+            el.min = "0";
+            el.max = String(max);
+        }
+        details.append(el);
+        return el;
+    }
+    function button(id, label, perform) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = id;
+        btn.className = "btn btn-sm btn-outline-secondary";
+        btn.textContent = label;
+        btn.addEventListener("click", perform);
+        details.append(btn);
+        return btn;
+    }
+    function send(id, payload, confirmMessage) {
+        const revision = room.pulp_revision ?? 0;
+        void runRoomAction("pulp-" + room.id, id, async () => {
+            if (confirmMessage && !await window.TrpgDialog?.confirm({
+                title: "英雄检定", message: confirmMessage, confirmText: "确认结算",
+            }))
+                return;
+            if (currentRoom?.id !== room.id)
+                return;
+            try {
+                const response = await TrpgApi.post("/api/rooms/" + encodeURIComponent(room.id) + "/rules/pulp", { card_id: card.id, revision, ...payload });
+                if (response.success && response.data)
+                    showNotification(response.data.reason, "success");
+                else
+                    showNotification(response.message || "未完成检定", "warning");
+            }
+            catch (error) {
+                showNotification(roomErrorMessage(error), "error");
+            }
+            if (currentRoom?.id === room.id)
+                await refreshCurrentRoomMembers();
+        });
+    }
+    if (pending) {
+        line(pending.summary);
+        const max = Math.max(0, Math.min(luck, pending.roll - 1));
+        const cost = input("heroLuckCost", "调整骰点花费的幸运", String(Math.min(max, Math.max(0, pending.roll - pending.target))), max);
+        const preview = line("");
+        const pay = button("heroPay", "花幸运改点", () => {
+            const amount = cost.valueAsNumber;
+            if (!Number.isInteger(amount) || amount < 1 || amount > max)
+                return;
+            send("heroPay", { action: "settle", spend: amount }, "花费 " + amount + " 幸运，将骰点从 " + pending.roll + " 调整为 " + (pending.roll - amount)
+                + "。改点后本次不打成长标记。");
+        });
+        const update = () => {
+            const n = cost.valueAsNumber;
+            pay.disabled = !Number.isInteger(n) || n < 1 || n > max;
+            preview.textContent = pay.disabled ? "最多可花 " + max + " 幸运，也可保留原骰。" :
+                "花费 " + n + " 幸运 · 骰点 " + pending.roll + " → " + (pending.roll - n)
+                    + " · 剩余 " + (luck - n);
+        };
+        cost.addEventListener("input", update);
+        update();
+        button("heroKeep", "保留原骰", () => send("heroKeep", { action: "settle", spend: 0 }));
+        return;
+    }
+    const attributes = ["力量", "体质", "体型", "敏捷", "外貌", "智力", "意志", "教育"];
+    const keys = ["STR", "CON", "SIZ", "DEX", "APP", "INT", "POW", "EDU"];
+    const choices = keys.map((key, i) => [key, attributes[i] + " · " + (card.attributes?.[key] ?? "—")]);
+    for (const skill of card.skills || []) {
+        if (skill.name && skill.value > 0)
+            choices.push([skill.name, skill.name + " · " + skill.value]);
+    }
+    const lore = card.pulp?.lore;
+    if (lore)
+        choices.push(["学识·" + lore.name, lore.name + " · " + lore.value]);
+    const skill = select("heroCheckName", "技能或属性", choices);
+    const difficulty = select("heroDifficulty", "难度", [["regular", "常规"], ["hard", "困难"], ["extreme", "极限"]]);
+    const approach = select("heroApproach", "场景天赋", []);
+    const refreshApproach = () => {
+        approach.replaceChildren(new Option("普通检定", ""));
+        const traits = card.pulp?.talents || [];
+        const label = skill.value;
+        const talent = label === "恐吓" ? "凶神恶煞" : label === "潜行" ? "遁入暗影" :
+            ["操作重型机械", "重型机械", "机械维修", "机械修理", "电气维修", "电气修理"].includes(label) ? "能工巧匠" : "";
+        if (talent && traits.includes(talent)) {
+            approach.add(new Option(talent + " · 奖励骰", "bonus"));
+            if (difficulty.value !== "regular")
+                approach.add(new Option(talent + " · 降一级", "ease"));
+            approach.value = "bonus";
+        }
+        if (traits.includes("昏暗视觉") && ["侦查", "侦察"].includes(label) && difficulty.value !== "regular")
+            approach.add(new Option("昏暗视觉 · 夜间降一级", "night"));
+        if (traits.includes("伪装大师") && /^(乔装|伪装|表演|技艺[（(]表演[）)]|艺术和手艺（表演）|艺术\/手艺（表演）)$/.test(label))
+            approach.add(new Option("伪装大师 · 10 幸运换奖励骰", "disguise"));
+        approach.hidden = approach.options.length === 1;
+    };
+    skill.addEventListener("change", refreshApproach);
+    difficulty.addEventListener("change", refreshApproach);
+    refreshApproach();
+    button("heroRoll", "掷骰并查看结果", () => send("heroRoll", {
+        action: "check", name: skill.value, difficulty: difficulty.value, approach: approach.value,
+    }, approach.value === "disguise" ? "本次检定使用伪装大师，掷骰即花费 10 幸运。" : undefined));
+    if ((state.current_san ?? card.currentSan ?? 0) <= 0) {
+        line("理智已归零，无法进行理智检定。");
+        if (showLast)
+            line("上次 · " + last.reason);
+        return;
+    }
+    line("理智损失 · 成功 / 失败").classList.add("hero-sanity-label");
+    const loss = input("heroLoss", "成功和失败时的理智损失", "0/1D6");
+    loss.maxLength = 40;
+    const policies = [["none", "不花幸运"]];
+    if (luck >= 2)
+        policies.push(["halve", "失败减半 · 双倍费用"]);
+    if (luck > 0 && card.pulp?.talents.includes("百折不挠"))
+        policies.push(["resilient", "百折不挠 · 等额抵消"]);
+    if (luck >= 2 && card.pulp?.talents.includes("百折不挠"))
+        policies.push(["combined", "失败减半后等额抵消"]);
+    if (card.pulp?.talents.includes("坚定不移"))
+        policies.push(["steadfast", "坚定不移 · 人类创伤"]);
+    const mode = select("heroProtection", "理智保护", policies);
+    const label = line("");
+    const limit = input("heroBudget", "幸运支出上限", "0", luck);
+    const sync = () => {
+        limit.hidden = label.hidden = mode.value === "none" || mode.value === "steadfast";
+        limit.min = ["halve", "combined"].includes(mode.value) ? "2" : mode.value === "resilient" ? "1" : "0";
+        limit.value = "0";
+        label.textContent = "幸运支出上限（" + limit.min + " 至 " + luck + "）";
+    };
+    mode.addEventListener("change", sync);
+    sync();
+    button("heroSanity", "理智检定", () => {
+        const budget = limit.valueAsNumber;
+        if (!Number.isInteger(budget) || budget > luck || budget < Number(limit.min)) {
+            showNotification("幸运支出上限请填写 " + limit.min + " 至 " + luck + " 之间的整数。", "warning");
+            return;
+        }
+        const note = mode.value === "halve" ? "失败时费用为损失的两倍。超过上限时不花费，承担原损失。" :
+            mode.value === "steadfast" ? "请确认 KP 判定为攻击人类、目睹惨烈创伤或尸体。本次免除理智损失。" :
+                mode.value === "combined" ? "失败先付双倍费用减半，余额等额抵消。若减半费用超过上限，或检定成功，则仅使用百折不挠等额抵消。" :
+                    mode.value === "resilient" ? "按 1 比 1 抵消理智损失，最多花到上限。" : "本次不花幸运。";
+        send("heroSanity", { action: "sanity", expression: loss.value, mode: mode.value, limit: budget }, "理智损失 " + loss.value + "。幸运支出上限 " + budget + "。" + note);
+    });
+    if (showLast)
+        line("上次 · " + last.reason);
+}
+function mountPulpActions(container, room, me) {
+    const level = room.pulp_level;
+    if (!level || me?.character_card_paused)
+        return;
+    const panel = document.createElement("section");
+    panel.className = "room-pulp-panel";
+    panel.setAttribute("aria-label", "通俗玩法");
+    const label = document.createElement("strong");
+    label.textContent = roomPulpNames[level];
+    panel.append(label);
+    container.prepend(panel);
+    const card = me?.character_card;
+    const state = me?.character_state;
+    if (!card?.id || card.pulp?.level !== level || me?.kp_seat || me?.kp_suspended || me?.is_spectator || !state)
+        return;
+    const cardId = card.id;
+    const hp = state.current_hp ?? card.currentHp ?? 0;
+    const max = state.max_hp ?? card.maxHp ?? 0;
+    const luck = card.attributes?.LUC ?? 0;
+    const fatal = state.dead || state.dying;
+    const stats = document.createElement("span");
+    stats.textContent = "生命 " + hp + "/" + max + "　幸运 " + luck + "　理智 " + (state.current_san ?? card.currentSan ?? "—");
+    panel.append(stats);
+    const mana = document.createElement("span");
+    mana.textContent = "魔法 " + (state.current_mp ?? card.currentMp ?? "—") + "/" + (state.max_mp ?? card.maxMp ?? "—");
+    if (card.pulp.companion)
+        mana.textContent += "　伙伴 " + card.pulp.companion;
+    panel.append(mana);
+    if (room.archived || room.interlude?.active)
+        return;
+    function add(action, enabled, hint) {
+        const button = document.createElement("button");
+        button.id = "pulp-" + action;
+        button.className = "btn btn-sm btn-outline-secondary";
+        button.type = "button";
+        button.textContent = pulpActions[action][0] + " · " + hint;
+        button.title = pulpActions[action][1];
+        button.disabled = !enabled;
+        button.addEventListener("click", () => void confirmPulpAction(room, cardId, action));
+        panel.append(button);
+    }
+    if (fatal && level !== "low") {
+        add("avoid_death", luck >= 30, luck >= 30 ? "耗尽幸运" : "需 30 幸运");
+    }
+    else if (!fatal && hp > 0 && hp < max) {
+        add("scratch", luck >= 20, "20 幸运");
+    }
+    if (state.dead && !me.pulp_battle && !cardId.startsWith("preset_"))
+        add("retire", true, "更换英雄");
+    if (me.pulp_recovery_ready && !me.pulp_battle && !fatal && hp > 0 && luck < 99)
+        add("recover", true, "掷骰");
+    const ready = !fatal && hp > 0 && !state.unconscious;
+    if (ready && !me.pulp_battle)
+        mountHeroChecks(panel, room, card, state, luck);
+    if (me.pulp_battle || (ready && !state.pulp_check))
+        mountHeroActions(panel, room, me, card, state, luck);
+}
+// 战斗轮可能在玩家未打开房间详情时改变伤势，重读该房间的最新角色快照。
+window.addEventListener("trpg:combat-changed", (event) => {
+    const combat = event.detail?.state;
+    if (currentRoom?.pulp_level && (!combat?.room_id || combat.room_id === currentRoom.id)) {
+        void refreshCurrentRoomMembers();
+    }
+});
+// 面板事件使用独立的版本快照。其他人上线或结算不应清空本人输入中的表单。
+const heroPanels = new WeakMap();
+function renderRoomMemberList(room) {
+    const container = document.getElementById("roomMemberList");
+    if (!container)
+        return;
+    const emptyHtml = `<p class="home-room-members-empty">${escapeRoomHtml(roomText("home.members.empty", "加入房间后这里会显示房间成员。"))}</p>`;
+    const visibleRoom = room && room.invisible_view !== true ? room : null;
+    const members = visibleRoom ? activeRoomMembers(visibleRoom) : [];
+    renderKeeperSeats(visibleRoom, members);
+    renderTeamPicker(visibleRoom, members.filter(m => !m.kp_seat && !m.is_spectator && !m.kp_suspended));
+    if (!visibleRoom || members.length === 0) {
+        container.innerHTML = emptyHtml;
+        window.dispatchEvent(new CustomEvent("trpg:room-members-rendered", { detail: { room } }));
+        return;
+    }
+    // 无卡玩家单独归入「观战」，与有卡调查员分组显示，避免混在在线/离线列表里。
+    const cardedMembers = members.filter(m => !m.kp_seat && !m.is_spectator && !m.kp_suspended && m.character_card?.name);
+    const carded = new Set(cardedMembers);
+    const spectatorMembers = members.filter(m => !m.kp_seat && !carded.has(m));
+    const groups = [
+        {
+            key: "home.members.group.online",
+            fallback: "在线 {count}",
+            members: cardedMembers.filter((member) => member.is_online === true),
+        },
+        {
+            key: "home.members.group.offline",
+            fallback: "离线 {count}",
+            members: cardedMembers.filter((member) => member.is_online !== true),
+        },
+        {
+            key: "home.members.group.spectator",
+            fallback: "观战 {count}",
+            members: spectatorMembers,
+        },
+    ];
+    const groupsHtml = groups
+        .filter((group) => group.members.length > 0)
+        .map((group) => window.TrpgTemplates.render("room-member-group", {
+        title: roomText(group.key, group.fallback, { count: group.members.length }),
+        itemsHtml: group.members.map((member) => renderRoomMemberListItem(visibleRoom, member)).join(""),
+    }))
+        .join("");
+    const me = members.find(m => String(m.user_id) === String(window.currentUser?.user_id));
+    const panel = container.querySelector(":scope > .room-pulp-panel");
+    const saved = panel && heroPanels.get(panel);
+    const key = visibleRoom.pulp_level && JSON.stringify([
+        visibleRoom.id, visibleRoom.pulp_level, visibleRoom.archived, visibleRoom.interlude?.active,
+        me?.user_id, me?.character_card_paused, me?.kp_seat, me?.kp_suspended, me?.is_spectator, me?.control_mode,
+        me?.character_card, me?.character_state, me?.pulp_recovery_ready, me?.pulp_battle,
+    ]);
+    if (panel && saved && key && saved.key === key) {
+        saved.snapshot.pulp_revision = visibleRoom.pulp_revision ?? 0;
+        while (panel.nextSibling)
+            panel.nextSibling.remove();
+        container.insertAdjacentHTML("beforeend", groupsHtml);
+    }
+    else {
+        container.innerHTML = groupsHtml;
+        if (key) {
+            const snapshot = { ...visibleRoom };
+            mountPulpActions(container, snapshot, me);
+            const mounted = container.querySelector(":scope > .room-pulp-panel");
+            if (mounted)
+                heroPanels.set(mounted, { key, snapshot });
+        }
+    }
+    window.dispatchEvent(new CustomEvent("trpg:room-members-rendered", { detail: { room } }));
+}
+function renderRoomMemberListItem(room, member) {
+    const isAiPlayer = member.is_ai_player === true;
+    const isAiHosted = member.control_mode === "ai" && !isAiPlayer;
+    const isOnline = member.is_online === true;
+    const isSelf = String(member.user_id) === String(window.currentUser?.user_id);
+    const hasCard = Boolean(member.character_card?.name);
+    const selfBadgeHtml = isSelf
+        ? `<span class="home-room-member-self">${escapeRoomHtml(roomText("home.members.you", "你"))}</span>`
+        : "";
+    const roleKind = AuthModule.memberRoleKind(room, member);
+    const roleLabel = member.permission_label || roomPermissionLabel(room, member);
+    const roleBadgeHtml = `<span class="home-room-member-role is-${roleKind}">${escapeRoomHtml(roleLabel)}</span>`;
+    const controlBadgeHtml = isAiPlayer
+        ? `<span class="home-room-member-ai">${escapeRoomHtml(roomText("home.members.ai_player", "AI 玩家"))}</span>`
+        : isAiHosted
+            ? `<span class="home-room-member-ai is-hosted">${escapeRoomHtml(roomText("home.members.ai_hosted", "AI 托管"))}</span>`
+            : "";
+    const presenceClass = isAiPlayer ? "is-ai" : isOnline ? "is-online" : "is-offline";
+    const presenceTitle = isAiPlayer
+        ? roomText("home.members.ai_player", "AI 玩家")
+        : roomText(isOnline ? "home.members.online" : "home.members.offline", isOnline ? "在线" : "离线");
+    return window.TrpgTemplates.render("room-member-item", {
+        userId: String(member.user_id || ""),
+        selfClass: isSelf ? " is-self" : "",
+        roleClass: roleKind === "member" ? "" : ` is-${roleKind}`,
+        avatar: TrpgAvatar.resolveAvatarSrc(member.username || "", member.avatar),
+        presenceClass,
+        presenceTitle,
+        username: (member.username || "-") + (member.has_seen_kp_view ? " · 曾看过 KP 视角" : ""),
+        roleBadgeHtml,
+        controlBadgeHtml,
+        selfBadgeHtml,
+        cardClass: hasCard ? "" : " is-spectator",
+        cardName: hasCard
+            ? [member.character_card?.name, member.team_name].filter(Boolean).join(" · ")
+            : roomText("home.members.spectator", "观战"),
+    });
+}
+function canManageRoomMembers(room) {
+    if (isElevatedUser())
+        return true;
+    const currentMember = activeRoomMembers(room).find((member) => String(member.user_id) === String(window.currentUser?.user_id));
+    return currentMember?.room_role === "owner" || currentMember?.room_role === "admin" || String(room.creator_id) === String(window.currentUser?.user_id);
+}
+function roomPermissionLabel(room, member) {
+    let label = "\u6210\u5458";
+    if (["ADMIN", "OWNER"].includes(member.role || ""))
+        label = "\u7ba1\u7406\u5458";
+    else if (String(member.user_id) === String(room.creator_id) || member.room_role === "owner")
+        label = "\u623f\u4e3b";
+    else if (member.room_role === "admin")
+        label = "\u7ba1\u7406\u5458";
+    return isActiveRoomMember(member) ? label : `${label}\uff08\u5df2\u79fb\u9664\uff09`;
+}
+function openRoomCharacterBindModal(userId, message = "\u8bf7\u9009\u62e9\u8981\u7ed1\u5b9a\u5230\u8be5\u73a9\u5bb6\u7684\u89d2\u8272\u5361\u3002") {
+    // 房内补绑 / 换卡都按当前房间规则集列卡，旁观进入的玩家也能选到正确规则集的卡。
+    populateCharacterSelect("roomBindCharacterSelect", currentRoom?.ruleset_id || roomEntryRulesetId);
+    const targetInput = document.getElementById("roomBindTargetUserId");
+    if (targetInput)
+        targetInput.value = userId;
+    setText("roomCharacterBindMessage", currentRoom?.pulp_level
+        ? "仅列出" + roomPulpNames[currentRoom.pulp_level] + "英雄卡。若列表为空，请先创建同档英雄。"
+        : message);
+    // 剧本预设角色卡只在自己给自己换卡时出现：房管替别人换卡走房间管理的预设卡面板，
+    // AI 玩家（__new_ai_player__）没有账号，也不吃预设卡。
+    const selfId = String(window.currentUser?.user_id || "");
+    resetRoomBindPresetCards(Boolean(selfId) && userId === selfId);
+    const modalElement = document.getElementById("roomCharacterBindModal");
+    if (modalElement)
+        bootstrap.Modal.getOrCreateInstance(modalElement).show();
+}
+async function confirmRoomCharacterBinding() {
+    if (!currentRoom?.id)
+        return;
+    const userId = roomInputValue("roomBindTargetUserId") || String(window.currentUser?.user_id || "");
+    return runRoomAction(`bind-character:${currentRoom.id}:${userId}`, "confirmRoomCharacterBind", async () => {
+        await confirmRoomCharacterBindingUnlocked(userId);
+    });
+}
+async function confirmRoomCharacterBindingUnlocked(userId) {
+    if (!currentRoom?.id)
+        return;
+    // 预设卡与自己的角色卡二选一：选了预设卡就只提交 preset_card_id。
+    // 预设卡没有本地卡面，数值只写房间副本，房规上限由后端在绑定时把关。
+    if (roomBindSelectedPresetId) {
+        const presetCardId = roomBindSelectedPresetId;
+        roomBindSelectedPresetId = "";
+        const bound = await bindSelfPresetCard(currentRoom.id, presetCardId);
+        if (!bound)
+            return;
+        showNotification("已使用剧本预设角色卡", "success");
+        bootstrap.Modal.getInstance(document.getElementById("roomCharacterBindModal"))?.hide();
+        return;
+    }
+    const selectedCard = getSelectedCharacterCardSnapshot("roomBindCharacterSelect", currentRoom?.ruleset_id || roomEntryRulesetId);
+    if (!selectedCard) {
+        showNotification("请选择要绑定的角色卡", "error");
+        return;
+    }
+    // 超出房规上限时提示；用户取消则中止本次绑定，可先调整角色卡。
+    const characterCard = await enforceSkillBaseLimits(selectedCard, roomSkillBaseOverrides(currentRoom), "该角色卡的基础值超过本房间规则上限。");
+    if (!characterCard) {
+        showNotification("已取消绑定：角色卡基础值超过房间规则上限", "info");
+        return;
+    }
+    if (userId === "__new_ai_player__") {
+        const created = await TrpgApi.post(`/api/rooms/${currentRoom.id}/ai-players`, {
+            character_card: characterCard,
+        });
+        if (!created.success || !created.data) {
+            showNotification(created.message || created.error || "添加 AI 玩家失败", "error");
+            return;
+        }
+        bootstrap.Modal.getInstance(document.getElementById("roomCharacterBindModal"))?.hide();
+        await enterRoom(created.data);
+        return;
+    }
+    const response = await TrpgApi.put(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/character?message_limit=50`, {
+        character_card: characterCard,
+    });
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "绑定角色卡失败", "error");
+        return;
+    }
+    if (String(userId) === String(window.currentUser?.user_id)) {
+        syncRoomCharacterSelection(currentRoom.id, characterCard);
+    }
+    bootstrap.Modal.getInstance(document.getElementById("roomCharacterBindModal"))?.hide();
+    await enterRoom(response.data);
+}
+async function setRoomMemberAiControl(userId, enabled) {
+    if (!currentRoom?.id || !userId)
+        return;
+    const response = await TrpgApi.put(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/ai-control`, { enabled });
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "切换 AI 托管失败", "error");
+        return;
+    }
+    await enterRoom(response.data);
+}
+async function runRoomMemberAiTurn(userId, button) {
+    if (!currentRoom?.id || !userId)
+        return;
+    const originalHtml = button?.innerHTML;
+    if (button) {
+        button.disabled = true;
+        button.textContent = "AI 行动中…";
+    }
+    try {
+        const response = await TrpgApi.post(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/ai-act`, {});
+        if (!response.success) {
+            showNotification(response.message || response.error || "AI 行动失败", "error");
+        }
+    }
+    finally {
+        if (button) {
+            button.disabled = false;
+            if (originalHtml !== undefined)
+                button.innerHTML = originalHtml;
+        }
+    }
+}
+async function takeoverRoomAiPlayer(userId) {
+    const roomId = currentRoom?.id;
+    if (!roomId || !userId)
+        return;
+    const send = (replace) => TrpgApi.post(`/api/rooms/${roomId}/ai-players/${encodeURIComponent(userId)}/takeover`, { replace });
+    let response = await send(false);
+    if (!response.success && response.error === "character_already_bound") {
+        const confirmed = await window.TrpgDialog?.confirm?.({
+            title: "接管 AI 玩家",
+            message: "你已绑定角色卡，接管后会替换当前角色。确认继续？",
+            confirmText: "接管",
+        });
+        if (!confirmed)
+            return;
+        response = await send(true);
+    }
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "接管 AI 玩家失败", "error");
+        return;
+    }
+    await enterRoom(response.data);
+}
+async function removeRoomMember(userId) {
+    if (!currentRoom?.id || !userId)
+        return;
+    const response = await TrpgApi.del(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}`);
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "删除玩家失败", "error");
+        return;
+    }
+    await enterRoom(response.data);
+}
+async function promoteRoomMember(userId) {
+    if (!currentRoom?.id || !userId)
+        return;
+    const response = await TrpgApi.put(`/api/rooms/${currentRoom.id}/members/${encodeURIComponent(userId)}/role`, { room_role: "admin" });
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || "提权失败", "error");
+        return;
+    }
+    await enterRoom(response.data);
+}
+async function recordCharacterChange(payload) {
+    const roomName = String(payload.roomName || payload.roomId || "");
+    const username = String(payload.username || "");
+    const type = payload.type === "san" ? "san" : "damage";
+    const value = typeof payload.value === "number" ? payload.value : Number(payload.value || 1);
+    const reason = String(payload.reason || "未知");
+    if (!roomName) {
+        showNotification("请指定房间名", "error");
+        return null;
+    }
+    if (!username) {
+        showNotification("请填写用户名", "error");
+        return null;
+    }
+    const data = await TrpgApi.post(`/api/rooms/by-name/${encodeURIComponent(roomName)}/character-records`, {
+        username,
+        type,
+        value,
+        reason,
+    });
+    if (!data.success) {
+        showNotification(data.message || data.error || "记录失败", "error");
+        return null;
+    }
+    setText("recordToolResult", "记录已保存");
+    if (currentRoom?.name === roomName && currentRoom.id)
+        await openRoomDetail(currentRoom.id);
+    return data.data || null;
+}
+function updateHomeRoomMeta() {
+    const scenario = document.getElementById("homeRoomScenario");
+    if (!scenario)
+        return;
+    const inRoom = Boolean(currentRoom) && currentRoom?.invisible_view !== true;
+    scenario.hidden = !inRoom;
+    setText("saveStatusScenario", currentRoom?.scenario_title || "-");
+}
+async function deleteCurrentRoom() {
+    if (!currentRoom)
+        return;
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: "删除房间",
+        message: "确定要删除这个房间吗？此操作不可恢复。",
+        confirmText: "删除",
+        danger: true,
+    });
+    if (!confirmed)
+        return;
+    const deletingRoomId = currentRoom.id;
+    roomDeletionInFlight.add(String(deletingRoomId));
+    try {
+        const data = await TrpgApi.del(`/api/rooms/${deletingRoomId}`);
+        if (!data.success) {
+            showNotification(`删除房间失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        // 删除房间要按「离开房间」的完整路径收尾：清空房间态、派发 room-changed、
+        // 销毁地图舞台与插件、关闭房内面板，再丢弃该房间的舞台/滚动缓存。
+        TrpgCookies.remove(getLastRoomStorageKey());
+        window.clearChatMessages?.();
+        if (currentRoom && String(currentRoom.id) === String(deletingRoomId)) {
+            clearCurrentRoom();
+        }
+        else
+            void loadRoomsList("changed");
+        window.TrpgWorkspace?.forgetRoom?.(String(deletingRoomId));
+        showNotification("房间已删除", "success");
+    }
+    catch (error) {
+        showNotification(`删除房间失败: ${roomErrorMessage(error)}`, "error");
+    }
+    finally {
+        roomDeletionInFlight.delete(String(deletingRoomId));
+    }
+}
+async function leaveCurrentRoom() {
+    if (!currentRoom?.id || currentRoom.invisible_view === true)
+        return;
+    const roomId = currentRoom.id;
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: roomText("room.leave.title", "退出房间"),
+        message: roomText("room.leave.confirm", "确定要退出当前房间吗？退出后角色卡会立即释放，可在其它房间使用。"),
+        confirmText: roomText("room.action.leave", "退出房间"),
+        danger: true,
+    });
+    if (!confirmed)
+        return;
+    const leavePath = `/api/rooms/${encodeURIComponent(roomId)}/leave`;
+    const response = await TrpgApi.post(leavePath, {});
+    if (!response.success) {
+        // 未归档改动：先说明「退出后不会生效」，玩家确认后再带 confirm_pending 重试。
+        if (response.error === "pending_changes_unarchived") {
+            const stillLeave = await window.TrpgDialog?.confirm({
+                title: roomText("room.leave.title", "退出房间"),
+                message: roomText("room.leave.pending_confirm", "本房间内的改动尚未归档，退出后不会生效。仍要退出吗？"),
+                confirmText: roomText("room.action.leave", "退出房间"),
+                danger: true,
+            });
+            if (!stillLeave)
+                return;
+            const retry = await TrpgApi.post(leavePath, { confirm_pending: true });
+            if (!retry.success) {
+                showNotification(retry.message || retry.error || roomText("room.leave.failed", "退出房间失败"), "error");
+                return;
+            }
+            finishLeaveRoom();
+            return;
+        }
+        showNotification(response.message || response.error || roomText("room.leave.failed", "退出房间失败"), "error");
+        return;
+    }
+    finishLeaveRoom();
+}
+function openRoomOwnerTransferModal() {
+    if (!currentRoom?.id || currentRoom.invisible_view === true)
+        return;
+    const selfId = String(window.currentUser?.user_id);
+    const select = document.getElementById("roomTransferOwnerSelect");
+    if (!select)
+        return;
+    const candidates = activeRoomMembers(currentRoom).filter((member) => String(member.user_id) !== selfId);
+    if (candidates.length === 0) {
+        showNotification(roomText("room.transfer.no_candidates", "房间里没有其他活跃成员可接任房主。"), "error");
+        return;
+    }
+    select.innerHTML = "";
+    candidates.forEach((member) => {
+        const option = document.createElement("option");
+        option.value = String(member.user_id);
+        option.textContent = member.username || String(member.user_id);
+        select.appendChild(option);
+    });
+    const modalElement = document.getElementById("roomTransferOwnerModal");
+    if (modalElement) {
+        bootstrap.Modal.getOrCreateInstance(modalElement).show();
+    }
+}
+async function transferCurrentRoomOwner() {
+    if (!currentRoom?.id || currentRoom.invisible_view === true)
+        return;
+    const select = document.getElementById("roomTransferOwnerSelect");
+    const targetUserId = select?.value || "";
+    if (!targetUserId)
+        return;
+    const targetName = select?.selectedOptions[0]?.textContent?.trim() || targetUserId;
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: roomText("room.transfer.title", "移交房主"),
+        message: roomText("room.transfer.confirm", "确定把房主移交给 {name} 吗？移交后你会降为普通成员，但仍留在房间。").replace("{name}", targetName),
+        confirmText: roomText("room.transfer.submit", "移交"),
+        danger: true,
+    });
+    if (!confirmed)
+        return;
+    const response = await TrpgApi.put(`/api/rooms/${encodeURIComponent(currentRoom.id)}/owner`, { user_id: targetUserId });
+    if (!response.success || !response.data) {
+        showNotification(response.message || response.error || roomText("room.transfer.failed", "移交房主失败"), "error");
+        return;
+    }
+    bootstrap.Modal.getInstance(document.getElementById("roomTransferOwnerModal"))?.hide();
+    currentRoom = response.data;
+    window.currentRoom = currentRoom;
+    updateRoomDetail(currentRoom);
+    showNotification(roomText("room.transfer.done", "房主已移交"), "success");
+}
+function finishLeaveRoom() {
+    TrpgCookies.remove(getLastRoomStorageKey());
+    window.clearChatMessages?.();
+    clearCurrentRoom();
+    showNotification(roomText("room.leave.done", "已退出房间"), "success");
+}
+function isCurrentRoomNodeView(view) {
+    return !!view && view === roomNodeView && view.roomId === currentRoom?.id
+        && !currentRoom.invisible_view && view.userId === window.currentUser?.user_id;
+}
+function clearRoomNodePreview() {
+    if (roomNodeView) {
+        ++roomNodeView.previewVersion;
+        roomNodeView.previewFilename = null;
+    }
+    document.getElementById("saveNodePreviewContent")?.replaceChildren();
+}
+function resetRoomNodes(room) {
+    clearRoomNodePreview();
+    void hideModalAndWait("saveNodePreviewModal");
+    document.getElementById("saveNodeList")?.replaceChildren();
+    roomNodeView = room?.id && !room.invisible_view && window.currentUser
+        ? { roomId: room.id, userId: window.currentUser.user_id, files: new Set(), listVersion: 0, previewVersion: 0, previewFilename: null }
+        : null;
+}
+async function loadRoomNodes() {
+    const view = roomNodeView;
+    if (!isCurrentRoomNodeView(view))
+        return;
+    const version = ++view.listVersion;
+    try {
+        const data = await TrpgApi.get(`/api/rooms/${view.roomId}/nodes`);
+        if (!isCurrentRoomNodeView(view) || version !== view.listVersion)
+            return;
+        if (data.success)
+            renderRoomNodeList(data.data?.nodes || []);
+    }
+    catch (error) {
+        if (!isCurrentRoomNodeView(view) || version !== view.listVersion)
+            return;
+        console.error("加载回档节点失败:", error);
+    }
+}
+function renderRoomNodeList(nodes) {
+    const nodeListContainer = document.getElementById("saveNodeList");
+    if (!nodeListContainer)
+        return;
+    const view = roomNodeView;
+    if (view) {
+        view.files = new Set(nodes.map((node) => node.filename));
+        if (view.previewFilename && !view.files.has(view.previewFilename)) {
+            clearRoomNodePreview();
+            void hideModalAndWait("saveNodePreviewModal");
+        }
+    }
+    if (!view || nodes.length === 0) {
+        nodeListContainer.innerHTML = window.TrpgTemplates.render("room-node-empty");
+        return;
+    }
+    nodeListContainer.innerHTML = window.TrpgTemplates.render("room-node-list", {
+        nodesHtml: nodes.map(renderRoomNodeItem).join(""),
+    });
+    nodeListContainer.querySelectorAll(".preview-node-btn").forEach((button) => {
+        button.addEventListener("click", () => void previewRoomNode(button.dataset.nodeFilename || "", view));
+    });
+    nodeListContainer.querySelectorAll(".load-node-btn").forEach((button) => {
+        button.addEventListener("click", () => void restoreRoomNode(button.dataset.nodeFilename || "", view));
+    });
+    nodeListContainer.querySelectorAll(".delete-node-btn").forEach((button) => {
+        button.addEventListener("click", () => void deleteRoomNode(button.dataset.nodeFilename || "", view));
+    });
+}
+function renderRoomNodeItem(node) {
+    return window.TrpgTemplates.render("room-node-item", {
+        filename: node.filename,
+        createdAt: node.created_at || "-",
+        messageCount: node.message_count || 0,
+        nodeLabel: node.automatic ? "自动存档" : "回档节点",
+    });
+}
+async function previewRoomNode(nodeFilename, view) {
+    if (!isCurrentRoomNodeView(view) || !nodeFilename || !view.files.has(nodeFilename))
+        return;
+    const version = ++view.previewVersion;
+    try {
+        const data = await TrpgApi.get(`/api/rooms/${view.roomId}/nodes/${encodeURIComponent(nodeFilename)}`);
+        if (!isCurrentRoomNodeView(view) || version !== view.previewVersion || !view.files.has(nodeFilename))
+            return;
+        if (!data.success || !data.data) {
+            showNotification(`预览回档节点失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        view.previewFilename = nodeFilename;
+        renderPreviewContent(data.data.messages || []);
+        const modalElement = document.getElementById("saveNodePreviewModal");
+        if (modalElement)
+            bootstrap.Modal.getOrCreateInstance(modalElement).show();
+    }
+    catch (error) {
+        if (!isCurrentRoomNodeView(view) || version !== view.previewVersion)
+            return;
+        showNotification(`预览回档节点失败: ${roomErrorMessage(error)}`, "error");
+    }
+}
+function renderPreviewContent(messages) {
+    const previewContent = document.getElementById("saveNodePreviewContent");
+    if (!previewContent)
+        return;
+    previewContent.innerHTML = window.TrpgTemplates.render("room-preview-list", {
+        messagesHtml: messages.map((message) => window.TrpgTemplates.render("room-preview-message", {
+            sender: message.sender_name || message.sender || "未知",
+            content: message.content,
+        })).join(""),
+    });
+}
+async function createRoomNode() {
+    const view = roomNodeView;
+    if (!isCurrentRoomNodeView(view)) {
+        showNotification("请先进入一个房间", "error");
+        return;
+    }
+    try {
+        const data = await TrpgApi.post(`/api/rooms/${view.roomId}/nodes`);
+        if (!isCurrentRoomNodeView(view))
+            return;
+        if (!data.success) {
+            showNotification(`创建回档节点失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        await loadRoomNodes();
+        if (isCurrentRoomNodeView(view))
+            showNotification("回档节点已创建", "success");
+    }
+    catch (error) {
+        if (!isCurrentRoomNodeView(view))
+            return;
+        showNotification(`创建回档节点失败: ${roomErrorMessage(error)}`, "error");
+    }
+}
+async function restoreRoomNode(nodeFilename, view) {
+    if (!isCurrentRoomNodeView(view) || !nodeFilename || !view.files.has(nodeFilename))
+        return;
+    try {
+        const data = await TrpgApi.post(`/api/rooms/${view.roomId}/nodes/${encodeURIComponent(nodeFilename)}/restore`);
+        if (!isCurrentRoomNodeView(view))
+            return;
+        if (!data.success || !data.data) {
+            showNotification(`回档失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        window.renderChatMessages?.(data.data.messages || []);
+        await loadRoomNodes();
+        if (isCurrentRoomNodeView(view))
+            showNotification("已回档到选定节点", "success");
+    }
+    catch (error) {
+        if (!isCurrentRoomNodeView(view))
+            return;
+        showNotification(`回档失败: ${roomErrorMessage(error)}`, "error");
+    }
+}
+async function deleteRoomNode(nodeFilename, view) {
+    if (!isCurrentRoomNodeView(view) || !nodeFilename || !view.files.has(nodeFilename))
+        return;
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: "删除回档节点",
+        message: "确定要删除这个回档节点吗？",
+        confirmText: "删除",
+        danger: true,
+    });
+    if (!confirmed || !isCurrentRoomNodeView(view) || !view.files.has(nodeFilename))
+        return;
+    try {
+        const data = await TrpgApi.del(`/api/rooms/${view.roomId}/nodes/${encodeURIComponent(nodeFilename)}`);
+        if (!isCurrentRoomNodeView(view))
+            return;
+        if (!data.success) {
+            showNotification(`删除回档节点失败: ${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        await loadRoomNodes();
+        if (isCurrentRoomNodeView(view))
+            showNotification("回档节点已删除", "success");
+    }
+    catch (error) {
+        if (!isCurrentRoomNodeView(view))
+            return;
+        showNotification(`删除回档节点失败: ${roomErrorMessage(error)}`, "error");
+    }
+}
+async function autoLoadLastRoom() {
+    const restore = prepareRoomRestore();
+    if (restore) await restore();
+}
+function prepareRoomRestore() {
+    if (!window.currentUser?.user_id)
+        return;
+    if (AuthModule.finishRegistrationLanding())
+        return () => switchMainTab("home");
+    // Defer invitation actions until all handlers are bound. Never read the previous room on this path.
+    const { token, code } = readRoomInviteFromUrl();
+    if (token || code)
+        return tryJoinRoomFromInvite;
+    // Restore only a pending turn in this tab, even without a persistent room cookie.
+    let pendingRoom = "";
+    try {
+        const user = window.currentUser.user_id;
+        const id = sessionStorage.getItem("trpg_resume_room:" + user);
+        const state = JSON.parse(sessionStorage.getItem("trpg_ai_thinking:" + user + ":" + id) || "null");
+        if (id && state?.roomId === id && Date.now() - state.startedAt < 900000)
+            pendingRoom = id;
+    }
+    catch { /* browser storage disabled */ }
+    const lastRoomId = pendingRoom || TrpgCookies.get(getLastRoomStorageKey());
+    if (!lastRoomId)
+        return;
+    const account = roomListAccountKey();
+    const initialRead = readRoomDetail(lastRoomId);
+    // Consume this response through the same membership, version and archive checks as a click.
+    // A discarded response must not produce an unhandled rejection if boot fails or the user changes.
+    initialRead.catch(() => {});
+    return () => account === roomListAccountKey() && openRoomDetail(lastRoomId, initialRead);
+}
+function clearCurrentRoom() {
+    window.roomArrival?.cancel();
+    ++roomDetailVersion;
+    resetRoomNodes();
+    if (currentRoom)
+        invalidateRoomList();
+    document.getElementById("roomRecap")?.remove();
+    renderInterludeProposal(null);
+    if (currentRoom?.id)
+        window.leaveSocketRoom?.(currentRoom.id);
+    currentRoom = null;
+    window.currentRoom = null;
+    window.dispatchEvent(new CustomEvent("trpg:room-changed", { detail: { room: null } }));
+    window.TrpgBgm?.setRoom(null);
+    window.TrpgImmersive?.setRoom(null);
+    window.TrpgDiceTable?.onRoomChanged();
+    window.TrpgCombat?.onRoomChanged();
+    window.TrpgWorldOverride?.refresh(null);
+    window.setChatReadOnly?.(false);
+    window.syncChatTargetUi?.();
+    applyInvisibleRoomView(false);
+    window.closeRoomConsole?.();
+    setText("homeRoomTitle", "未加入房间");
+    setText("homeRoomOnlineCount", "在线玩家 0/0");
+    renderRoomMemberList(null);
+    showRoomListView();
+}
+/**
+ * 服务端广播「房间已删除 / 当前成员被移出」时的统一收尾。
+ * 只有事件指向当前房间才处理，避免误清用户正在浏览的其他房间。
+ */
+function handleRoomGone(roomId, message = "房间已不可用，已返回房间列表。") {
+    const targetId = String(roomId || "").trim();
+    if (!targetId || roomDeletionInFlight.has(targetId))
+        return;
+    // 房间已经不存在：即使当前不在房间内，也要丢掉指向它的「上次房间」记录。
+    if (String(TrpgCookies.get(getLastRoomStorageKey()) || "") === targetId) {
+        TrpgCookies.remove(getLastRoomStorageKey());
+    }
+    if (!currentRoom || String(currentRoom.id) !== targetId)
+        return;
+    window.clearChatMessages?.();
+    clearCurrentRoom();
+    window.TrpgWorkspace?.forgetRoom?.(targetId);
+    showNotification(message, "info");
+}
+function previewRoomCharacter(encodedCard, userId = "") {
+    try {
+        const rawCard = JSON.parse(decodeURIComponent(encodedCard));
+        const sheet = characterSheetForCard(rawCard);
+        if (!sheet) {
+            blockMissingCharacterSheet(rawCard.rulesetId);
+            return;
+        }
+        const card = sheet.createCharacterCard?.(rawCard) || rawCard;
+        const previewHtml = sheet.renderCharacterDetail?.(card) || `<h4>${escapeRoomHtml(card.name || "未命名角色卡")}</h4>`;
+        const modalElement = document.createElement("div");
+        modalElement.className = "modal fade";
+        modalElement.innerHTML = `<div class="modal-dialog modal-xl"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">角色卡预览</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body">${previewHtml}</div></div></div>`;
+        document.body.appendChild(modalElement);
+        const instance = new bootstrap.Modal(modalElement);
+        instance.show();
+        modalElement.addEventListener("hidden.bs.modal", () => modalElement.remove());
+        // 房间内临时值标记：拉取快照与持久卡的差异后再渲染一次。
+        const roomId = String(currentRoom?.id || "");
+        if (!roomId || !userId)
+            return;
+        void loadRoomCardDiff(roomId, userId).then((diff) => {
+            if (!diff || !Object.keys(diff).length)
+                return;
+            const body = modalElement.querySelector(".modal-body");
+            if (!body)
+                return;
+            body.innerHTML = sheet.renderCharacterDetail?.(card, diff) || body.innerHTML;
+        }).catch(() => { });
+    }
+    catch {
+        showNotification("角色卡预览失败", "error");
+    }
+}
+async function loadRoomCardDiff(roomId, userId) {
+    const response = await TrpgApi.get(`/api/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(userId)}/character-diff`);
+    return response.success ? response.data?.diff || null : null;
+}
+function formatOnlineCount(online, total, aiPlayers = 0) {
+    const base = window.TrpgI18n?.t("room.status.online_players.count", `在线玩家 ${online}/${total}`, { online, total })
+        || `在线玩家 ${online}/${total}`;
+    if (aiPlayers <= 0)
+        return base;
+    const aiText = window.TrpgI18n?.t("room.status.online_players.ai", ` · AI ${aiPlayers}`, { count: aiPlayers })
+        || ` · AI ${aiPlayers}`;
+    return `${base}${aiText}`;
+}
+function formatRoomOnlineCount(room) {
+    const members = room.members || [];
+    const online = typeof room.online_count === "number"
+        ? room.online_count
+        : members.filter((member) => member.is_online === true && member.is_ai_player !== true).length;
+    const total = members.filter((member) => member.status !== "removed" && member.is_ai_player !== true).length;
+    const aiPlayers = typeof room.ai_player_count === "number"
+        ? room.ai_player_count
+        : members.filter((member) => member.is_ai_player === true && member.status !== "removed").length;
+    return formatOnlineCount(online, total, aiPlayers);
+}
+/** 房间列表在线人数实时更新：后端按真实 socket 连接状态推送，不重绘整张卡片。 */
+function updateRoomCardPresence(payload) {
+    const roomId = String(payload?.room_id || "");
+    if (!roomId)
+        return;
+    const online = Math.max(0, Number(payload.online_count) || 0);
+    const total = Math.max(0, Number(payload.member_count) || 0);
+    const aiPlayers = Math.max(0, Number(payload.ai_player_count) || 0);
+    const text = formatOnlineCount(online, total, aiPlayers);
+    if (roomListRequest)
+        pendingRoomPresence.set(roomId, text);
+    document.querySelectorAll("[data-room-online-count]").forEach((element) => {
+        if (element.dataset.roomOnlineCount === roomId)
+            element.textContent = text;
+    });
+    // 当前房间的桌面条在线人数同步刷新（成员列表由 room_members_changed 另发）。
+    if (currentRoom?.id === roomId) {
+        window.dispatchEvent(new CustomEvent("trpg:room-presence", { detail: payload }));
+    }
+}
+function escapeRoomHtml(value) {
+    return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/\"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+}
+function roomInputValue(id) {
+    return document.getElementById(id)?.value.trim() || "";
+}
+function setInput(id, value) {
+    const input = document.getElementById(id);
+    if (input)
+        input.value = value;
+}
+function setText(id, value) {
+    const element = document.getElementById(id);
+    if (!element)
+        return;
+    const fallbackKeys = {
+        homeRoomTitle: ["home.not_joined", "未加入房间"],
+        homeRoomOnlineCount: ["room.status.online_players", "在线玩家 0/0"],
+    };
+    const fallback = fallbackKeys[id];
+    const nextValue = fallback && value === fallback[1]
+        ? window.TrpgI18n?.t(fallback[0], value) || value
+        : value;
+    if (fallback)
+        element.removeAttribute("data-i18n");
+    element.textContent = nextValue;
+}
+async function runRoomAction(actionKey, buttonId, action) {
+    if (roomActionLocks.has(actionKey))
+        return;
+    roomActionLocks.add(actionKey);
+    setRoomButtonBusy(buttonId, true);
+    try {
+        await action();
+    }
+    finally {
+        roomActionLocks.delete(actionKey);
+        setRoomButtonBusy(buttonId, false);
+    }
+}
+function setRoomButtonBusy(buttonId, busy) {
+    const button = document.getElementById(buttonId);
+    if (!button)
+        return;
+    button.disabled = busy;
+    button.dataset.busy = busy ? "true" : "false";
+}
+function setDisplay(id, value) {
+    const element = document.getElementById(id);
+    if (element)
+        element.style.display = value;
+}
+function roomErrorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+}
+/** 房间可见性：默认私人（仅房间码可加入），公开房间展示给所有玩家。 */
+function roomVisibility(room) {
+    return room.visibility === "public" ? "public" : "private";
+}
+function roomVisibilityLabel(room) {
+    return roomVisibility(room) === "public" ? "公开" : "私人";
+}
+function roomVisibilityBadge(room) {
+    if (roomVisibility(room) !== "public")
+        return "";
+    return `<span class="badge bg-info text-dark">公开房间</span>`;
+}
+function roomModeLabel(room) {
+    if (room.kp_control === "human_assisted")
+        return room.ai_kp_enabled === false ? "真人 KP · 纯手动" : "真人 KP · AI 辅助";
+    if (room.room_mode === "freeform")
+        return "AI 自由叙事";
+    if (room.room_mode === "manual" || room.ai_kp_enabled === false)
+        return "无 AI 主持";
+    return "AI 主持剧本";
+}
+function roomModeBadgeClass(room) {
+    if (room.kp_control === "human_assisted")
+        return room.ai_kp_enabled === false ? "bg-secondary" : "bg-primary";
+    if (room.room_mode === "freeform")
+        return "bg-success";
+    if (room.room_mode === "manual" || room.ai_kp_enabled === false)
+        return "bg-secondary";
+    return "bg-primary";
+}
+function roomModeDescription(room) {
+    if (room.kp_control === "human_assisted")
+        return room.ai_kp_enabled === false
+            ? "真人 KP · 纯手动，AI 参谋、记账建议与沉浸音画已关闭。"
+            : "真人 KP · AI 辅助，可用 AI 参谋与记账建议，聊天不会自动呼叫 AI。";
+    const freeform = room.scenario_binding === "none" || room.room_mode === "freeform";
+    const manual = room.ai_kp_enabled === false || room.room_mode === "manual";
+    if (manual) {
+        return "无 AI 主持：AI 叙事、配乐、配图、语音与导演全部关闭；玩家自行叙事、掷骰与使用房间工具";
+    }
+    if (freeform) {
+        return "AI 自由叙事（无剧本）：AI 以沙盒方式自由叙事，剧本工具与叙事图谱关闭；世界意志可直接拍定既定事实";
+    }
+    return "AI 主持剧本：AI 主持剧本叙事，剧本开场、世界意志与剧本级配图缓存可用";
+}
+function roomModeBadge(room) {
+    // 旧房间没有 room_mode 时后端已按 scripted 推断，这里统一按推断结果展示，避免信息缺失。
+    const tone = roomModeBadgeClass(room).slice(3);
+    const cls = `bg-${tone}-subtle text-${tone}-emphasis border border-${tone}-subtle`;
+    return `<span class="badge ${cls}">${escapeRoomHtml(roomModeLabel(room))}</span>`;
+}
+async function writeClipboardText(text) {
+    if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+    }
+    // 兼容不支持异步剪贴板 API 的环境
+    const helper = document.createElement("textarea");
+    helper.value = text;
+    helper.style.position = "fixed";
+    helper.style.opacity = "0";
+    document.body.appendChild(helper);
+    helper.select();
+    document.execCommand("copy");
+    helper.remove();
+}
+async function copyRoomCodeToClipboard(code) {
+    const value = String(code || "").trim();
+    if (!value || value === "-") {
+        showNotification("暂无可复制的房间码", "error");
+        return;
+    }
+    try {
+        await writeClipboardText(value);
+        showNotification(`房间码已复制：${value}`, "success");
+    }
+    catch {
+        showNotification("复制房间码失败，请手动复制", "error");
+    }
+}
+/** 解析生成邀请链接/二维码时使用的对外基础地址：优先管理员配置，否则回退到访问者当前 origin。 */
+function resolveShareBaseUrl() {
+    const configured = typeof getShareBaseUrl === "function" ? getShareBaseUrl().trim() : "";
+    const base = configured || window.location.origin;
+    return base.replace(/\/+$/, "");
+}
+/** 用可轮换的邀请令牌拼出邀请链接（?invite=<token>）。 */
+function buildRoomInviteUrl(token) {
+    const normalized = String(token || "").trim();
+    return `${resolveShareBaseUrl()}/?invite=${encodeURIComponent(normalized)}`;
+}
+/** 获取当前房间的邀请令牌（无则后端惰性生成），并返回是否允许刷新。 */
+function loadInviteQr() {
+    return loadVeilFeature("invite", () => typeof window.TrpgQr?.renderSvg === "function", "二维码加载失败，可复制邀请链接或重新打开。");
+}
+async function fetchRoomInviteToken() {
+    if (!currentRoom) {
+        throw new Error("请先进入一个房间");
+    }
+    const owner = roomListAccountKey();
+    const room = currentRoom;
+    const [response] = await Promise.all([
+        TrpgApi.get(`/api/rooms/${encodeURIComponent(currentRoom.id)}/invite-token`),
+        ensureNetworkConfig(),
+    ]);
+    if (owner !== roomListAccountKey() || room.id !== currentRoom?.id)
+        return null;
+    const token = String(response?.data?.invite_token || "").trim();
+    if (!response?.success || !token) {
+        throw new Error(response?.message || response?.error || "未能获取邀请链接");
+    }
+    displayInvitePolicy(response.data?.policy);
+    return { token, canRotate: response.data?.can_rotate !== false };
+}
+/** 刷新弹窗内的邀请链接与二维码；不具备刷新权限时隐藏刷新按钮。 */
+function renderRoomInviteModal(link, canRotate) {
+    const input = document.getElementById("roomInviteLinkInput");
+    if (input)
+        input.value = link;
+    const container = document.getElementById("roomQrCodeContainer");
+    if (container) {
+        const roomId = currentRoom?.id, owner = roomListAccountKey();
+        const current = () => roomId === currentRoom?.id && owner === roomListAccountKey() && currentRoomInviteLink() === link;
+        container.textContent = "正在生成二维码…";
+        loadInviteQr().then(() => {
+            if (current()) container.innerHTML = window.TrpgQr.renderSvg(link, { cellSize: 5, margin: 20, alt: "房间邀请二维码" });
+        }).catch(() => {
+            if (current()) container.textContent = "二维码加载失败，可复制邀请链接或重新打开。";
+        });
+    }
+    setDisplay("roomInviteRotateBtn", canRotate ? "" : "none");
+}
+/** 打开「邀请玩家」弹窗：展示邀请链接与二维码（链接即为可轮换的邀请令牌）。 */
+async function openRoomInviteModal() {
+    const input = document.getElementById("roomInviteLinkInput");
+    if (input)
+        input.value = "";
+    setText("roomQrCodeContainer", "正在加载…");
+    setText("inviteStatus", "");
+    const modalElement = document.getElementById("roomQrModal");
+    if (modalElement && typeof bootstrap !== "undefined") {
+        bootstrap.Modal.getOrCreateInstance(modalElement).show();
+    }
+    try {
+        const invite = await fetchRoomInviteToken();
+        if (invite) renderRoomInviteModal(buildRoomInviteUrl(invite.token), invite.canRotate);
+    }
+    catch (error) {
+        showNotification(roomErrorMessage(error), "error");
+    }
+}
+function displayInvitePolicy(policy) {
+    document.getElementById("inviteSettings")?.toggleAttribute("hidden", !policy || !window.currentUser?.access);
+    const toggle = document.querySelector("#inviteNumberEnabled");
+    if (toggle)
+        toggle.checked = Boolean(policy?.number);
+    const password = document.querySelector("#invitePassword");
+    if (password) {
+        password.value = "";
+        password.hidden = !policy?.number;
+    }
+    setText("inviteNumberStatus", policy?.number ? policy.number + (policy.protected ? " · 有密码" : " · 免密") : "");
+    const line = document.getElementById("inviteStatus");
+    if (!line)
+        return;
+    const end = policy?.expires ? new Date(policy.expires * 1000) : null;
+    const remaining = policy?.limit ? Math.max(0, policy.limit - (policy.used || 0)) : null;
+    const until = end ? (end.getTime() <= Date.now() ? "已过期" : end.toLocaleString("zh-CN") + " 到期") : "长期有效";
+    line.textContent = until + " · " + (remaining === null ? "人数不限" : "剩余 " + remaining + " / " + policy?.limit + " 人");
+    const copy = document.getElementById("roomInviteCopyBtn");
+    if (copy)
+        copy.disabled = remaining === 0 || (!!end && end.getTime() <= Date.now());
+}
+function currentRoomInviteLink() {
+    const input = document.getElementById("roomInviteLinkInput");
+    return input ? input.value.trim() : "";
+}
+async function copyRoomInviteLink() {
+    const link = currentRoomInviteLink();
+    if (!link) {
+        showNotification("邀请链接尚未就绪", "error");
+        return;
+    }
+    try {
+        await writeClipboardText(link);
+        showNotification("邀请链接已复制，发给队友即可直接进入房间", "success");
+    }
+    catch {
+        showNotification("复制邀请链接失败，请手动复制", "error");
+    }
+}
+/** 刷新邀请令牌：生成新链接并让此前分享出去的旧链接立即失效。 */
+async function rotateRoomInviteToken() {
+    if (!currentRoom)
+        return;
+    const roomId = currentRoom.id, owner = roomListAccountKey();
+    const valid = () => currentRoom?.id === roomId && roomListAccountKey() === owner;
+    const limit = document.getElementById("inviteLimit").valueAsNumber;
+    const days = Number(document.getElementById("inviteDays").value);
+    if (!Number.isInteger(limit) || limit < 0 || limit > 1000) {
+        showNotification("人数请填 0 到 1000 的整数", "error");
+        return;
+    }
+    const enableNumber = Boolean(document.querySelector("#inviteNumberEnabled")?.checked);
+    const password = enableNumber ? document.querySelector("#invitePassword")?.value.trim() || "" : "";
+    if (password && password.length < 4) {
+        showNotification("房间密码至少 4 个字符，或留空。", "error");
+        return;
+    }
+    const confirmed = await window.TrpgDialog?.confirm({
+        title: "刷新邀请链接",
+        message: "旧链接和旧房间号会立即失效。" + (enableNumber ? (password ? "新房间号需要密码。" : "新房间号无需密码。") : "将关闭房间号加入。"),
+        confirmText: "刷新",
+        danger: true,
+    });
+    if (!confirmed || !valid())
+        return;
+    try {
+        const response = await TrpgApi.post(`/api/rooms/${encodeURIComponent(currentRoom.id)}/invite-token`, { days, limit, enable_number: enableNumber, room_password: password });
+        const token = String(response?.data?.invite_token || "").trim();
+        if (!response?.success || !token) {
+            throw new Error(response?.message || response?.error || "刷新失败，请稍后重试");
+        }
+        if (!valid()) return;
+        displayInvitePolicy(response.data?.policy);
+        renderRoomInviteModal(buildRoomInviteUrl(token), true);
+        showNotification("邀请链接已刷新，旧链接已失效", "success");
+    }
+    catch (error) {
+        showNotification(`刷新邀请链接失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+/** 读取 URL 中的邀请参数：优先可轮换令牌 ?invite=，其次兼容固定房间码 ?join=。 */
+function readRoomInviteFromUrl() {
+    try {
+        const params = new URLSearchParams(window.location.search);
+        return {
+            token: (params.get("invite") || "").trim(),
+            code: (params.get("join") || "").trim().toUpperCase(),
+        };
+    }
+    catch {
+        return { token: "", code: "" };
+    }
+}
+/** 消费邀请链接中的 ?invite= / ?join= 参数，避免刷新或登录后重复触发。 */
+function stripRoomInviteFromUrl() {
+    try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("join");
+        url.searchParams.delete("invite");
+        window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+    catch {
+        // 忽略 URL 解析异常
+    }
+}
+/** 通过邀请令牌加入房间（链接失效时后端返回 404）。 */
+async function joinRoomByInviteToken(token) {
+    if (window.currentUser?.access) {
+        const result = await TrpgApi.post("/api/rooms/join?message_limit=50", { invite_token: token });
+        if (result.success && result.data) {
+            await enterRoom(result.data);
+            void loadRoomsList("changed");
+        }
+        else
+            showNotification(result.message || "邀请已失效，请联系房主", "error");
+        return;
+    }
+    const lookup = await TrpgApi.get("/api/rooms/lookup?invite_token=" + encodeURIComponent(token));
+    if (!lookup.success || !lookup.data) {
+        showNotification(lookup.message || "邀请已失效，请联系房主", "error");
+        return;
+    }
+    const roomEntrySelection = await promptRoomEntryCharacterSelection("join", lookup.data.id, {}, {
+        allowCardless: lookup.data.ai_kp_enabled === false,
+        rulesetId: lookup.data.ruleset_id || "", pulpLevel: lookup.data.pulp_level,
+    });
+    if (!roomEntrySelection)
+        return;
+    if (roomEntrySelection.createCharacter || roomEntrySelection.action === "create")
+        return;
+    if (roomEntrySelection.action === "invisible") {
+        showNotification("邀请链接不支持隐身进入，请改用房间码", "error");
+        return;
+    }
+    try {
+        const data = await TrpgApi.post("/api/rooms/join?message_limit=50", {
+            invite_token: token,
+            character_card: roomEntrySelection.characterCard,
+        });
+        if (!data.success || !data.data) {
+            showNotification(`加入房间失败：${data.message || data.error || "未知错误"}`, "error");
+            return;
+        }
+        await enterRoom(data.data);
+        void loadRoomsList("changed");
+        showNotification("已通过邀请链接加入房间", "success");
+    }
+    catch (error) {
+        showNotification(`加入房间失败：${roomErrorMessage(error)}`, "error");
+    }
+}
+/**
+ * 处理通过邀请链接进入的场景（优先 ?invite=令牌，兼容 ?join=房间码）。
+ * 未登录时不消费参数，等登录后由 autoLoadLastRoom 再次处理。返回是否命中邀请。
+ */
+async function tryJoinRoomFromInvite() {
+    const { token, code } = readRoomInviteFromUrl();
+    if (!token && !code)
+        return false;
+    if (!window.currentUser?.user_id)
+        return false;
+    stripRoomInviteFromUrl();
+    window.switchMainTab?.("save");
+    if (token) {
+        await runRoomAction("join-room", "joinRoom", async () => {
+            await joinRoomByInviteToken(token);
+        });
+    }
+    else {
+        setInput("roomCodeInput", code);
+        await runRoomAction("join-room", "joinRoom", async () => {
+            await joinRoomByCodeUnlocked();
+        });
+    }
+    return true;
+}
+window.initRoomManagement = initRoomManagement;
+window.openCreateRoomWithScenario = async (scenarioId) => {
+    window.switchMainTab?.("save");
+    await openCreateRoomModal(scenarioId);
+};
+window.autoLoadLastRoom = autoLoadLastRoom;
+window.clearCurrentRoom = clearCurrentRoom;
+window.handleRoomGone = handleRoomGone;
+window.recordCharacterChange = recordCharacterChange;

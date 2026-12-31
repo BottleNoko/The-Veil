@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "id": "veil-map",
+  "name": "地图插件",
+  "version": "0.2.5",
+  "description": "调查地图跟随玩家位置，显示建筑、室内地点及各自目击的 NPC。保留手动探索、棋子拖拽与战斗地图。",
+  "author": "The Veil",
+  "api_version": 1,
+  "requires": {
+    "plugins": {
+      "dnd5e": ">=0.1.0"
+    }
+  },
+  "code": {
+    "entry": "entry.py"
+  },
+  "capabilities": {
+    "http_blueprints": {
+      "module": "entry.py",
+      "blueprints": [
+        "bp"
+      ]
+    },
+    "agent_tools": {
+      "module": "entry.py",
+      "tools": [
+        "veil-map.move_token",
+        "veil-map.get_position",
+        "veil-map.inspect_area",
+        "veil-map.preview_move"
+      ]
+    },
+    "ui": {
+      "api_version": 1,
+      "slots": [
+        {
+          "id": "veil-map-stage",
+          "slot": "room.stage.primary",
+          "title_i18n": "map.title",
+          "rulesets": [
+            "dnd5e",
+            "coc7"
+          ],
+          "requires": [],
+          "priority": 100,
+          "layout": {
+            "desktop": "fill"
+          },
+          "permissions": [
+            "room.read",
+            "token.read",
+            "token.move",
+            "token.move.dm"
+          ],
+          "mount": "mountMap"
+        }
+      ]
+    },
+    "frontend_assets": [
+      {
+        "path": "ui/lighting.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/journey.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/map.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/map.css",
+        "type": "style"
+      }
+    ]
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "id": "dnd5e-vtt",
+  "name": "D&D 5e · 2024 战桌",
+  "version": "0.4.4",
+  "description": "战桌与《5E 不全书》速查，2024 主规则和 2014 只读对照。",
+  "author": "The Veil",
+  "api_version": 1,
+  "requires": {
+    "plugins": {
+      "dnd5e": ">=0.2.0"
+    }
+  },
+  "code": {
+    "entry": "entry.py"
+  },
+  "capabilities": {
+    "http_blueprints": {
+      "module": "entry.py",
+      "blueprints": [
+        "bp"
+      ]
+    },
+    "agent_tools": {
+      "module": "agent_tools.py",
+      "tools": [
+        "dnd5e-vtt.place_template",
+        "dnd5e-vtt.switch_scene",
+        "dnd5e-vtt.roll_broadcast",
+        "dnd5e-vtt.worldtree_recall"
+      ]
+    },
+    "ui": {
+      "api_version": 1,
+      "slots": [
+        {
+          "id": "dnd5e-vtt-rail",
+          "slot": "room.rail.right",
+          "title_i18n": "dnd5e_vtt.rail_title",
+          "rulesets": [
+            "dnd5e"
+          ],
+          "requires": [],
+          "priority": 100,
+          "layout": {
+            "desktop": "fill"
+          },
+          "permissions": [
+            "room.read"
+          ],
+          "mount": "mountRail"
+        }
+      ]
+    },
+    "frontend_assets": [
+      {
+        "path": "ui/dnd5e-combat-hud.css",
+        "type": "style"
+      },
+      {
+        "path": "ui/dnd5e-combat-fx.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/dnd5e-combat-aoe.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/dnd5e-combat-render.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/dnd5e-combat-hud.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/dnd5e-vtt.js",
+        "type": "script"
+      },
+      {
+        "path": "ui/dnd5e-vtt.css",
+        "type": "style"
+      }
+    ]
+  }
+}

@@ -1,6 +1,8 @@
 ## 帷幕 · BottleNoko 开发版存档
 
-本版维护 · **BottleNoko**　 /　 AI 协作开发 · **OpenAI Codex**
+原作者 · **[Nobook1121](https://github.com/Nobook1121/The-Veil)**（© 2026 NobookStudio）　 /　 改版与维护 · **[BottleNoko](https://github.com/BottleNoko/The-Veil)**　 /　 AI 协作开发 · **OpenAI Codex**
+
+[杭州改版源码与构建说明](editions/hangzhou/README.md) · 本分支单独维护改版增量，包含剧本导入、回房性能和战桌调整。
 
 本仓库基于 [Nobook1121/The-Veil](https://github.com/Nobook1121/The-Veil/tree/b79abda1d36a2a49a82c09257a5c1133faa68bd5) 修改。保留上游作者署名、[Apache 2.0 许可证](LICENSE)和[第三方许可说明](THIRD-PARTY-LICENSES.md)。
 

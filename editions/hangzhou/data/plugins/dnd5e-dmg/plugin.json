@@ -1,0 +1,52 @@
+{
+  "api_version": 1,
+  "author": "帷幕",
+  "capabilities": {
+    "frontend_assets": [
+      {
+        "path": "ui/dmg.css",
+        "type": "style"
+      },
+      {
+        "path": "ui/dmg.js",
+        "type": "script"
+      }
+    ],
+    "http_blueprints": {
+      "blueprints": [
+        "bp"
+      ],
+      "module": "entry.py"
+    },
+    "ui": {
+      "api_version": 1,
+      "slots": [
+        {
+          "id": "dnd5e-dmg-shell",
+          "layout": {
+            "desktop": "overlay"
+          },
+          "mount": "mount",
+          "permissions": [],
+          "priority": 86,
+          "slot": "app.shell",
+          "title_i18n": "dmg.title"
+        }
+      ]
+    }
+  },
+  "code": {
+    "entry": "entry.py"
+  },
+  "description": "D&D 5e 场景、战斗、队伍、剧本及主持速查。",
+  "id": "dnd5e-dmg",
+  "name": "地下城主指南 · DMG",
+  "requires": {
+    "plugins": {
+      "dnd5e": ">=0.2.0",
+      "veil-map": ">=0.2.0"
+    }
+  },
+  "schema_version": 1,
+  "version": "1.2.4"
+}
