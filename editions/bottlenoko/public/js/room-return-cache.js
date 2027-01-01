@@ -40,7 +40,12 @@
                 if (error) reject(new Error("设备存储不可用"));
                 else resolve(result);
             };
-            const timeout = setTimeout(() => done(true), action === "read" ? 180 : 1500);
+            // Keep the 180 ms read budget. If rendering delayed the timer, give
+            // queued IndexedDB events a turn before falling back to a full read.
+            const fail = () => done(true);
+            let timeout = action === "read"
+                ? setTimeout(() => { timeout = setTimeout(fail, 30); }, 150)
+                : setTimeout(fail, 1500);
             const req = indexedDB.open(name, 1);
             req.onupgradeneeded = () => req.result.createObjectStore("rooms", {keyPath: "id"});
             req.onerror = req.onblocked = () => done(true);

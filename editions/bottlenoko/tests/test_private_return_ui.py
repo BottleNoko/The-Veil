@@ -133,6 +133,37 @@ def test_default_reopen_disabled_storage_and_corruption(browser,site):
     assert p.evaluate("load()") and seen[-1][0] is None
 
 
+def test_reopen_after_busy_frame_uses_authorized_history(browser,site):
+    enable(browser)
+    assert browser.evaluate("load()")
+    cached(browser)
+    # Simulate a long startup render at database open. Ready storage callbacks
+    # must get a chance to run when the browser returns to its event loop.
+    browser.evaluate("""() => {
+      const open = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (...args) => {
+        indexedDB.open = open;
+        const req = open(...args);
+        req.addEventListener('success', () => {
+          const end = performance.now() + 250;
+          while (performance.now() < end) {}
+        });
+        return req;
+      };
+    }""")
+    assert browser.evaluate("load()")
+    assert len(site[2][-1][0] or "") == 54
+
+
+def test_unresponsive_storage_still_joins_online(browser,site):
+    enable(browser)
+    assert browser.evaluate("""() => {
+      indexedDB.open = () => ({});
+      return Promise.race([load(), new Promise(ok => setTimeout(() => ok(false), 1200))]);
+    }""")
+    assert site[2][-1][:2] == (None,200)
+
+
 def test_new_messages_reuse_old_authorized_text(browser,site):
     import random
     p=browser

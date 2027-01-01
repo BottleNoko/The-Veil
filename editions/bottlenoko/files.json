@@ -233,7 +233,7 @@
   },
   "dist/public/index.html": {
     "before": "c1a1fd85951676747e9a78c1ecaa93daa87ef5959eaef955bd49b2f17df143c5",
-    "after": "f3dce2acb9996ee1451c732f9d3bf0d934ec05f4ebfedf22a31366a92011bc8a"
+    "after": "a246520f085898173c5a76362d74d20701012b4b25e85a0ce5e7231405c95a0e"
   },
   "dist/public/js/api-client.js": {
     "before": "3859a554dfb6f26f770d7681dc78dd26c9a75d07a3d8195fa6845a5ff8132551",
@@ -279,9 +279,9 @@
     "before": null,
     "after": "5700f2b6153246137fba09b452baf3ff8b2ad8f9df14e646849a13495a7caea7"
   },
-  "dist/public/js/boot/rooms.fed9792903a54c4a.js": {
+  "dist/public/js/boot/rooms.f757771465bd0bd8.js": {
     "before": null,
-    "after": "fed9792903a54c4a83289cecaded1f85283f764caefec901d642bd1b67e5dc88"
+    "after": "f757771465bd0bd8bd05e646816f2f39b9225199e100789e2b462ce050210b66"
   },
   "dist/public/js/boot/shell.66e8004aa506bb02.js": {
     "before": null,
@@ -321,7 +321,7 @@
   },
   "dist/public/js/room-return-cache.js": {
     "before": null,
-    "after": "85ec7e5320477b4bfc7c7401897ba6f934b13e2ed7ac050f83e632d197c74651"
+    "after": "0240c40df61ce60427f96bd9b5ce9cb6299f5420e54c8d9f9a07165097223911"
   },
   "dist/public/js/rooms.js": {
     "before": "1efc1520bde9d22d92bc284ce5d76c6f30960a72542b5b64efda19cdac0646ad",
