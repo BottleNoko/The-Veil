@@ -22,20 +22,27 @@ async function initializeApplication() {
     initTabs();
     initSettingsTabs();
     window.VeilBoot?.stage("正在确认登录状态…");
-    const [signedIn] = await Promise.all([initAuth(), loadAndApplyConfigs()]);
+    const account = initAuth();
+    const settings = loadAndApplyConfigs();
+    const signedIn = await account;
     if (signedIn)
         window.VeilBoot?.stage("正在准备跑团大厅…");
-    // Only after the server has confirmed the account. Keep the pending read local to this boot.
+    // 登录确认后即可读取本次回房页，等站点设置生效再展示，邀请操作仍在绑定事件后执行。
     const restore = signedIn ? prepareRoomRestore() : null;
+    await settings;
     if (signedIn)
         initializePlayArea();
     else
         document.getElementById("close-auth-modal")?.addEventListener("click", initializePlayArea, { once: true });
     initSidebarToggle();
     // 聊天与导航已可用。读档、加入邀请房间仍走房间自己的加载流程。
+    const root = document.documentElement;
+    if (restore) root.setAttribute("data-veil-restore", "");
     window.VeilBoot?.finish();
-    if (restore)
-        await restore();
+    if (restore) {
+        try { await restore(); }
+        finally { root.removeAttribute("data-veil-restore"); }
+    }
     // 鉴权完成后才能判断管理员面板是否可见，深链接恢复放到最后，避免打开空白面板。
     initSettingsDeepLinks();
     dom.on(document, "hidden.bs.modal", () => {

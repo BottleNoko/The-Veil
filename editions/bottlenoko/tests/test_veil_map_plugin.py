@@ -341,6 +341,19 @@ def _set_room_scene(tmp_path, location):
 
 
 def test_scene_map_auto_binding_uses_scenario_assets(client, tmp_path):
+    from urllib.parse import parse_qs, urlsplit
+
+    def check_views(row, scene, filename):
+        # A player receives a personal projection. Only the DM receives the selected source.
+        url = urlsplit(row["map"]["background"])
+        query = parse_qs(url.query)
+        assert not url.netloc and url.path == "/api/plugins/veil-map/rooms/room1/map/vision.png"
+        assert query["scene"] == [scene] and query["viewer"] == ["u2"] and query["v"]
+        assert filename not in row["map"]["background"]
+        _login(owner, "u1")
+        assert _map(owner)["map"]["background"] == "/assets/scenarios/scn-map/assets/maps/" + filename
+        _login(owner, "u2")
+
     owner, app = client
     app.config["SCENARIOS_DIR"] = str(_write_scene_binding_scenario(tmp_path))
     _set_room_scene(tmp_path, "p1_hideout")
@@ -355,7 +368,7 @@ def test_scene_map_auto_binding_uses_scenario_assets(client, tmp_path):
     assert data["changed"] is True
     assert data["scene_binding"]["applied"] is True
     assert data["scene_binding"]["location_id"] == "p1_hideout"
-    assert data["map"]["background"] == "/assets/scenarios/scn-map/assets/maps/hideout.webp"
+    check_views(data, "p1_hideout", "hideout.webp")
     assert data["map"]["background"] != "/tmp/evil.png"
     assert data["map"]["grid_size"] == 64
     assert data["map"]["grid_offset"] == {
@@ -372,7 +385,7 @@ def test_scene_map_auto_binding_uses_scenario_assets(client, tmp_path):
     _set_room_scene(tmp_path, "p2_phandalin")
     moved = owner.post("/api/plugins/veil-map/rooms/room1/map/sync-scene").get_json()["data"]
     assert moved["changed"] is True
-    assert moved["map"]["background"] == "/assets/scenarios/scn-map/assets/maps/phandalin.webp"
+    check_views(moved, "p2_phandalin", "phandalin.webp")
     assert moved["map"]["grid_offset"] == {
         "x": int(round((-640 / 2) % 64)),
         "y": int(round((-640 / 2) % 64)),

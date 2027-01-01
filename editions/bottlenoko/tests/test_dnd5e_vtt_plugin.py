@@ -188,7 +188,7 @@ def test_plugin_loads_without_veil_map(tmp_path):
     (root / "dnd5e").mkdir()
     (root / "dnd5e" / "plugin.json").write_text(
         json.dumps(
-            {"schema_version": 1, "id": "dnd5e", "name": "dnd5e", "version": "0.1.0", "api_version": 1},
+            {"schema_version": 1, "id": "dnd5e", "name": "dnd5e", "version": "0.2.0", "api_version": 1},
             ensure_ascii=False,
         ),
         encoding="utf-8",

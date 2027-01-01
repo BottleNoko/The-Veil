@@ -94,6 +94,7 @@
     "js/qr.js"
   ],
   "rooms": [
+    "js/room-return-cache.js",
     "js/rooms.js",
     "js/roomArrival.js",
     "js/hero-actions.js",

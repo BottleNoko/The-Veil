@@ -446,10 +446,14 @@ class ScenarioModel {
         const plain = /filename="?([^";]+)"?/i.exec(disposition);
         return plain?.[1]?.trim() ?? "";
     }
-    async getImportJob(id) { const { data } = await TrpgApi.requestWithResponse(`/api/scripts/import/${encodeURIComponent(id)}`); if (!data.success || !data.data)
-        throw new Error(data.message || "任务不存在"); return data.data; }
+    async getImportJob(id, watch = false) {
+        const url = "/api/scripts/import/" + encodeURIComponent(id) + (watch ? "?view=watch" : "");
+        const { response, data } = await TrpgApi.requestWithResponse(url);
+        if (!response.ok || !data.success || !data.data) throw new Error(data.message || "任务不存在");
+        return data.data;
+    }
     async listImportJobs() {
-        const { response, data } = await TrpgApi.requestWithResponse("/api/scripts/import/jobs");
+        const { response, data } = await TrpgApi.requestWithResponse("/api/scripts/import/jobs?view=progress");
         if (!response.ok || !data.success || !data.data)
             throw new Error(data.message || data.error || "无法读取导入任务");
         return data.data;
@@ -466,9 +470,9 @@ class ScenarioModel {
         throw new Error(data.message || data.error || "放弃导入失败"); }
     async cancelImportJob(id) { const { data } = await TrpgApi.requestWithResponse(`/api/scripts/import/${encodeURIComponent(id)}/cancel`, { method: "POST" }); if (!data.success || !data.data)
         throw new Error(data.message || "取消失败"); return data.data; }
-    async publishImport(scriptId, jobId) {
+    async publishImport(scriptId, jobId, routeEdits) {
         const scope = scenarioCatalogScope();
-        const { response, data } = await TrpgApi.requestWithResponse(`/api/scripts/${scriptId}/publish`, { method: "POST", body: { jobId } });
+        const { response, data } = await TrpgApi.requestWithResponse(`/api/scripts/${scriptId}/publish`, { method: "POST", body: routeEdits ? { jobId, routeEdits } : { jobId } });
         if (!response.ok || !data.success || !data.data)
             throw new Error(data.message || data.error || "Import publish failed");
         await this.recordChange(scope, data.data.id, data.data);
@@ -477,9 +481,10 @@ class ScenarioModel {
     // 轮询导入任务直到进入终态（done/failed/cancelled/published）；
     // done 与 published（后台已自动发布）都视为成功，其余终态抛出任务自身错误。
     // 间隔 1.2 秒：超长剧本可能跑十几分钟，350ms 轮询会累积上千次请求。
-    async waitForImportJob(id, onProgress) {
-        for (;;) {
-            const job = await this.getImportJob(id);
+    async waitForImportJob(id, onProgress, active = () => true) {
+        while (active()) {
+            const job = await this.getImportJob(id, true);
+            if (!active()) break;
             onProgress?.(job);
             if (["done", "published", "failed", "cancelled"].includes(job.status)) {
                 if (job.status !== "done" && job.status !== "published")
@@ -488,6 +493,7 @@ class ScenarioModel {
             }
             await new Promise((resolve) => window.setTimeout(resolve, 1200));
         }
+        throw new DOMException("已切换账号", "AbortError");
     }
     async loadDraft() {
         const { response, data } = await TrpgApi.requestWithResponse(`${this.apiBaseUrl}/scenarios/draft`);

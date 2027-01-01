@@ -1,206 +1,358 @@
 {
+  "backend/trpg_server/agents/investigation_map.py": {
+    "before": "9d357133d492a3bdb590e44282009835a5d5a2f993b41a5d5e426cb3c9ace4e2",
+    "after": "06dfcac207c2410ade7cae200b3b6635dd37f5570eb15cf0c94dbc0b9421cee0"
+  },
   "backend/trpg_server/agents/narrative/opening.py": {
-    "after": "0ee15f9c33534c26e05e83c670247b55319aed74aa8a70a1480f653e46857f98",
-    "before": "71e8914293e699e57a9a0c7a19c7e6b10a51999a94f33e3f7b11ce8ec659b505"
+    "before": "71e8914293e699e57a9a0c7a19c7e6b10a51999a94f33e3f7b11ce8ec659b505",
+    "after": "0ee15f9c33534c26e05e83c670247b55319aed74aa8a70a1480f653e46857f98"
   },
   "backend/trpg_server/agents/narrative/repair.py": {
-    "after": "b66480525084b1a0f9951974fce3ed711ab11c9e107457570b8df68106006559",
-    "before": "b0e2fd6c8e4d866aa21d3038a24802a20bb4cd657adbb7528788414e837f7cd0"
+    "before": "b0e2fd6c8e4d866aa21d3038a24802a20bb4cd657adbb7528788414e837f7cd0",
+    "after": "b66480525084b1a0f9951974fce3ed711ab11c9e107457570b8df68106006559"
   },
   "backend/trpg_server/agents/narrative/store.py": {
-    "after": "d5680bf6cc6805812ef1a755044ce58fd90b4bb5315dce210757dcc5d20b822b",
-    "before": "65ebe74ce426780e000865e1ce166690fb11c3d06b3f93221ccf7abee755d7c8"
+    "before": "65ebe74ce426780e000865e1ce166690fb11c3d06b3f93221ccf7abee755d7c8",
+    "after": "d5680bf6cc6805812ef1a755044ce58fd90b4bb5315dce210757dcc5d20b822b"
+  },
+  "backend/trpg_server/agents/tools/combat.py": {
+    "before": "bb90f47434ce36ccfdb61eb6880ffc63ca41f153cafcb823984a8ae415eb6a9a",
+    "after": "e3e2eaec57cacfcbe4e92516252704eb8c0b39322df220e85dc27ff9d20c4e65"
+  },
+  "backend/trpg_server/agents/tools/dice.py": {
+    "before": "01b2e2b67edb84abea2640da32fcf81905b2b79f24aa21ff04e8c9fb8df78f80",
+    "after": "2d0dfe6785d1ce23360f15831663e5c5cf4dab9add1c4e13a32ce225f0d6c59d"
+  },
+  "backend/trpg_server/agents/tools/trigger.py": {
+    "before": "b2d1aa1cb0f7e39ec9384868640f6751b0ec7877fb36dfff099a07da22751539",
+    "after": "40e9453c799500cafd3c94dd7d878e6f6bded0db243d6a1e49ad5e13f1a954b0"
+  },
+  "backend/trpg_server/agents/trigger_system.py": {
+    "before": "d4b92931d2f3a030963bd167dd5bc7ae2d1717a99eaf629569a5b252521fc65c",
+    "after": "9903624320e51d8034fdec05f5d5bc89b6e6398819469754350c92d63615c2c2"
+  },
+  "backend/trpg_server/http_compression.py": {
+    "before": "ca2e938525268716abded41771d73d90ed8cd54cbe5075bfcdeb22baec6fe1d7",
+    "after": "e8832f7e82e3467df38deb86a7ca59cfb499037a79d5668b8530183fc82bb67d"
+  },
+  "backend/trpg_server/import_links.py": {
+    "before": null,
+    "after": "871fbc9b3008699a1949e0c5381accc8b4635959e779e45a4f02ba7fe236df53"
+  },
+  "backend/trpg_server/json_store.py": {
+    "before": "c740f01b620687f2d99dfad25a2180137dd317073ea86f26b59778d8777cafbb",
+    "after": "f616edb7d3c8e57b762dfe7c624c848f7d55c249b9b001dd5e51f4376b9a217a"
+  },
+  "backend/trpg_server/keeper.py": {
+    "before": "050bf367606c42028a0839e18ee1c87bdde298819816a40702e39d1d115f7d70",
+    "after": "33d3cad7d0b855554d821a42929193a9e4e15340601c234da2bff5b0817e6320"
+  },
+  "backend/trpg_server/narrative_admin.py": {
+    "before": "63cfde1578bf488536ff4f3f3cd4404e43341cacef0664f2ab91ba69b1cf9f20",
+    "after": "c7e89fca6ceef3b040f3a6485eb6f3a351569f4b5119664849d85a05c5bd2554"
+  },
+  "backend/trpg_server/props/policy.py": {
+    "before": "041402eb3488a1dd5353108af008bcb2fb56ad16b2fbf3169a3bdf1028ce74c9",
+    "after": "fc09585df00ec45c57580fc964eeb9bbb5db6b7affc2eeb1dd5cba89a63aa3c5"
+  },
+  "backend/trpg_server/responses.py": {
+    "before": "991c2d5ecad416eecac6d59d87a6874a0109c7aec09323c48baacb0eee473c1a",
+    "after": "8b928a7597a7a6186e2c5a4666d5fdedcd18a4260bbea0016e22696003f243f6"
+  },
+  "backend/trpg_server/room_ops/message_window.py": {
+    "before": null,
+    "after": "fb439fa29be207000484578d8352db33e71582a237b4b918c69ae76e11f1e84d"
+  },
+  "backend/trpg_server/room_ops/return_cache.py": {
+    "before": null,
+    "after": "ebfcfeaabf0be94e417628fc27b08af5a3b4f1a8061facf267a1dce83fbff713"
+  },
+  "backend/trpg_server/room_ops/storage.py": {
+    "before": "afd97650cbc79e4a69d6e549da0ccab43b673c39a6625957e2d9e5b767b9eeb7",
+    "after": "62d6050184dbfbf83574059976f69c127ac90c7576033b5653ff240606d36b0b"
+  },
+  "backend/trpg_server/room_ops/visibility.py": {
+    "before": "00b4b67fda1937886e2762449051c9430d84391afc0a2d07cc94c0816f77ac9d",
+    "after": "f38b1a53efeb38e3c338c16ca887438151c5b8a62f5a01fd9c7f3ba55a043081"
+  },
+  "backend/trpg_server/routes/assets.py": {
+    "before": "8ecd451cf523213705442c6bf4581bfe47f93a3f4ee95512c2b13c29afd82c6f",
+    "after": "f79384dc4959d1d303992f198c50e8049f8207bdaec112daff6a421a1c53892d"
+  },
+  "backend/trpg_server/routes/chat_helpers.py": {
+    "before": "fcbcb4c410c0deb2888831e0318428216bf866b0460e06df1eef708f79ce1d76",
+    "after": "30a3a6d5bc874e8e19b3f3e04299bfa3727f0652e5b56da24d38baaa69e7378c"
+  },
+  "backend/trpg_server/routes/config.py": {
+    "before": "df4efcb6921b7b73612c7afaa80746c9a3d8bcaeb7b66172b327768763b543de",
+    "after": "03e3a070408a57e233b2fd1ada1a1536f0a62294c9e3d7b7c400a88a5806dd35"
+  },
+  "backend/trpg_server/routes/pages.py": {
+    "before": "da606b232371bcf85960813d1757769e440bd932df1c207f3fc1db7646df8541",
+    "after": "539462249d9d5bb05b5896f603b5c15de7e5b5262dda35011456922339f76153"
+  },
+  "backend/trpg_server/routes/plugin_ui.py": {
+    "before": "6c6c2932f93de4bc8e99b693d8aff64b803c266903e129c5a046eb39a6f6d90a",
+    "after": "6d0dd5fc23832531fe8a5b8591a38e4eb2d22df93f2b763314b04026c3d0348d"
+  },
+  "backend/trpg_server/routes/rooms_lifecycle.py": {
+    "before": "ee392d4355f34ac90cd65134a6bdbef738b1e6060d17d7745460b00cbc9fa1d1",
+    "after": "4569c0ccef1c89564e6f693903256a487d5b0a71db77e71a76cad8631316baa7"
+  },
+  "backend/trpg_server/routes/rooms_messages.py": {
+    "before": "002df9329d571289130178bfd238689084491b37e3a0e083b41e610b4eccba55",
+    "after": "4486c6f7fdab9e08a9c268b23bf53750261eef6c6974bb91dd54e240b2badbcf"
   },
   "backend/trpg_server/routes/rulesets.py": {
-    "after": "7240c29bc83e0290ac8e08f57d4c42d77c5452cb55a320cc243924d50b64b3b1",
-    "before": "a62eadbfe0b8a18c8eb1e2e7fc2b1d3d9ee2e2bf58bb103f34a6cac944a262a8"
+    "before": "a62eadbfe0b8a18c8eb1e2e7fc2b1d3d9ee2e2bf58bb103f34a6cac944a262a8",
+    "after": "7240c29bc83e0290ac8e08f57d4c42d77c5452cb55a320cc243924d50b64b3b1"
   },
   "backend/trpg_server/routes/scenario_import_archives.py": {
-    "after": "04bb1e9900c18556627ad6c01ae4a939922b0bb5ee291d951e7d65632a66168a",
-    "before": "e432438d1876dcf8a0517247c1bf151f275d30e6860203207d66a5a81caf250e"
+    "before": "e432438d1876dcf8a0517247c1bf151f275d30e6860203207d66a5a81caf250e",
+    "after": "04bb1e9900c18556627ad6c01ae4a939922b0bb5ee291d951e7d65632a66168a"
   },
   "backend/trpg_server/routes/scenario_imports.py": {
-    "after": "a6a730a25607110a2a85bce790a41dd7f70ce5d2e1aa5c8f00358090621fd4ca",
-    "before": "d36bec56de88a20ee4c6616f73efd82f10543e10e90e5f9e2059d86f10b06d69"
+    "before": "d36bec56de88a20ee4c6616f73efd82f10543e10e90e5f9e2059d86f10b06d69",
+    "after": "f91ace386d7ff49ee25c82d33732e206becd6bc7ea9de53c49dd70bd8d77d572"
   },
   "backend/trpg_server/ruleset/registry.py": {
-    "after": "e761f749aba7c9350ce8d9ef98fda8eca85950273b1cde3cd5957621cd407787",
-    "before": "cf1234a6f9c3c12c3ebc9112c02baeacfb53a10bc9796b5bdf30ed87161f73c8"
+    "before": "cf1234a6f9c3c12c3ebc9112c02baeacfb53a10bc9796b5bdf30ed87161f73c8",
+    "after": "e761f749aba7c9350ce8d9ef98fda8eca85950273b1cde3cd5957621cd407787"
   },
   "backend/trpg_server/scenario_audit.py": {
-    "after": "fed1dc7082e2c4199bc631a41ca5e4a62344bcff358dea5d24bba8874cdd074c",
-    "before": null
+    "before": null,
+    "after": "39082adb0af63d56f33687495147c5966908cfec58a6c578e37cbff74a8c7fb4"
   },
   "backend/trpg_server/scenario_bundle.py": {
-    "after": "abc92efaee79b75ea52818ab4a9cb298a336acfd67e4585d08c25944780b6359",
-    "before": "8c37322b147734749179d3826d385f1fd6d59901e3c4f8e031f70935b8d88f33"
+    "before": "8c37322b147734749179d3826d385f1fd6d59901e3c4f8e031f70935b8d88f33",
+    "after": "abc92efaee79b75ea52818ab4a9cb298a336acfd67e4585d08c25944780b6359"
   },
   "backend/trpg_server/scenario_documents.py": {
-    "after": "e719e9dca9aea395ade65b01dbe8c2443549eaf3e453eb7ac5ea1396aac18226",
-    "before": "e329737d9d63a3e39a070a1c6a37d4b717a679997e83c84009c769b641f09951"
+    "before": "e329737d9d63a3e39a070a1c6a37d4b717a679997e83c84009c769b641f09951",
+    "after": "e719e9dca9aea395ade65b01dbe8c2443549eaf3e453eb7ac5ea1396aac18226"
   },
   "backend/trpg_server/scenario_import_ai.py": {
-    "after": "a4c0f05e09027720b54c7d22508d7306155204f02aca624f66cb2bf6848acb78",
-    "before": "a63352e58e43bac8afe62fce1c8f20046755e31e67de7efce51b1f16a6eda785"
+    "before": "a63352e58e43bac8afe62fce1c8f20046755e31e67de7efce51b1f16a6eda785",
+    "after": "670bcb9d36ec5c73640e35178447f2d20f282ede4561a1f7706afb1601b2f168"
   },
   "backend/trpg_server/scenario_import_checks.py": {
-    "after": "bcd1dd2f58c565bfdcac74ca2b8f24c66e07260cf2774ed1a97ca283d048882e",
-    "before": null
+    "before": null,
+    "after": "2689917506e671f0f10333b013578503c9e22247ee7dad18ed967978e5249ca0"
   },
   "backend/trpg_server/scenario_import_jobs.py": {
-    "after": "5235d57f6e83593738de3c26021f62bd66eef67285b1202f8242c257574403c1",
-    "before": "321e24662d8b7c55f0d03c80392fceced4de59902fd5be8d9b3d00b15e7b12e7"
+    "before": "321e24662d8b7c55f0d03c80392fceced4de59902fd5be8d9b3d00b15e7b12e7",
+    "after": "491a0f8aee148899ce72399dba258a59463006aa74de62091e651252091b0afa"
   },
   "backend/trpg_server/scenario_import_pipeline.py": {
-    "after": "a587e718f91acbd1f4194a260006f7c724b70e759cfaaeafc0aa1ffffea0a38e",
-    "before": "fc20ff103cd799f27ec476e57b5888c8a0ff8fb6a9b5fcc0ccd1693441ca84b9"
+    "before": "fc20ff103cd799f27ec476e57b5888c8a0ff8fb6a9b5fcc0ccd1693441ca84b9",
+    "after": "a587e718f91acbd1f4194a260006f7c724b70e759cfaaeafc0aa1ffffea0a38e"
   },
   "backend/trpg_server/scenario_import_publish.py": {
-    "after": "6ed2c8a97a4c8257f712324f02b5a5656bbe17eff1dd532700c273c3779be3bc",
-    "before": "ebf2aaea5d4d16f3fb27bcc272e16b1eccb99bb7362320b902806a1d696769c1"
+    "before": "ebf2aaea5d4d16f3fb27bcc272e16b1eccb99bb7362320b902806a1d696769c1",
+    "after": "7dcdde8d58c7b3d6e3fb4a2a1d760f0679f57ffbabcfc0f4b82ecbd0e11fcff1"
+  },
+  "backend/trpg_server/site_agent_tools/rooms.py": {
+    "before": "d4ef048f723499a45e4db91396ab2955905b1e6fce0e09fcdfc7be169cf3b059",
+    "after": "8f87e56696eca908ec29c96dec9c8edcd5a2d062c704e02177e531f252edb2f9"
   },
   "data/plugins/dnd5e-dmg/plugin.json": {
-    "after": "c837eec74a52ab96d93f19a015c1b734282c40053838101000e212603425dd87",
-    "before": "bc787fc8de03e4ff152ba54a81b658dcbc592f51cbc7d4fa9647889e34528873"
+    "before": "bc787fc8de03e4ff152ba54a81b658dcbc592f51cbc7d4fa9647889e34528873",
+    "after": "c837eec74a52ab96d93f19a015c1b734282c40053838101000e212603425dd87"
   },
   "data/plugins/dnd5e-dmg/ui/dmg.js": {
-    "after": "3ac6c38b771456b5e2a78a1cc9700c99e306cb5cfac47112c9cb3d90f6e9aa6b",
-    "before": "c03c4bee4bd8b0c427985708d8550abb91b113c9fa77077e67c58d3e0e7f9e25"
+    "before": "c03c4bee4bd8b0c427985708d8550abb91b113c9fa77077e67c58d3e0e7f9e25",
+    "after": "3ac6c38b771456b5e2a78a1cc9700c99e306cb5cfac47112c9cb3d90f6e9aa6b"
   },
   "data/plugins/dnd5e-vtt/entry.py": {
-    "after": "57e49b63d9b8a88121c67fc0f01e5118d1ae71c497fe9ea4aec6966b50130eba",
-    "before": "958fe5e32e71568d6bade6cb1f645a863154749263f194b8719affc553f2be9f"
+    "before": "958fe5e32e71568d6bade6cb1f645a863154749263f194b8719affc553f2be9f",
+    "after": "57e49b63d9b8a88121c67fc0f01e5118d1ae71c497fe9ea4aec6966b50130eba"
   },
   "data/plugins/dnd5e-vtt/plugin.json": {
-    "after": "4deb5b65ed991c1edfee11e4b5c34e10b390e33bfd8f80028ee589796eacdfb8",
-    "before": "da3d9f9a7986ed33e874dddf059d288ea413562c76bb3db7072425a9b50d165f"
+    "before": "da3d9f9a7986ed33e874dddf059d288ea413562c76bb3db7072425a9b50d165f",
+    "after": "4deb5b65ed991c1edfee11e4b5c34e10b390e33bfd8f80028ee589796eacdfb8"
   },
   "data/plugins/dnd5e-vtt/ui/dnd5e-vtt.css": {
-    "after": "bcbee6b593bbd01e41a6a02f120ddf877802f2ac4c4790c16d0795489c4a74ce",
-    "before": "0a8f4e0a669e025a1ee574408e322cb835a025c0f8032a343a49afbfb9bb37fb"
+    "before": "0a8f4e0a669e025a1ee574408e322cb835a025c0f8032a343a49afbfb9bb37fb",
+    "after": "bcbee6b593bbd01e41a6a02f120ddf877802f2ac4c4790c16d0795489c4a74ce"
   },
   "data/plugins/dnd5e-vtt/ui/dnd5e-vtt.js": {
-    "after": "d15ad8fcc857a657b2ef0d371a8508664266ee30e5509b66cb6ba85bdf900094",
-    "before": "d6302e1c79907c8d68cef1a072e0b851d60e42049f115805495ed0c2de43fc06"
+    "before": "d6302e1c79907c8d68cef1a072e0b851d60e42049f115805495ed0c2de43fc06",
+    "after": "d15ad8fcc857a657b2ef0d371a8508664266ee30e5509b66cb6ba85bdf900094"
+  },
+  "data/plugins/veil-atlas/entry.py": {
+    "before": "a144f580eb67e274d122b1843e99ff7ab75d8525ea272494f7d19264ad4e7c2a",
+    "after": "7a1abb2796dffe482dfdb760624dad09bb846bdf621cae688a65aaf6a38daefa"
+  },
+  "data/plugins/veil-atlas/plugin.json": {
+    "before": "99319e719fe55560a1182254a6e727b202782b97c30185ab30524f43380043cb",
+    "after": "8ac0e0ea9ca43cb156d873bfd2b8830aea569e9fffb385e05997cf10af33603f"
+  },
+  "data/plugins/veil-atlas/ui/atlas.css": {
+    "before": "ee85d48c07dede6d63f3c67abcea4087c729b2c4fe1b50dc73d5c3e465034e1b",
+    "after": "4a75c658c5561f70e9c03dd25180309e63f618e8c80a5f8544176acad098db17"
+  },
+  "data/plugins/veil-atlas/ui/atlas.js": {
+    "before": "7cb571cc2053c699abd8096b37e71abfb01e8cd42e4d7c09fa8752f206deb374",
+    "after": "7633113af8e76392fe4e026d360ae87fad2c8cacee9e80e39e7c25e2669ac5d7"
   },
   "data/plugins/veil-map/entry.py": {
-    "after": "7760f946cd67a67b63009008115268a25e1cb2799814ebceba29a2b55df4b100",
-    "before": "6a7ee2d30d14e192b7748668a4d5067a33f01aea62e4b3eb72018a224cee18d6"
+    "before": "6a7ee2d30d14e192b7748668a4d5067a33f01aea62e4b3eb72018a224cee18d6",
+    "after": "7760f946cd67a67b63009008115268a25e1cb2799814ebceba29a2b55df4b100"
   },
   "data/plugins/veil-map/plugin.json": {
-    "after": "fb9ac3a0c99a02266eeb37107aacf6c472ca6bd7646ed62ac54709e7400056b4",
-    "before": "336b554990d1aa5940e16d780d96d03c3ea64bb6f4e3b43e7fd1575d924dc919"
+    "before": "336b554990d1aa5940e16d780d96d03c3ea64bb6f4e3b43e7fd1575d924dc919",
+    "after": "fb9ac3a0c99a02266eeb37107aacf6c472ca6bd7646ed62ac54709e7400056b4"
   },
   "data/plugins/veil-map/ui/map.js": {
-    "after": "23a28799e771c629a69f5ec068b82323aceda0a5a71ec9dee18f60e4570b53cf",
-    "before": "ba7fe83c0b7f79ad186c51be9cbde0bbaeba10ea19e9841df04537fc9a5b8eb1"
+    "before": "ba7fe83c0b7f79ad186c51be9cbde0bbaeba10ea19e9841df04537fc9a5b8eb1",
+    "after": "23a28799e771c629a69f5ec068b82323aceda0a5a71ec9dee18f60e4570b53cf"
+  },
+  "dist/public/art/canal.06ef3daff0cfb1bd.webp": {
+    "before": null,
+    "after": "06ef3daff0cfb1bd400ac66efff4eeed89aaaa8dbd0adc50c22b57b7c005ee24"
+  },
+  "dist/public/art/harbor.e1a7247521f4c6d6.webp": {
+    "before": null,
+    "after": "e1a7247521f4c6d67443b36a2221517eb03fc4f19236aad803f73372215a56e4"
+  },
+  "dist/public/art/manor.2a10ac00f13c8bc1.webp": {
+    "before": null,
+    "after": "2a10ac00f13c8bc1d442cfdd936ee4d1db3905820550ef5ee3dacce80fe44979"
+  },
+  "dist/public/art/quay.228583ed82b7bc99.webp": {
+    "before": null,
+    "after": "228583ed82b7bc99b9aef14bed0f3a48da6c83a9cb96f10b2d56416c1ad213bb"
+  },
+  "dist/public/art/ship.c45d3f6948c44009.webp": {
+    "before": null,
+    "after": "c45d3f6948c44009eca4dc7738ea074223901c4c16c6d359aebc81d7ce95c924"
+  },
+  "dist/public/art/tower.7b68cace89d91b27.webp": {
+    "before": null,
+    "after": "7b68cace89d91b277d855d1fdc1f8f796ae3b44413409f631143035dfbd87582"
   },
   "dist/public/index.html": {
-    "after": "b023f6de6aeeeb1fdfde557a7a9d82a3181cb3acecef59f8231b7822bcb86333",
-    "before": "c1a1fd85951676747e9a78c1ecaa93daa87ef5959eaef955bd49b2f17df143c5"
+    "before": "c1a1fd85951676747e9a78c1ecaa93daa87ef5959eaef955bd49b2f17df143c5",
+    "after": "b15e8a4fe12866d19080f45334f63b2cb04d390ea64d048c4be89e43752ed148"
   },
   "dist/public/js/api-client.js": {
-    "after": "52b5ce8249f466eeed34ea807577c27892cc09c6504e15a2da0f639e39308538",
-    "before": "3859a554dfb6f26f770d7681dc78dd26c9a75d07a3d8195fa6845a5ff8132551"
+    "before": "3859a554dfb6f26f770d7681dc78dd26c9a75d07a3d8195fa6845a5ff8132551",
+    "after": "6fdf2aa5821a048d55635a651f87dd3081d0f7f00f97d86d61c939a8511bb28f"
   },
   "dist/public/js/appPlugins.js": {
-    "after": "12925d1713ff713e0bab40c3fe60f38bcf06986974bc5505f0e901c5e43b5389",
-    "before": "2f9e5766953a9ad837df6e41705a92ac50b26145a7eace360aec7c089d819101"
+    "before": "2f9e5766953a9ad837df6e41705a92ac50b26145a7eace360aec7c089d819101",
+    "after": "12925d1713ff713e0bab40c3fe60f38bcf06986974bc5505f0e901c5e43b5389"
   },
-  "dist/public/js/boot/chat.a2bf048a3257f83b.js": {
-    "after": "a2bf048a3257f83b610f2836848842c474f6d8e4fbf0db617981966bc8ba6a26",
-    "before": null
+  "dist/public/js/avatar-utils.js": {
+    "before": "7dd1dde1a588f0e80388faa60f76269137f4d25a483484431c5204d4db118ad7",
+    "after": "67334f4998f98e387f43acf41566f3aab6f635b8618fb81d88ba43d66bc12ab6"
   },
-  "dist/public/js/boot/core.a5d67102b818f37e.js": {
-    "after": "a5d67102b818f37edbf29d969d830414ac4fe95eebc00d9da7287333973cd6d7",
-    "before": null
+  "dist/public/js/boot/chat.6adbc5ac4f5e7574.js": {
+    "before": null,
+    "after": "6adbc5ac4f5e7574ac0e98482a6554514f7fb51bfaf880d9c96e6eccde4c1c6e"
+  },
+  "dist/public/js/boot/core.e21c98b2313ada5e.js": {
+    "before": null,
+    "after": "e21c98b2313ada5e9a7475cd33295215d89515c0806bafaf1be5e98b8643a437"
   },
   "dist/public/js/boot/editor.fd505f991a105b30.js": {
-    "after": "fd505f991a105b30e96693301453183604d551816bc102d8f69194b24eec7746",
-    "before": null
+    "before": null,
+    "after": "fd505f991a105b30e96693301453183604d551816bc102d8f69194b24eec7746"
   },
   "dist/public/js/boot/invite.5272a6930175b45b.js": {
-    "after": "5272a6930175b45b6cb5af0c89d1101025af539d9a5ce171f8f72dddec4e81f6",
-    "before": null
+    "before": null,
+    "after": "5272a6930175b45b6cb5af0c89d1101025af539d9a5ce171f8f72dddec4e81f6"
   },
-  "dist/public/js/boot/lobby.8ce164fd69ff2117.css": {
-    "after": "8ce164fd69ff21174e88715cbf9d811a14b554a59cf133e59a76fc0ef7a44f90",
-    "before": null
+  "dist/public/js/boot/lobby.a81453ed373cf9dd.css": {
+    "before": null,
+    "after": "a81453ed373cf9dd4ba9a2aea91ca154874240e0e8bf09d630dbc5c7dd8e98c8"
   },
-  "dist/public/js/boot/lobby.d188ba2ee19f4b36.js": {
-    "after": "d188ba2ee19f4b36b171c99630c905e2e7504baefcb2e9393273b98677e32f11",
-    "before": null
+  "dist/public/js/boot/lobby.ff3596d86f10eb10.js": {
+    "before": null,
+    "after": "ff3596d86f10eb106882418f7935f0af4f74b3f51a7b61e2992046e265e84cf0"
   },
   "dist/public/js/boot/mist.svg": {
-    "after": "ef1b40633bbd73a0cde9097d006dc72ab07b07227cc3ec3015498ff845dce2cb",
-    "before": null
+    "before": null,
+    "after": "5700f2b6153246137fba09b452baf3ff8b2ad8f9df14e646849a13495a7caea7"
   },
-  "dist/public/js/boot/rooms.97a580851fc434ce.js": {
-    "after": "97a580851fc434ce8964633d202ed060fad7c6c2575cde7e24a6658b49d47ffc",
-    "before": null
+  "dist/public/js/boot/rooms.fed9792903a54c4a.js": {
+    "before": null,
+    "after": "fed9792903a54c4a83289cecaded1f85283f764caefec901d642bd1b67e5dc88"
   },
-  "dist/public/js/boot/shell.0dcc96a170b93cff.js": {
-    "after": "0dcc96a170b93cff7fb2976c62c2e17204f0986a97cdf2c062b2bfbd0d70eef8",
-    "before": null
+  "dist/public/js/boot/shell.66e8004aa506bb02.js": {
+    "before": null,
+    "after": "66e8004aa506bb0296e487d5fb6a9eeb6aa6ff5f12ca8fc2751a87460c628224"
   },
   "dist/public/js/character-sheet.js": {
-    "after": "81028944439c9fb9b09e8fefba5707cf69db24ef31d598865b4032c0eef3fb2a",
-    "before": "02608718bbf09214e675b395209744ce7694593ffa202351310e6b8f4f4ee1c4"
+    "before": "02608718bbf09214e675b395209744ce7694593ffa202351310e6b8f4f4ee1c4",
+    "after": "de9702349cd3de6c33862d7a803515016c2e7f2d9167a8de2fc1fa29b8b90459"
   },
   "dist/public/js/chat.js": {
-    "after": "44743e7ee650651cd630b23fcb8de2c3b4177f76955dd6c6a237f411a9b09938",
-    "before": "62ab6a08fb76f016d7677c288efda01ee777cbe739ffb161f814e6b92096e5ad"
+    "before": "62ab6a08fb76f016d7677c288efda01ee777cbe739ffb161f814e6b92096e5ad",
+    "after": "97c574e2dfc7a797542803868d8806bb5bd29de035709a4ee17720b128432683"
   },
   "dist/public/js/controllers/ScenarioController.js": {
-    "after": "d976f9384e00e86a2aca9a0844990a04005e57f922d352790f0955a5b81ad1a9",
-    "before": "c86d6a821fafdea518473fdda4c3569595c74e132d37a3b0927e3c09c7316285"
+    "before": "c86d6a821fafdea518473fdda4c3569595c74e132d37a3b0927e3c09c7316285",
+    "after": "5f7e01f97e68b283ff7ce9fd86b6f8dead3ff63196b3f8f928d3f98bdedebd81"
   },
   "dist/public/js/diceTable.js": {
-    "after": "fe74e79a2d04e88b9a998346950b998a6f7c70f4a5f48f9c28b68ecaf2c986e3",
-    "before": "9056af232d799719caea99f586081cbb0595783ff082f559a6938d4f2a474222"
+    "before": "9056af232d799719caea99f586081cbb0595783ff082f559a6938d4f2a474222",
+    "after": "fe74e79a2d04e88b9a998346950b998a6f7c70f4a5f48f9c28b68ecaf2c986e3"
   },
   "dist/public/js/i18n.js": {
-    "after": "0ecb7cdfa26792389c85c2e5994ec10306e42b437aaa124e505d5f554e1c2abb",
-    "before": "4cdca56bd9038bf27a80269e11958019ee3eeba370dee58da26a2f3d737a527d"
+    "before": "4cdca56bd9038bf27a80269e11958019ee3eeba370dee58da26a2f3d737a527d",
+    "after": "5590a733b2d3a16bc0f40a9d846b73e6a0540821b8bc8f5bc664994b18ea3f25"
   },
   "dist/public/js/lazy-features.js": {
-    "after": "802ceb4e6b81b1d723188824cecf0ebed3319e03afd33eefdeca63951fb32b60",
-    "before": null
+    "before": null,
+    "after": "802ceb4e6b81b1d723188824cecf0ebed3319e03afd33eefdeca63951fb32b60"
   },
   "dist/public/js/main.js": {
-    "after": "9dbd1e91fb064e6b15881279ba1140ff8bab77c9e7e64f729bc96f90b2389098",
-    "before": "bfa86ef244e392627107cea294988bd19797979e59bc7622350b19caa56cd501"
+    "before": "bfa86ef244e392627107cea294988bd19797979e59bc7622350b19caa56cd501",
+    "after": "452b97d0451c767c191193e19dc5e808e78663485ffe3361017e6401346aa9a1"
   },
   "dist/public/js/models/ScenarioModel.js": {
-    "after": "ab555b30680a0e1ddf3656213c3ef0df2ce2dc38f0169568b9a5ce3d62503e64",
-    "before": "95bd9276ab5555b2dc193a376a511f3a25a932cfa7419bcc820a2c1342378f0f"
+    "before": "95bd9276ab5555b2dc193a376a511f3a25a932cfa7419bcc820a2c1342378f0f",
+    "after": "2309b6ce7e9b46576452d261431dca38896f48cf5d342fd692da848f4e16aea6"
+  },
+  "dist/public/js/room-return-cache.js": {
+    "before": null,
+    "after": "85ec7e5320477b4bfc7c7401897ba6f934b13e2ed7ac050f83e632d197c74651"
   },
   "dist/public/js/rooms.js": {
-    "after": "f3f30bf7ba8a5940923bedea2e93bb9636413b078de77785a009334467da7074",
-    "before": "1efc1520bde9d22d92bc284ce5d76c6f30960a72542b5b64efda19cdac0646ad"
+    "before": "1efc1520bde9d22d92bc284ce5d76c6f30960a72542b5b64efda19cdac0646ad",
+    "after": "d1479fa3702c95bc2d7c8608dbd8877463bc69c3c12d0fbea95a172c85c8e95f"
   },
   "dist/public/js/setup-wizard.js": {
-    "after": "73901c605b7ef34d4dc9531326f4d059fc412320a29211144e3cfce193fb6900",
-    "before": "ca914bea787bcab9692823246dabf7be700703e13b17a214b7a64e205ca7caad"
+    "before": "ca914bea787bcab9692823246dabf7be700703e13b17a214b7a64e205ca7caad",
+    "after": "73901c605b7ef34d4dc9531326f4d059fc412320a29211144e3cfce193fb6900"
+  },
+  "dist/public/js/themes/contract.js": {
+    "before": "8c34f0db63aa2feb030d1eeb5d2c365198aa9ebe229ac0e09938aa1c95ae6484",
+    "after": "486da5feee4ac53deed351bfa3313832ff4aa79de071dcc69f874decc2718f8d"
   },
   "dist/public/js/views/ScenarioView.js": {
-    "after": "009c0421c9faff67e3c9c95c7453e4f911bc8f9937d15769efa828e1f4625c6d",
-    "before": "7c8a26fd093e34a129b22780e5839bcb7f6de14357ed5658af076540e74000a4"
+    "before": "7c8a26fd093e34a129b22780e5839bcb7f6de14357ed5658af076540e74000a4",
+    "after": "6011a237e0fb6cfb04e3d9f41db30603bd9bd505adc84f179840396bf2592f28"
+  },
+  "dist/public/js/views/scenario-helpers.js": {
+    "before": "f2ec41f3ffc8d640aae47beb3e977edf8f1076697597417f31d4545d9896bd13",
+    "after": "471da73a6b2d1ac2d6e3c75a2c1cf1cd1a2512de693099b2391f07debec89dc6"
   },
   "dist/public/js/workspace.js": {
-    "after": "3e42b5cabc45a0c26f25ec437ce8aca1cb10b9738736323aebd5f1b73810ea87",
-    "before": "e2e3b17a90f1e9f3ee06ecb52ed99bf5e88ac5fde913a51e0e5da1368ebe6e76"
+    "before": "e2e3b17a90f1e9f3ee06ecb52ed99bf5e88ac5fde913a51e0e5da1368ebe6e76",
+    "after": "3e42b5cabc45a0c26f25ec437ce8aca1cb10b9738736323aebd5f1b73810ea87"
   },
   "dist/public/locales/en_us.json": {
-    "after": "9bdd07b200945f123723bb49c38cca094230f0f54d9c82a80158e23c7b2bf552",
-    "before": "92a4a79c5fb22a8e471390f119e8df0c916b6dcc5fe0c903db3584ca4aa65dcb"
+    "before": "92a4a79c5fb22a8e471390f119e8df0c916b6dcc5fe0c903db3584ca4aa65dcb",
+    "after": "9bdd07b200945f123723bb49c38cca094230f0f54d9c82a80158e23c7b2bf552"
   },
   "dist/public/locales/zh_cn.json": {
-    "after": "9ed77f9b714f6c4e612a8883f8e69687d949aa46eaff3dc3d4b1faeeb90ee4d6",
-    "before": "40c7dd32a0696e75c4af0c14605f4d63e6e6640aa5ef6c86c7c8ecfc8df90afc"
+    "before": "40c7dd32a0696e75c4af0c14605f4d63e6e6640aa5ef6c86c7c8ecfc8df90afc",
+    "after": "9ed77f9b714f6c4e612a8883f8e69687d949aa46eaff3dc3d4b1faeeb90ee4d6"
   },
   "dist/public/rulesets/coc7/character-sheet.js": {
-    "after": "dfb24498718bacb70b4f222273f7e064d0f00e3907aa4591b01ccbc080c07295",
-    "before": "25249ba13d2f04647698689bd580c3b71de40111045a34b6775206ab41e1b870"
+    "before": "25249ba13d2f04647698689bd580c3b71de40111045a34b6775206ab41e1b870",
+    "after": "dfb24498718bacb70b4f222273f7e064d0f00e3907aa4591b01ccbc080c07295"
   }
 }

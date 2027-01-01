@@ -49,6 +49,7 @@ def save_audit(store, job_id, parsed, bundle=None):
         if p["state"] not in ("原文", "OCR"):
             issues.append(row(p["state"], page=p["page"]))
     anchors = {}
+    references = []
     if bundle:
         for item in bundle.get("exclusions") or []:
             a,b = sorted((int(item["line_start"]), int(item["line_end"])))
@@ -61,10 +62,12 @@ def save_audit(store, job_id, parsed, bundle=None):
             a,b = m.get("start_line"),m.get("end_line")
             if not a or not b or not 0<a<=b<len(index):
                 continue
-            a,b = index[a],index[b]
+            first, a, b = a, index[a], index[b]
             used.update(range(a,b+1))
             label = m["title"]
             location = row(label, a, b)
+            if m.get("module_type")=="ending":
+                location["category"]="结局"
             sections.append(location)
             if m.get("id"):
                 anchors[m["id"]] = location
@@ -72,8 +75,15 @@ def save_audit(store, job_id, parsed, bundle=None):
                 issues.append(row("核对玩家可见范围 · "+label,a,b))
             for reason in dict.fromkeys(m.pop("_fixed", [])):
                 fixes.append(row(label+" · "+reason,a,b))
-            for reason in m.pop("_check", []):
+            for reason in dict.fromkeys(m.pop("_check", [])):
                 issues.append(row(label+" · "+reason,a,b))
+            for offset,reason in m.pop("_questions", []):
+                line = index[first+offset] if 0 <= offset < len(index)-first else a
+                issues.append(dict(row(label+" · "+reason,line,line), category="通道"))
+            for offset,target in m.pop("_references", []):
+                if 0<=offset<len(index)-first and len(references)<1000:
+                    line=index[first+offset]
+                    references.append(dict(row(label,line,line),src=m["id"],dst=target))
         gap = None
         for i in range(1,len(lines)+2):
             if i<=len(lines) and i not in used and i not in dropped and lines[i-1].strip():
@@ -82,24 +92,46 @@ def save_audit(store, job_id, parsed, bundle=None):
                 issues.append(row("未编入剧本，仍保留在原文",gap,i-1))
                 gap = None
         graph = bundle.get("narrative") or {}
+        for ref in references:
+            target = anchors.get(ref["dst"])
+            if target:
+                ref["title"] += " 提到 " + target["title"] + " · 仅作索引"
         nodes = {n["id"]:n.get("title") or n["id"] for n in graph.get("nodes") or []}
         for node in graph.get("nodes") or []:
+            ref = node.get("location") or node.get("parent")
+            parent = anchors.get(ref) if isinstance(ref,str) else None
+            if parent and node.get("id"):
+                anchors[node["id"]] = parent
             if reason:=node.pop("_check",None):
-                issues.append(row(node.get("title","")+" · "+reason))
+                issues.append(dict(parent or row(""), title=str(node.get("title",""))+" · "+str(reason)))
         for edge in graph.get("edges") or []:
             a,b = edge.get("from"),edge.get("to")
             label = str(edge.get("label") or edge.get("type") or "")
             link = row(f"{nodes.get(a,a)} → {nodes.get(b,b)} · {label}")
             if a in anchors:
                 link = dict(anchors[a], title=link["title"])
-            if a not in nodes or b not in nodes or "推定" in label:
+            evidence = edge.get("evidence")
+            quote = str(evidence.get("quote") or "").strip() if isinstance(evidence,dict) else ""
+            if quote and link["start"]:
+                for i in range(link["start"],link["end"]+1):
+                    if i not in dropped and quote in lines[i-1]:
+                        link = row(link["title"],i,i)
+                        break
+            if edge.get("type") == "relationship":
+                link["category"]="人物关系"
+            elif edge.get("type") in {"leads_to","next","adjacent","portal"}:
+                link["category"]="通道"
+            if edge.get("type") == "relationship" and not quote:
+                link["title"] += " · 人物关系待核实"
+                issues.append(link)
+            elif a not in nodes or b not in nodes or "推定" in label:
                 issues.append(link)
             else:
                 sections.append(link)
     figures = parsed.image_refs or []
     summary = dict(pages=len(pages), issues=len(issues), fixes=len(fixes), images=len(figures))
     store.save_intermediate(job_id, "source_audit", dict(pages=pages, issues=issues, sections=sections,
-                            images=figures, spans=spans, fixes=fixes, anchors=anchors))
+                            images=figures, spans=spans, fixes=fixes, anchors=anchors, references=references))
     store.update(job_id, source_summary=summary)
 
 
@@ -134,7 +166,8 @@ def review_graph(store, job_id, narrative):
             if item.code in route_codes and item.node_id in routes:
                 continue
             source = locations.get(item.node_id, dict(title="剧情关系", page=0, last=0, start=0, end=0))
-            audit["issues"].append(dict(source, title=f"{source['title']} · {item.message}"))
+            category = "结局" if "ending" in item.code else source.get("category","")
+            audit["issues"].append(dict(source, title=f"{source['title']} · {item.message}",category=category))
         store.save_intermediate(job_id, "source_audit", audit)
         store.update(job_id, source_summary=dict(pages=len(audit["pages"]), images=len(audit["images"]), fixes=len(audit.get("fixes",[])),
                                                  issues=len(audit["issues"])))

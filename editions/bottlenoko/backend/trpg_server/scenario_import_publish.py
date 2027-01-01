@@ -58,6 +58,7 @@ def publish_import_job(
     root: Path | None = None,
     username: str = "",
     user_id: Any = None,
+    reviewed=None,
 ) -> dict[str, Any]:
     """发布导入任务并返回落盘后的剧本记录；调用方负责权限校验。"""
     job_id = str(job.get("id") or "")
@@ -66,6 +67,8 @@ def publish_import_job(
     scenario["id"] = script_id
     scenario["scenario_version"] = str(job.get("target_version") or "1.0.0")
     scenario["owner_id"] = job.get("owner_id")
+    if reviewed:
+        scenario["narrative_summary"] = {**(scenario.get("narrative_summary") or {}), **reviewed[1]}
 
     root = Path(root or config.get("SCENARIOS_DIR", SCENARIOS_DIR))
     existing_public_ids = _existing_public_ids(root, exclude_id=script_id)
@@ -136,7 +139,7 @@ def publish_import_job(
         from trpg_server.agents.narrative.repair import repair_bundle
         from trpg_server.agents.narrative.store import save_bundle
 
-        narrative_data = store.load_intermediate(job_id, "narrative", {}) or {}
+        narrative_data = reviewed[0] if reviewed else store.load_intermediate(job_id, "narrative", {}) or {}
         if isinstance(narrative_data, dict) and narrative_data.get("nodes"):
             narrative = NarrativeBundle.from_dict(narrative_data)
             narrative.scenario_id = str(script_id)

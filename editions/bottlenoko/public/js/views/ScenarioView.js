@@ -1,4 +1,23 @@
 "use strict";
+// 连续切步时先移除旧弹窗再交付结果，避免淡入时快速确认被忽略。
+function scenarioImportDialog(modal, resolve, onCancel = null) {
+    document.body.appendChild(modal);
+    const dialog = new bootstrap.Modal(modal, { backdrop: "static" });
+    let result = onCancel;
+    modal.addEventListener("hidden.bs.modal", () => {
+        dialog.dispose();
+        modal.remove();
+        resolve(result);
+    }, { once: true });
+    return {
+        show: () => dialog.show(),
+        finish(value) {
+            result = value;
+            dialog.hide();
+        },
+    };
+}
+
 /**
  * 导入类型 → 隐藏文件选择框的 id 与 accept。
  *
@@ -11,12 +30,96 @@ const SCENARIO_IMPORT_FILE_INPUTS = {
     bundle: { inputId: "importScenarioFile", accept: ".zip,.json" },
     archive: { inputId: "importScenarioArchiveFile", accept: ".zip,.7z" },
 };
-function mountImportAudit(modal, job) {
+function mountRouteReview(box, model, draft, locate) {
+    if (!model?.nodes?.length) return;
+    const pane = document.createElement("details");
+    pane.className = "veil-route-review";
+    pane.innerHTML = '<summary>核对地点通道</summary>'+
+        '<p>对照地图补充通道。新增连接只给主持人看，确认发布后生效。取消审核会放弃本次修改。</p>'+
+        '<div class="veil-route-fields"><select aria-label="起点"></select><select aria-label="方向"><option value="leads_to">单向 →</option><option value="adjacent">双向 ↔</option></select>'+
+        '<select aria-label="终点"></select><button type="button" class="btn btn-secondary">补通道</button></div>'+
+        '<p role="status"></p><div class="veil-route-list"></div>';
+    box.append(pane);
+    const [from, way, to] = pane.querySelectorAll("select");
+    const list = pane.lastElementChild, tip = list.previousElementSibling;
+    const nodes = new Map(), modules = new Map();
+    for (const node of model.nodes) {
+        nodes.set(node.id,node);
+        modules.set(node.module,node.id);
+        const label = (node.page ? "第"+node.page+"页 · " : node.start ? "行"+node.start+" · " : "") + node.title;
+        if (!node.ending) from.add(new Option(label,node.id));
+        to.add(new Option(label,node.id));
+    }
+    function direction() {
+        way.options[1].disabled = !!nodes.get(to.value)?.ending;
+        if (way.options[1].disabled) way.selectedIndex=0;
+    }
+    to.selectedIndex = Math.min(to.length-1,1);
+    direction();
+    from.onchange = () => locate(nodes.get(from.value));
+    to.onchange = () => { direction(); locate(nodes.get(to.value)); };
+    draft.suggest = row => {
+        if (!modules.has(row.src) || !modules.has(row.dst)) return;
+        from.value = modules.get(row.src);
+        to.value = modules.get(row.dst);
+        direction();
+        pane.open = true;
+        tip.textContent = "这里只是原文提及。核实确有通道后再添加。";
+    };
+    const add = [], remove = new Set();
+    const entries = () => model.links.filter(([id]) => !remove.has(id)).concat(
+        add.map(([a,b,kind],index)=>[null,a,b,kind==="adjacent",false,index]));
+    function draw() {
+        list.replaceChildren();
+        for (const [id,a,b,both,visible,index] of entries()) {
+            const row = document.createElement("div");
+            const label = document.createElement("span"), edit = document.createElement("button");
+            label.textContent = (id==null?"新增 · ":visible?"公开 · ":"主持人 · ")+nodes.get(a).title+(both?" ↔ ":" → ")+nodes.get(b).title;
+            edit.type="button";
+            edit.className="btn btn-sm btn-outline-secondary";
+            edit.textContent=id==null?"撤销":"移除";
+            edit.onclick=()=>{if(id==null) add.splice(index,1);else remove.add(id);draw();};
+            row.append(label,edit);
+            list.append(row);
+        }
+        const changed=add.length+remove.size;
+        draft.routeEdits = changed ? {revision:model.revision,add,remove:[...remove]} : undefined;
+        draft.note.textContent=changed ? "待发布的通道修改 · 新增 "+add.length+" 条，移除 "+remove.size+" 条" : "";
+        tip.textContent = list.children.length+" 条通道";
+        if (changed) {
+            const undo = document.createElement("button");
+            undo.type = "button";
+            undo.textContent = "还原所有通道";
+            undo.className = "btn btn-sm btn-link";
+            undo.onclick=()=>{add.length=0;remove.clear();draw();};
+            tip.append(undo);
+        }
+    }
+    pane.querySelector("button").onclick = () => {
+        const a=from.value,b=to.value,kind=way.value;
+        if (!a || a===b) { tip.textContent="请选择不同地点。"; return; }
+        if (entries().some(([,src,dst,both]) => a===src && b===dst || (both || kind==="adjacent") && a===dst && b===src)) {
+            tip.textContent="已有相同方向的通道。";
+            return;
+        }
+        if (add.length>=500) { tip.textContent="单次最多新增 500 条。";return; }
+        add.push([a,b,kind]);
+        draw();
+        list.scrollTop=list.scrollHeight;
+    };
+    draw();
+}
+
+function mountImportAudit(modal, job, draft, revise) {
     const summary = job?.source_summary;
     if (!summary || !job.id) return;
     const panel = document.createElement("details");
-    panel.className = "border rounded p-3 mb-3";
-    panel.innerHTML = '<summary class="fw-bold"></summary><div class="mt-2" role="status"></div>';
+    panel.className = "veil-import-audit border rounded p-3 mb-3";
+    panel.innerHTML = '<summary class="fw-bold"></summary><div class="mt-2"></div>';
+    draft.note=document.createElement("p");
+    draft.note.className="veil-route-note";
+    draft.note.setAttribute("role","status");
+    modal.querySelector(".modal-footer")?.prepend(draft.note);
     modal.querySelector(".modal-body").prepend(panel);
     panel.querySelector("summary").textContent = "原文核对 · " + (summary.pages ? summary.pages+" 页 · "+summary.images+" 张插图候选 · " : "") + summary.issues+" 处待查"+(summary.fixes?" · 已处理 "+summary.fixes+" 处":"");
     if (job.stage_meta?.auto_publish_error) {
@@ -37,58 +140,107 @@ function mountImportAudit(modal, job) {
             const res = await fetch(url, {cache:"no-store"});
             const {data} = await res.json();
             if (!res.ok || !data) throw Error();
-            box.innerHTML = '<div class="small mb-2">仅导入者可核对。修改后可另存文本重新导入，本次预览不会随之改变。</div>'+
-                '<select class="form-select mb-2" aria-label="核对项目"></select>'+
-                '<div class="d-flex flex-wrap gap-2"><textarea class="form-control" aria-label="原文校订" style="flex:1 1 18rem;min-height:18rem;line-height:1.7"></textarea>'+
-                '<div style="flex:1 1 18rem;max-height:55vh;overflow:auto" hidden><img style="width:100%" alt="原始 PDF 页面"></div></div>'+
-                '<button type="button" class="btn btn-outline-secondary mt-2">另存校订文本</button>';
+            if (!modal.isConnected) return;
+            box.innerHTML = '<div class="veil-audit-nav"><input class="form-control" type="search" aria-label="筛选核对项目" placeholder="搜索标题、人物、通道或结局">'+
+                '<button type="button" class="btn btn-outline-secondary" aria-label="上一项">上一项</button><button type="button" class="btn btn-outline-secondary" aria-label="下一项">下一项</button></div>'+
+                '<select class="form-select" aria-label="核对项目"></select><p class="veil-current" role="status"></p>'+
+                '<div class="veil-compare"><textarea class="form-control" aria-label="原文校订" spellcheck="false"></textarea>'+
+                '<div hidden><img alt="原始 PDF 页面" loading="lazy"></div></div>'+
+                '<div class="veil-audit-actions"><button type="button" class="btn btn-outline-secondary">另存校订文本</button>'+
+                '<button type="button" class="btn btn-outline-secondary" disabled>还原原文</button>'+
+                '<button type="button" class="btn btn-primary" disabled>用校订稿重新导入</button></div>'+
+                '<p class="small" role="status"></p>';
             const select = box.querySelector("select"), field = box.querySelector("textarea"), image = box.querySelector("img");
+            const search=box.querySelector("input"), active=box.querySelector(".veil-current"), help=box.lastElementChild;
+            const [prev,next,save,reset,retry]=box.querySelectorAll("button");
+            const publish=modal.querySelector('[data-review-action="publish"]');
             field.value = data.text;
-            const lines = data.text.split("\n"), offsets = [0];
-            for (const line of lines) offsets.push(offsets.at(-1)+line.length+1);
-            const entries = [];
-            function group(label, rows) {
-                if (!rows.length) return;
-                const group = document.createElement("optgroup");
-                group.label = label;
+            const original=field.value, offsets=[0];
+            for (const line of original.split("\n")) offsets.push(offsets.at(-1)+line.length+1);
+            const entries=[], first=new Map();
+            (data.spans || []).forEach(([a,b],i)=>{for(let p=a;p<=b;p++) if(!first.has(p)) first.set(p,i+1);});
+            function group(label, rows=[]) {
                 for (const row of rows) {
-                    const where = row.page ? "第 "+row.page+(row.last>row.page?"–"+row.last:"")+" 页  " : "";
-                    group.append(new Option(where+row.title, String(entries.push(row)-1)));
+                    const where=row.page ? "第 "+row.page+(row.last>row.page?"–"+row.last:"")+" 页" : row.start?"行 "+row.start:"";
+                    const text=[row.category,where,row.title].filter(Boolean).join(" · ");
+                    entries.push({label,text,row,key:(label+" "+text).toLowerCase()});
                 }
-                select.append(group);
             }
             group("待核对",data.issues);
-            group("待确认通道",data.routes || []);
-            group("已自动处理",data.fixes || []);
+            group("待确认通道",data.routes);
+            group("地点交叉引用",data.references);
+            group("已自动处理",data.fixes);
             group("章节与关系",data.sections);
-            group("插图所在页",data.images.map((item,i)=>({title:"插图 "+(i+1)+" · "+item.pages.length+" 页使用",page:item.pages[0]})));
-            const first = new Map();
-            data.spans.forEach(([a,b],i)=>{for(let p=a;p<=b;p++) if(!first.has(p)) first.set(p,i+1);});
-            group("逐页浏览",data.pages.map(p=>({...p,title:p.state+" · "+p.chars+" 字"+(p.columns?" · 双栏":""),start:first.get(p.page)})));
-            select.hidden = !entries.length;
-            select.onchange = () => {
-                const row = entries[select.value];
+            group("插图所在页",(data.images || []).map((item,i)=>({title:"插图 "+(i+1)+" · "+item.pages.length+" 页使用",page:item.pages[0]})));
+            group("逐页浏览",(data.pages || []).map(p=>({...p,title:p.state+" · "+p.chars+" 字"+(p.columns?" · 双栏":""),start:first.get(p.page)})));
+            function locate(row, focus=true) {
                 if (!row) return;
                 image.parentNode.hidden = !row.page;
-                if (row.page) {
-                    image.src = url+"/page/"+row.page;
-                    image.parentNode.scrollTop = 0;
+                if (row.page && image.dataset.page !== String(row.page)) {
+                    image.src=url+"/page/"+row.page;
+                    image.dataset.page=row.page;
+                    image.parentNode.scrollTop=0;
                 }
-                const start = row.start || first.get(row.page);
-                if (start && field.value === data.text) {
-                    field.focus({preventScroll:true});
-                    field.setSelectionRange(offsets[start-1], offsets[row.end || start]-1);
-                    field.scrollTop = Math.max(0, field.scrollTop - 30);
+                const line=row.start || first.get(row.page);
+                if (line && !draft.dirty && offsets[line-1]!==undefined) {
+                    if (focus) field.focus({preventScroll:true});
+                    field.setSelectionRange(offsets[line-1],(offsets[row.end || line] ?? original.length+1)-1);
+                    if (!focus) field.scrollTop=field.scrollHeight*(line-1)/offsets.length;
                 }
+            }
+            mountRouteReview(box,data.connections,draft,row=>locate(row,false));
+            function show(focus) {
+                const pos=select.selectedIndex, item=pos<0 ? null : entries[select.value];
+                prev.disabled=pos<=0; next.disabled=pos<0 || pos+1===select.length;
+                active.textContent=item ? (pos+1)+" / "+select.length+"　"+item.text : "没有匹配的项目";
+                if (!item) {image.parentNode.hidden=true;return;}
+                locate(item.row,focus);
+                if (item.row.src && focus) draft.suggest?.(item.row);
+            }
+            function filter() {
+                const q=search.value.trim().toLowerCase(), fragment=document.createDocumentFragment();
+                let section;
+                entries.forEach(({label,text,key},i)=>{
+                    if (q && !key.includes(q)) return;
+                    if (section?.label!==label) {
+                        section=document.createElement("optgroup");
+                        section.label=label;
+                        fragment.append(section);
+                    }
+                    section.append(new Option(text,String(i)));
+                });
+                select.replaceChildren(fragment);
+                select.hidden=!select.length;
+                show(false);
+            }
+            let delay;
+            search.oninput=()=>{clearTimeout(delay); delay=setTimeout(filter,110);};
+            select.onchange=()=>show(true);
+            prev.onclick=()=>{select.selectedIndex--;show(true);};
+            next.onclick=()=>{select.selectedIndex++;show(true);};
+            field.oninput=()=>{
+                draft.dirty=field.value!==original;
+                reset.disabled=!draft.dirty;
+                retry.disabled=!draft.dirty || !field.value.trim();
+                if (publish) publish.disabled=draft.dirty;
+                help.textContent=draft.dirty ? "校订仅保留在本页。重新导入会新建任务，只带文字，需要重选图片和附件。原任务保留，选择 AI 分析可能产生费用。":
+                    "仅导入者可见。选择核对项目可定位原文，修改后可另存或重新导入。";
             };
-            box.querySelector("button").onclick = () => {
+            reset.onclick=()=>{if(window.confirm("放弃本页的文字修改并还原原文？")){field.value=original;field.oninput();show(true);}};
+            retry.onclick=()=>{
+                if (!field.value.trim() || !window.confirm("以校订文字重新选择导入方式？原任务不变，本次通道修改和原附件不会一并带入。")) return;
+                const name=String(job.source_filename || "剧本").replace(/\.[^.]+$/,"")+"-校订.txt";
+                revise(new File([field.value], name, {type:"text/plain;charset=utf-8"}));
+            };
+            field.oninput();
+            filter();
+            save.onclick = () => {
                 const a = document.createElement("a");
                 a.href = URL.createObjectURL(new Blob([field.value], {type:"text/plain;charset=utf-8"}));
                 a.download = "剧本校订.txt";
                 a.click();
                 setTimeout(()=>URL.revokeObjectURL(a.href),1000);
             };
-            select.onchange();
         } catch {
             busy = false;
             box.textContent = "未能读取原文，请收起后重新展开。";
@@ -135,11 +287,24 @@ class ScenarioView {
         if (!scenarioList)
             throw new Error("missing scenarioList container");
         this.scenarioList = scenarioList;
+        // 整个列表只监听一次。上传封面失效时先用插画，插画不可用时才绘制标题。
+        scenarioList.addEventListener("error", ({target: img}) => {
+            if (!img.matches?.(".scenario-card > img") || img.src.startsWith("data:")) return;
+            img.src = img.getAttribute("src")?.startsWith("/art/")
+                ? TrpgAvatar.scenarioCoverTextDataUri(img.alt)
+                : TrpgAvatar.sceneArt(img.alt);
+        }, true);
         this.saveScenarioHandler = async () => {
             await runSaveButtonCooldown(document.getElementById("saveScenario"), async () => {
                 await this.handlers?.onSaveScenario();
             });
         };
+        window.addEventListener(ScenarioFavorites.CHANGED_EVENT, ({detail}) => {
+            const id = detail?.id;
+            if (!Number.isFinite(id)) return;
+            const button = scenarioList.querySelector('.favorite-scenario[data-id="' + id + '"]');
+            if (button) button.outerHTML = this.renderScenarioFavoriteButton(id, ScenarioFavorites.has(id));
+        });
         this.initEventListeners();
         this.bindScenarioActions();
         this.bindBatchActions();
@@ -158,14 +323,18 @@ class ScenarioView {
     }
     renderScenarioList(scenarios) {
         this.currentScenarios = scenarios;
-        this.scenarioList.innerHTML = "";
-        // 数据刷新后同步已选集合，避免删掉的剧本仍留在选中态里
-        const selectableIds = new Set(scenarios.filter((scenario) => this.canDeleteScenario(scenario)).map((scenario) => scenario.id));
-        [...this.selectedScenarioIds].forEach((id) => {
-            if (!selectableIds.has(id))
-                this.selectedScenarioIds.delete(id);
-        });
-        scenarios.forEach((scenario) => {
+        // 大厅只展示前四本。保留完整模型供建房、搜索和剧本页使用。
+        this.catalogDeferred = scenarios.length > 24 && !this.batchMode &&
+            !document.getElementById("scenario")?.classList.contains("active");
+        if (this.selectedScenarioIds.size) {
+            const selectable = new Set(scenarios.filter(s => this.canDeleteScenario(s)).map(s => s.id));
+            for (const id of this.selectedScenarioIds) {
+                if (!selectable.has(id)) this.selectedScenarioIds.delete(id);
+            }
+        }
+        const favorites = new Set(ScenarioFavorites.list());
+        const cards = document.createDocumentFragment();
+        for (const scenario of this.catalogDeferred ? scenarios.slice(0, 4) : scenarios) {
             const card = document.createElement("div");
             const selectable = this.batchMode && this.canDeleteScenario(scenario);
             const selected = selectable && this.selectedScenarioIds.has(scenario.id);
@@ -174,7 +343,7 @@ class ScenarioView {
             if (selectable)
                 card.dataset.batchSelectable = "true";
             card.innerHTML = window.TrpgTemplates.render("scenario-card", {
-                coverHtml: scenarioCoverHtml(scenario.title, scenario.cover),
+                coverHtml: scenarioCoverHtml(scenario.title, scenario.cover, true),
                 title: scenario.title,
                 // 剧本列表跨规则集统一展示，卡片右上角标出规则集便于区分。
                 rulesetTag: window.TrpgRulesetMeta?.tag(scenario.ruleset_id) || "",
@@ -186,8 +355,10 @@ class ScenarioView {
                 publicId: scenario.public_id || String(scenario.id),
                 scenarioVersion: scenario.scenario_version || "1.0.0",
                 actionButtons: this.batchMode ? "" : this.renderScenarioActionButtons(scenario),
-                favoriteButton: this.renderScenarioFavoriteButton(scenario),
+                favoriteButton: this.renderScenarioFavoriteButton(scenario.id, favorites.has(scenario.id)),
             });
+            const heading = card.querySelector(".scenario-card-title");
+            if (heading) heading.title = scenario.title;
             const user = window.currentUser;
             if (user?.access && user.access !== "HOST" && !["OWNER", "ADMIN"].includes(user.role || "")) {
                 card.querySelector(".play-scenario")?.remove();
@@ -199,9 +370,11 @@ class ScenarioView {
                 check.innerHTML = `<i class="fa ${selected ? "fa-check-square-o" : "fa-square-o"}"></i>`;
                 card.prepend(check);
             }
-            window.TrpgI18n?.apply(card);
-            this.scenarioList.appendChild(card);
-        });
+            cards.appendChild(card);
+        }
+        // i18n 与剧本合集已监听新增节点，只提交一次。
+        this.scenarioList.classList.toggle("long-catalog", scenarios.length > 24);
+        this.scenarioList.replaceChildren(cards);
         this.updateBatchToolbar();
     }
     canDeleteScenario(scenario) {
@@ -819,7 +992,7 @@ class ScenarioView {
                 ? `素材包里有 ${candidates.length} 份文档。<b>主剧本</b>会被解析成知识库与图谱，其余文档按类型归到补充材料，稍后还能调整。`
                 : "素材包里只找到这一份文档。<b>主剧本</b>会被解析成知识库与图谱，确认后继续导入。";
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">${candidates.length > 1 ? "选择主剧本文档" : "确认主剧本文档"}</h5></div><div class="modal-body">
                 <p class="mb-2">${intro}</p>
                 <div class="list-group">${candidates.map((item, index) => `<label class="list-group-item d-flex align-items-center gap-2">
@@ -831,17 +1004,11 @@ class ScenarioView {
                 <button class="btn btn-secondary" data-archive-main-action="cancel">取消</button>
                 <button class="btn btn-primary" data-archive-main-action="confirm">用这份做剧本</button>
             </div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
-            const finish = (value) => { if (settled)
-                return; settled = true; instance.hide(); resolve(value); };
+            const { finish, show } = scenarioImportDialog(modal, resolve);
             const picked = () => modal.querySelector('input[name="scenarioArchiveMain"]:checked')?.value || "";
             modal.querySelector('[data-archive-main-action="confirm"]')?.addEventListener("click", () => finish(picked() || null));
             modal.querySelector('[data-archive-main-action="cancel"]')?.addEventListener("click", () => finish(null));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve(null); });
-            instance.show();
+            show();
         });
     }
     /**
@@ -865,25 +1032,23 @@ class ScenarioView {
                 : `${Math.max(1, Math.round(value / 1024))} KB`);
             const entries = files.map((file) => ({ ...file, include: true, role: file.role }));
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">素材包里的其它文件</h5></div><div class="modal-body">
                 <p class="mb-2">主剧本之外的 ${entries.length} 份文件默认都会作为<b>补充材料</b>导入。取消勾选即忽略该文件；「给 KP」的材料只 KP 可见，「给玩家」的会变成 handout 与线索触发器。</p>
                 <div data-archive-file-list></div>
                 <div class="form-check mt-3"><input class="form-check-input" type="checkbox" id="scenarioArchiveVisionOptIn" data-archive-vision-on><label class="form-check-label" for="scenarioArchiveVisionOptIn">将补充图片发给 DeepSeek Flash 识别（按量计费，不含主 PDF 页面）</label></div>
-                <p class="scenario-import-meta-hint">默认会把线索图 / 地图交给视觉模型写一段内容概述；勾选后图片只做 OCR。</p>
+                <p class="scenario-import-meta-hint">默认不把补充图片发给视觉模型。勾选后仅本次导入会发送图片并生成概述。</p>
                 <p class="scenario-import-meta-hint" data-archive-empty hidden>这个包里没有其它文件，直接继续即可。</p>
             </div><div class="modal-footer">
                 <button class="btn btn-secondary" data-archive-file-action="cancel">取消</button>
                 <button class="btn btn-primary" data-archive-file-action="confirm">开始导入</button>
             </div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
+            const { finish, show } = scenarioImportDialog(modal, resolve, "cancel");
             const listEl = modal.querySelector("[data-archive-file-list]");
             if (!listEl)
                 throw new Error("missing archive file list container");
             const emptyEl = modal.querySelector("[data-archive-empty]");
             const visionOptIn = modal.querySelector("[data-archive-vision-on]");
-            let settled = false;
             const renderRows = () => {
                 listEl.innerHTML = entries.map((entry, index) => `<div class="d-flex align-items-center gap-2 mb-2" data-archive-index="${index}">
                     <input class="form-check-input mt-0" type="checkbox" data-archive-include${entry.include ? " checked" : ""}>
@@ -898,8 +1063,6 @@ class ScenarioView {
                 if (emptyEl)
                     emptyEl.hidden = entries.length > 0;
             };
-            const finish = (value) => { if (settled)
-                return; settled = true; instance.hide(); resolve(value); };
             listEl.addEventListener("click", (event) => {
                 const target = event.target;
                 const row = target.closest("[data-archive-index]");
@@ -928,10 +1091,8 @@ class ScenarioView {
                 });
             });
             modal.querySelector('[data-archive-file-action="cancel"]')?.addEventListener("click", () => finish("cancel"));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve("cancel"); });
             renderRows();
-            instance.show();
+            show();
         });
     }
     /**
@@ -954,7 +1115,7 @@ class ScenarioView {
         const emptyError = "服务端没有可用的规则集，无法导入剧本包。";
         return new Promise((resolve) => {
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header">
                 <h5 class="modal-title">${scenarioEscapeHtml(title)}</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -968,20 +1129,11 @@ class ScenarioView {
                 <button class="btn btn-secondary" data-bundle-action="cancel">取消</button>
                 <button class="btn btn-primary" data-bundle-action="pick" disabled>${scenarioEscapeHtml(pickLabel)}</button>
             </div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
+            const { finish, show } = scenarioImportDialog(modal, resolve);
             const select = modal.querySelector("[data-bundle-ruleset]");
             const hint = modal.querySelector("[data-bundle-ruleset-hint]");
             const errorBox = modal.querySelector("[data-bundle-ruleset-error]");
             const pickButton = modal.querySelector('[data-bundle-action="pick"]');
-            const finish = (selection) => {
-                if (settled)
-                    return;
-                settled = true;
-                instance.hide();
-                resolve(selection);
-            };
             const showError = (message) => {
                 if (!errorBox)
                     return;
@@ -991,8 +1143,6 @@ class ScenarioView {
             modal.querySelectorAll("[data-bundle-action]").forEach((button) => {
                 button.addEventListener("click", () => finish(button.dataset.bundleAction === "pick" ? { ruleset: select?.value || "" } : null));
             });
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve(null); });
             void loadRulesets()
                 .then((loaded) => {
                 const items = loaded.filter((entry) => entry && entry.id && entry.available !== false);
@@ -1020,7 +1170,7 @@ class ScenarioView {
                 if (hint)
                     hint.textContent = "网络或服务异常时可稍后重试。";
             });
-            instance.show();
+            show();
         });
     }
     /**
@@ -1037,7 +1187,7 @@ class ScenarioView {
         return new Promise((resolve) => {
             const entries = [];
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered modal-dialog-scrollable"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">补充材料（可选）</h5></div><div class="modal-body">
                 <p class="mb-2"><b>主剧本文档</b>：<span class="text-muted" data-supplement-main>${scenarioEscapeHtml(mainFile.name)}</span></p>
                 <p class="scenario-import-meta-hint">剧本之外的笔记、时间线、标注地图、玩家 handout 都可以一起传。标注错了会导致剧透，请确认每一份是给谁看的。</p>
@@ -1050,15 +1200,13 @@ class ScenarioView {
                     <input class="form-check-input" type="checkbox" id="scenarioImportVisionOptIn" data-supplement-vision-on>
                     <label class="form-check-label" for="scenarioImportVisionOptIn">将补充图片发给 DeepSeek Flash 识别（按量计费，不含主 PDF 页面）</label>
                 </div>
-                <p class="scenario-import-meta-hint">默认会把线索图 / 地图交给视觉模型写一段内容概述，让 KP 知道这张图画的是什么；勾选后本次导入只做 OCR。</p>
+                <p class="scenario-import-meta-hint">默认不把补充图片发给视觉模型。勾选后仅本次导入会发送图片并生成概述。</p>
             </div><div class="modal-footer">
                 <button class="btn btn-secondary" data-supplement-action="cancel">取消</button>
                 <button class="btn btn-outline-secondary" data-supplement-action="skip">跳过</button>
                 <button class="btn btn-primary" data-supplement-action="start">开始导入</button>
             </div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
+            const { finish, show } = scenarioImportDialog(modal, resolve, "cancel");
             const errorEl = modal.querySelector("[data-supplement-error]");
             const listEl = modal.querySelector("[data-supplement-list]");
             if (!listEl)
@@ -1087,13 +1235,6 @@ class ScenarioView {
             // 识图开关：仅本次主动勾选才发送补图。
             const visionOptIn = modal.querySelector("[data-supplement-vision-on]");
             const visionEnabled = () => !!visionOptIn?.checked;
-            const finish = (value) => {
-                if (settled)
-                    return;
-                settled = true;
-                instance.hide();
-                resolve(value);
-            };
             // 选文件：逐份追加并按文件名推断角色，同时按后端同一套上限提前拦一次，
             // 免得用户传完几百 MB 才收到 400。
             inputEl?.addEventListener("change", () => {
@@ -1155,33 +1296,25 @@ class ScenarioView {
                 else
                     finish({ files: entries.map((entry) => entry.file), roles: entries.map((entry) => entry.role), vision: visionEnabled() });
             }));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve("cancel"); });
             renderRows();
-            instance.show();
+            show();
         });
     }
     showImportChoice() {
         return new Promise((resolve) => {
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">选择导入模式</h5></div><div class="modal-body">请选择处理方式：<br><b>AI 全链路</b> 由 DeepSeek Flash 提取场景、人物和线索。编号短篇优先一次分析。有待查项时暂停自动发布；<br><b>直接导入</b> 只按标题分块并向量化，同时生成地点骨架图谱（不含 NPC/物品关系）；<br><b>审核草稿</b> 生成可编辑的场景卡草稿供检查。</div><div class="modal-footer"><button class="btn btn-secondary" data-import-choice="cancel">取消</button><button class="btn btn-outline-primary" data-import-choice="edit">生成审核草稿</button><button class="btn btn-outline-secondary" data-import-choice="direct">直接导入</button><button class="btn btn-primary" data-import-choice="ai">AI 全链路导入</button></div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
-            const finish = (choice) => { if (settled)
-                return; settled = true; instance.hide(); resolve(choice); };
+            const { finish, show } = scenarioImportDialog(modal, resolve, "cancel");
             modal.querySelectorAll("[data-import-choice]").forEach((button) => button.addEventListener("click", () => finish((button.dataset.importChoice || "cancel"))));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve("cancel"); });
-            instance.show();
+            show();
         });
     }
     /** 直接导入前收集剧本基础信息；取消时返回 null。 */
     showDirectImportMetadata(defaults) {
         return new Promise((resolve) => {
             const modal = document.createElement("div");
-            modal.className = "modal fade";
+            modal.className = "modal scenario-import-step";
             modal.innerHTML = `<div class="modal-dialog modal-dialog-centered"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">${scenarioT("scenario.import.meta.title", "填写剧本信息")}</h5></div><div class="modal-body">
                 <div class="mb-3"><label class="form-label">${scenarioT("scenario.import.meta.name", "剧本名")}</label><input class="form-control" data-import-field="title" value="${scenarioEscapeHtml(defaults.title)}"></div>
                 <div class="mb-3"><label class="form-label">${scenarioT("scenario.import.meta.author", "作者")}</label><input class="form-control" data-import-field="author" value=""></div>
@@ -1192,14 +1325,10 @@ class ScenarioView {
                 <p class="scenario-import-meta-hint">大型剧本可在导入过程中「转入后台」，你可以继续使用其它页面；完成后会在剧本页提示你。</p>
                 <div class="text-danger" data-import-error hidden></div></div>
                 <div class="modal-footer"><button class="btn btn-secondary" data-import-meta-action="cancel">${scenarioT("scenario.import.meta.cancel", "取消")}</button><button class="btn btn-primary" data-import-meta-action="confirm">${scenarioT("scenario.import.meta.confirm", "开始导入")}</button></div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
+            const { finish, show } = scenarioImportDialog(modal, resolve);
             const errorEl = modal.querySelector("[data-import-error]");
             const fieldValue = (name) => (modal.querySelector(`[data-import-field="${name}"]`)?.value || "").trim();
             const checked = (name) => Boolean(modal.querySelector(`[data-import-field="${name}"]`)?.checked);
-            const finish = (value) => { if (settled)
-                return; settled = true; instance.hide(); resolve(value); };
             modal.querySelector('[data-import-meta-action="confirm"]')?.addEventListener("click", () => {
                 const title = fieldValue("title");
                 const playerCount = Number.parseInt(fieldValue("playerCount") || "1", 10);
@@ -1213,9 +1342,7 @@ class ScenarioView {
                 finish({ title, author: fieldValue("author"), creator: fieldValue("creator"), playerCount, description: fieldValue("description"), autoPublish: checked("autoPublish") });
             });
             modal.querySelector('[data-import-meta-action="cancel"]')?.addEventListener("click", () => finish(null));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve(null); });
-            instance.show();
+            show();
         });
     }
     /** 后台导入完成后的审核弹窗：确认基础信息后发布，取消则先留在后台任务列表。 */
@@ -1241,14 +1368,11 @@ class ScenarioView {
                     <button class="btn btn-secondary" data-review-action="cancel">稍后处理</button>
                     <button class="btn btn-primary" data-review-action="publish">确认发布</button>
                 </div></div></div>`;
-            document.body.appendChild(modal);
-            const instance = new bootstrap.Modal(modal, { backdrop: "static" });
-            let settled = false;
-            mountImportAudit(modal, job);
+            const { finish, show } = scenarioImportDialog(modal, resolve);
+            const draft={};
             const errorEl = modal.querySelector("[data-review-error]");
             const value = (name) => (modal.querySelector(`[data-review-field="${name}"]`)?.value || "").trim();
-            const finish = (result) => { if (settled)
-                return; settled = true; instance.hide(); resolve(result); };
+            mountImportAudit(modal,job,draft,revisedFile=>finish({revisedFile}));
             const selectPanel = (tab) => {
                 modal.querySelectorAll("[data-review-panel]").forEach((el) => { el.hidden = el.dataset.reviewPanel !== tab; });
                 modal.querySelectorAll("[data-review-tab]").forEach((el) => {
@@ -1278,6 +1402,7 @@ class ScenarioView {
             });
             modal.querySelector("[data-review-close]")?.addEventListener("click", () => finish(null));
             modal.querySelector('[data-review-action="publish"]')?.addEventListener("click", () => {
+                if (draft.dirty) return;
                 const title = value("title");
                 const playerCount = Number.parseInt(value("playerCount") || "1", 10);
                 if (!title || !Number.isFinite(playerCount) || playerCount < 1) {
@@ -1289,13 +1414,20 @@ class ScenarioView {
                     }
                     return;
                 }
-                finish({ title, author: value("author"), playerCount, notes: value("notes") });
+                finish({ title, author: value("author"), playerCount, notes: value("notes"),
+                    ...(draft.routeEdits ? {routeEdits:draft.routeEdits} : {}) });
             });
             modal.querySelector('[data-review-action="cancel"]')?.addEventListener("click", () => finish(null));
-            modal.addEventListener("hidden.bs.modal", () => { modal.remove(); if (!settled)
-                resolve(null); });
-            instance.show();
+            show();
         });
+    }
+    resetImportSession() {
+        this.closeConversionProgress();
+        this.setImportProgressHandlers(null);
+        for (const modal of document.querySelectorAll(".scenario-import-review,.scenario-import-step")) {
+            bootstrap.Modal.getInstance(modal)?.hide();
+        }
+        this.renderImportJobs([]);
     }
     currentImportJobs = [];
     /** 剧本页顶部的后台导入任务徽标；没有任务时整块隐藏。 */
@@ -1410,19 +1542,7 @@ class ScenarioView {
         return { title: input("scenarioTitle").value.trim(), author: input("scenarioAuthor").value.trim(), playerCount: Number.parseInt(input("scenarioPlayerCount").value, 10) || 0, notes: textarea("scenarioNotes").value.trim(), ruleset_id: this.currentRulesetId(), allow_open_ending: checkbox("scenarioAllowOpenEnding").checked, accept_room_images: checkbox("scenarioAcceptRoomImages").checked, modules: collectScenarioModules(), map_config: this.mapEditor.collect(), cover: input("scenarioCoverUrl").value, scenario_version: input("scenarioVersion").value.trim() };
     }
     showMessage(message, isError = false) {
-        const wrapper = document.createElement("div");
-        wrapper.innerHTML = window.TrpgTemplates.render("notification-message", {
-            variant: isError ? "notification-error" : "notification-success",
-            message,
-        });
-        const notification = wrapper.firstElementChild;
-        if (!(notification instanceof HTMLElement))
-            return;
-        const container = document.querySelector(".notification-container");
-        if (!container)
-            return;
-        container.appendChild(notification);
-        setTimeout(() => notification.remove(), 3000);
+        showNotification(message, isError ? "error" : "success");
     }
     initEventListeners() {
         document.getElementById("createScenario")?.addEventListener("click", () => {
@@ -1787,7 +1907,6 @@ class ScenarioView {
                 if (!this.requireLogin("收藏剧本"))
                     return;
                 const favorited = ScenarioFavorites.toggle(id);
-                this.renderScenarioList(this.currentScenarios);
                 this.showMessage(favorited ? "已收藏剧本，可在个人主页「我收藏的剧本」查看" : "已取消收藏");
             }
             else if (button.classList.contains("delete-scenario")) {
@@ -1830,9 +1949,8 @@ class ScenarioView {
         ].join("");
     }
     /** 卡片左下角只保留一颗五角星：空心=未收藏，实心=已收藏。 */
-    renderScenarioFavoriteButton(scenario) {
-        const id = scenarioEscapeHtml(scenario.id);
-        const favorited = ScenarioFavorites.has(scenario.id);
+    renderScenarioFavoriteButton(scenarioId, favorited) {
+        const id = scenarioEscapeHtml(scenarioId);
         const label = favorited ? "取消收藏" : "收藏剧本";
         return `<button type="button" class="scenario-favorite-btn${favorited ? " favorited" : ""} favorite-scenario" data-id="${id}" title="${label}" aria-label="${label}" aria-pressed="${favorited}"><i class="fa ${favorited ? "fa-star" : "fa-star-o"}" aria-hidden="true"></i></button>`;
     }

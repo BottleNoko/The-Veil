@@ -4,11 +4,12 @@ import logging
 import time
 from pathlib import Path
 from flask import Blueprint, Response, current_app, request, send_file, session
+from trpg_server.http_compression import scenario_response
 from trpg_server.logging_config import log_access_denied, log_user_action, user_action_text
 from trpg_server.responses import error_response, success_response
 from trpg_server.ruleset import RulesetSelectionError, builtin_registry
 from trpg_server.preset_characters import PRESET_CHARACTERS_KEY
-from trpg_server.scenario_import_jobs import AWAITING_MAIN_STATUS, public_job_payload, submit_import_job
+from trpg_server.scenario_import_jobs import AWAITING_MAIN_STATUS, progress_payload, public_job_payload, submit_import_job
 from trpg_server.scenario_documents import validate_scenario_upload, ScenarioDocumentError
 from trpg_server.scenario_bundle import BundleError, build_narrative, normalize_bundle, scenario_from_result
 from trpg_server.scenario_import_publish import publish_import_job
@@ -233,6 +234,9 @@ def list_imports():
     列表每 4 秒被前端轮询一次，因此不带 ``preview``：审核时再按需拉取完整任务。
     """
     if (e := _login()): return e
+    if request.args.get("view") == "progress":
+        response, status = success_response(_store().list_progress(str(session["user_id"])))
+        return scenario_response(response), status
     jobs = []
     for job in _store().list_by_owner(str(session["user_id"])):
         payload = public_job_payload(job)
@@ -532,13 +536,17 @@ def get_import(job_id):
     job = _job(job_id)
     if not job:
         return error_response("Import job not found", 404, "Not found")
-    payload = public_job_payload(job)
-    if job.get("status") == "done":
+    # 进度弹窗每 1.2 秒查询一次，待审核时在同一次响应里附带完整预览。
+    watch = request.args.get("view") == "watch"
+    ready = job.get("status") == "done"
+    payload = progress_payload(job) if watch and not ready else public_job_payload(job)
+    if ready:
         # ZIP 导入和旧任务只保留中间结果，避免再往每四秒读取的 job.json 复制整本。
         if not payload.get("preview"):
             payload["preview"] = _store().load_intermediate(job_id, "preview")
         payload["review"] = review_details(_store(), job)
-    return success_response(payload)
+    response, status = success_response(payload)
+    return scenario_response(response), status
 
 
 @bp.get("/api/scripts/import/<job_id>/audit")
@@ -549,7 +557,9 @@ def import_evidence(job_id, page=None):
     if not job or job.get("status") != "done" or not job.get("source_summary"):
         return error_response("未找到核对资料", 404, "Not found")
     if page is None:
+        from trpg_server.import_links import review_options
         audit = _store().load_intermediate(job_id, "source_audit", {})
+        audit["connections"] = review_options(_store(),job,audit.get("anchors",{}))
         audit["text"] = _store().load_intermediate(job_id, "parsed", {}).get("markdown", "")
         response = current_app.make_response(success_response(audit))
     else:
@@ -734,6 +744,13 @@ def publish_import(script_id):
     if not job or int(job.get("script_id", 0)) != script_id: return error_response("Import job not found", 404, "Not found")
     if job.get("status") == "published":
         return error_response("这个剧本已发布，请刷新剧本库", 409, "Already published")
+    reviewed = None
+    if "routeEdits" in payload:
+        from trpg_server.import_links import apply_choices
+        try:
+            reviewed = apply_choices(_store(), job, payload["routeEdits"])
+        except ValueError as exc:
+            return error_response(str(exc), 409, "Review conflict")
     stored = publish_import_job(
         _store(),
         current_app.config,
@@ -741,6 +758,7 @@ def publish_import(script_id):
         root=_scenarios_root(),
         username=session.get("username", ""),
         user_id=session.get("user_id"),
+        reviewed=reviewed,
     )
     return success_response(stored, "Published", 201)
 

@@ -22,7 +22,9 @@
         const cached = catalogs.get(locale);
         if (cached)
             return cached;
-        const response = await fetch(`/locales/${locale}.json`);
+        const path = "/locales/" + locale + ".json";
+        const asset = document.querySelector('meta[name="veil-locale-' + locale + '"]')?.content;
+        const response = await fetch(asset?.startsWith(path + "?v=") ? asset : path);
         if (!response.ok)
             throw new Error(`Unable to load locale catalog: ${locale}`);
         const catalog = await response.json();

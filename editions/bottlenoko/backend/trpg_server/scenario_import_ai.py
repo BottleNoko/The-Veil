@@ -1668,33 +1668,44 @@ def _normalize_title(value: Any) -> str:
 
 
 def _absorb_graph(graph: dict[str, Any], detail: Mapping[str, Any]) -> None:
-    """把补全批次的节点/边并入主图；同 kind 同名实体复用已有 id，避免重复 NPC。"""
-    nodes: list[dict[str, Any]] = graph["nodes"]
-    edges: list[dict[str, Any]] = graph["edges"]
-    known_ids = {_text(node.get("id")) for node in nodes}
-    title_index = {
-        (str(node.get("kind")), _normalize_title(node.get("title"))): _text(node.get("id"))
-        for node in nodes
-        if _text(node.get("id")) and _normalize_title(node.get("title"))
-    }
-    id_map: dict[str, str] = {}
+    """Merge a detail batch without redirecting reused ids to unrelated entities."""
+    nodes, edges = graph["nodes"], graph["edges"]
+    known_ids = {_text(n.get("id")) for n in nodes}
+    by_name = {}
+
+    def identify(n):
+        return _text(n.get("kind") or n.get("type")).lower(), _normalize_title(n.get("title"))
+
+    def place(n):
+        return _text(n.get("location") or n.get("parent") or n.get("area"))
+
+    for node in nodes:
+        by_name.setdefault(identify(node), []).append(node)
+    id_map = {}
     for item in detail.get("nodes") or []:
         if not isinstance(item, Mapping):
             continue
-        node_id = _text(item.get("id") or item.get("node_id"))
-        kind = _text(item.get("kind") or item.get("type")).lower()
-        if not node_id or kind not in NODE_KINDS:
+        raw = _text(item.get("id") or item.get("node_id"))
+        kind, title = identify(item)
+        if not raw or kind not in NODE_KINDS:
             continue
-        if node_id in known_ids:
-            continue
-        key = (kind, _normalize_title(item.get("title")))
-        if key[1] and key in title_index:
-            id_map[node_id] = title_index[key]
-            continue
-        nodes.append({**dict(item), "kind": kind})
-        known_ids.add(node_id)
-        if key[1]:
-            title_index[key] = node_id
+        matches = by_name.setdefault((kind,title), [])
+        exact = [n for n in matches if place(n)==place(item)]
+        if not exact and len(matches)==1 and not (place(item) and place(matches[0])):
+            exact = matches
+        if title and len(exact)==1:
+            target = exact[0]["id"]
+        else:
+            target = raw
+            while target in known_ids:
+                target += "_x"
+            node = {**dict(item), "id":target, "kind":kind}
+            if matches:
+                node["_check"] = "同名实体归属不明，已分开保留"
+            matches.append(node)
+            nodes.append(node)
+            known_ids.add(target)
+        id_map[raw] = target if id_map.get(raw,target)==target else ""
     for item in detail.get("edges") or []:
         if not isinstance(item, Mapping):
             continue
@@ -2276,7 +2287,8 @@ def _block_prompt(title: str, lines: list[str], start: int, end: int, index: int
         "   行号使用下面给出的全文绝对行号；start_line 到 end_line 必须覆盖该模块正文，模块之间不要重叠。\n"
         "   module_type 用 opening/scene/ending/background/npc/monster/item/clue/handout。独立人物或怪物数值表单独成模块，按原文填 attributes、battle、skills、weapons，缺项省略，禁止推算。默认 kp_only，只有明确给玩家的内容才用 public，条件揭示 hidden。\n"
         "   编号地点各成 scene，保留编号与行号。保留检定、伤害、触发条件和奖励，平均值和骰式不能拼接。\n"
-        "   通道须有原文依据，给出 adjacent/leads_to 和 evidence.quote 原句，不按章节顺序推断。人物关系用 relationship 并写 label。\n"
+        "   每个独立结局保留原文标题，单列 ending。通道给出 leads_to 和 evidence.quote 完整原句，含否定、条件、封锁与推测的不要连边，不按章节顺序推断。\n"
+        "   同名异人保留独立 id、所在地点。只按原文登记别名 aliases。人物关系用 relationship 并写 label 与 evidence.quote 原句。\n"
         "B. 为每个模块生成世界书触发词：keywords 放 2-8 个专名（地点、NPC、物品、事件、独特称呼），"
         "不要用「调查」「房间」这类通用词；is_constant 仅世界观/背景为 true；tier 核心真相 use core，其余 background。\n"
         "C. 提取本片段出现的 NPC、物品、线索、概念节点及关系。地点节点不用输出——模块本身就是地点；"
@@ -2365,115 +2377,120 @@ def _merge_block_modules(parts: list[dict[str, Any]], lines: list[str], report: 
 
 
 def _merge_block_graph(parts: list[dict[str, Any]], modules: list[dict[str, Any]]) -> dict[str, Any]:
-    """把各块资产节点/边合并成一张图；模块本身作为地点节点，避免再画一次骨架。"""
-    nodes: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
-    known_ids: set[str] = set()
-    title_ids: dict[str, str] = {}
-    kind_title_ids: dict[tuple[str, str], str] = {}
-    locations = [module for module in modules if str(module.get("module_type")) in {"scene", "ending"}]
-    for module in locations:
-        kind = "ending" if str(module.get("module_type")) == "ending" else "location"
-        node = {
-            "id": module["id"],
-            "kind": kind,
-            "title": module.get("title"),
-            "summary": module.get("summary"),
-            "keywords": module.get("keywords") or [],
-            "parent": None,
-        }
-        nodes.append(node)
-        known_ids.add(module["id"])
-        title_ids.setdefault(_normalize_title(module.get("title")), module["id"])
-
-    def resolve(ref: Any, local: Mapping[str, str]) -> str:
-        value = _text(ref)
-        if not value:
-            return ""
-        if value in local:
-            return local[value]
-        if value in known_ids:
-            return value
-        return title_ids.get(_normalize_title(value), "")
-
-    # Keep explicitly referenced non-scene sections as private concepts, not rooms.
+    """Resolve scoped ids before names. An ambiguous name is never a first-match link."""
+    nodes, edges, pending = [], [], []
+    reserved = {m["id"] for m in modules}
+    titles, ids, entities = {}, {}, {}
+    locations = [m for m in modules if m["module_type"] in {"scene", "ending"}]
+    rooms = {m["id"]:m for m in locations}
     refs = {_text(edge.get(k)) for part in parts for edge in part.get("edges") or []
-            if isinstance(edge, Mapping) for k in ("from", "to","from_id","to_id")}
-    for mod in modules:
-        if mod["title"] in refs and mod["id"] not in known_ids:
-            nodes.append({"id":mod["id"],"kind":"concept","title":mod["title"],"visibility":"kp_only"})
-            known_ids.add(mod["id"])
-            title_ids.setdefault(_normalize_title(mod["title"]),mod["id"])
-    pending_edges = []
-    for part in parts:
-        # Resolve identifiers within the originating part before trying global names.
-        local: dict[str, str] = {}
-        for mod in locations:
-            if part.get("start", 1) <= mod.get("start_line", 1) <= part.get("end", float("inf")):
-                local[str(mod["title"])] = mod["id"]
-        for entry in part.get("modules") or []:
-            if isinstance(entry, Mapping) and entry.get("id") and _text(entry.get("title")) in local:
-                local[str(entry["id"])] = local[_text(entry.get("title"))]
+            if isinstance(edge, Mapping) for k in ("from", "to", "from_id", "to_id")}
 
+    def bind(index, key, target):
+        if key:
+            index[key] = target if key not in index or index[key] == target else ""
+
+    def resolve(ref, local):
+        key = _text(ref)
+        if key in local:
+            return local[key]
+        if key in ids:
+            return ids[key]
+        return titles.get(_normalize_title(key), "")
+
+    for m in modules:
+        mid, title = m["id"], m["title"]
+        if mid in rooms:
+            kind = "ending" if m["module_type"] == "ending" else "location"
+            nodes.append(dict(id=mid, kind=kind, title=title, summary=m.get("summary"),
+                              keywords=m.get("keywords") or [], parent=None))
+        elif title in refs or mid in refs:
+            nodes.append(dict(id=mid,kind="concept",title=title,visibility="kp_only"))
+        else:
+            continue
+        ids[mid] = mid
+        bind(titles, _normalize_title(title), mid)
+
+    for part in parts:
+        local = {}
+        here = [m for m in modules if m["id"] in ids and
+                part.get("start", 1) <= m.get("start_line", 1) <= part.get("end", float("inf"))]
+        fallback = (here or modules or [None])[0]
+        for m in here:
+            bind(local, m["title"], m["id"])
+        for entry in part.get("modules") or []:
+            if not isinstance(entry, Mapping) or not entry.get("id"):
+                continue
+            title = _text(entry.get("title"))
+            matches = [m["id"] for m in here if m["title"] == title and m.get("start_line") == entry.get("start_line")]
+            target = matches[0] if len(matches)==1 else local.get(title)
+            if target:
+                bind(local, _text(entry["id"]), target)
+
+        assets = []
         for item in part.get("nodes") or []:
             if not isinstance(item, Mapping):
                 continue
             kind = _text(item.get("kind") or item.get("type")).lower()
             title = _text(item.get("title") or item.get("name"))
-            node_id = _text(item.get("id") or item.get("node_id"))
+            raw = _text(item.get("id") or item.get("node_id"))
             if kind in {"location", "area", "ending"}:
-                target = local.get(title) or title_ids.get(_normalize_title(title))
-                if node_id and target:
-                    local[node_id] = target
-                continue
-            if kind not in NODE_KINDS or not title:
-                continue
+                bind(local, raw, resolve(title, local))
+            elif kind in NODE_KINDS and title:
+                assets.append((item, kind, title, raw))
+
+        for item, kind, title, raw in assets:
+            ref = _text(item.get("location") or item.get("parent") or item.get("area"))
+            place = resolve(ref, local) if ref else ""
+            origin = rooms.get(place) or fallback
             key = (kind, _normalize_title(title))
-            existing = kind_title_ids.get(key)
-            if existing:
-                if node_id:
-                    local[node_id] = existing
-                continue
-            source_id = node_id
-            node_id = node_id or f"{kind}_{len(nodes) + 1}"
-            while node_id in known_ids:
-                node_id = f"{node_id}_x"
-            item = {**dict(item), "id": node_id, "kind": kind, "title": title}
-            nodes.append(item)
-            known_ids.add(node_id)
-            kind_title_ids[key] = node_id
-            if source_id:
-                local[source_id] = node_id
-            local[title] = node_id
-            title_ids.setdefault(_normalize_title(title), node_id)
-            if _text(item.get("location")) in local:
-                item["location"] = local[_text(item.get("location"))]
-        pending_edges.append((part, local))
-    for part, local in pending_edges:
+            prior = entities.setdefault(key, {})
+            # Moving characters, namesakes and generic titles require a human decision.
+            target = prior.get(place) if place in rooms else None
+            if not target:
+                if prior and origin:
+                    origin.setdefault("_check", []).append(f"同名「{title}」归属不同或不明，已分开保留")
+                target = raw or f"{kind}_{len(nodes)+1}"
+                while target in reserved:
+                    target += "_x"
+                reserved.add(target)
+                prior[place] = target
+                node = {**dict(item), "id":target, "title":title, "kind":kind}
+                if ref:
+                    for k in ("location","parent","area"):
+                        node.pop(k, None)
+                    if place in rooms:
+                        node["location"] = place
+                        if kind in ASSET_KINDS:
+                            relation = "inhabits" if kind=="npc" else "contains"
+                            a,b = (target,place) if kind=="npc" else (place,target)
+                            edges.append({"from":a, "to":b, "type":relation, "hard":False})
+                    elif origin:
+                        origin.setdefault("_check", []).append(f"「{title}」的归属「{ref}」不明确，未自动定位")
+                nodes.append(node)
+            bind(local, raw, target)
+            bind(local, title, target)
+            bind(ids, raw, target)
+            bind(titles, key[1], target)
+            aliases = item.get("aliases")
+            if isinstance(aliases, list) and origin:
+                for alias in aliases:
+                    if isinstance(alias,str) and alias.strip() and alias in origin.get("content",""):
+                        bind(local, alias, target)
+                        bind(titles, _normalize_title(alias), target)
+        pending.append((part, local, fallback))
+
+    for part, local, fallback in pending:
         for item in part.get("edges") or []:
             if not isinstance(item, Mapping):
                 continue
-            raw_from = item.get("from") or item.get("from_id")
-            raw_to = item.get("to") or item.get("to_id")
-            from_id = resolve(raw_from, local)
-            to_id = resolve(raw_to, local)
-            if not from_id or not to_id or from_id == to_id:
+            a, b = (_text(item.get(k) or item.get(k+"_id")) for k in ("from","to"))
+            src, dst = resolve(a,local), resolve(b,local)
+            if not src or not dst or src == dst:
+                if fallback:
+                    fallback.setdefault("_check", []).append(f"关系端点不明或重复，已跳过「{a} → {b}」")
                 continue
-            edges.append({**dict(item), "from": from_id, "to": to_id})
-
-    location_keys = {m["id"] for m in locations}
-    # 资产节点上单独写的 location 字段转成归属边，避免模型漏写 inhabits/contains。
-    for node in nodes:
-        if str(node.get("kind")) not in ASSET_KINDS:
-            continue
-        ref = _text(node.get("location") or node.get("parent") or node.get("area"))
-        target = ref if ref in known_ids else title_ids.get(_normalize_title(ref))
-        if target not in location_keys:
-            continue
-        if not target:
-            continue
-        edge_type = "inhabits" if str(node.get("kind")) == "npc" else "contains"
-        edges.append({"from": node["id"], "to": target, "type": edge_type, "hard": False, "label": ""})
+            edges.append({**dict(item),"from":src,"to":dst})
 
     location_ids = [module["id"] for module in locations]
     return {

@@ -1,0 +1,268 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' file:; script-src 'unsafe-inline' file:; font-src file:; img-src file: data:">
+<link rel="stylesheet" href="bootstrap.css">
+<link rel="stylesheet" href="icons/css/font-awesome.min.css">
+<link rel="stylesheet" href="main.css">
+<link rel="stylesheet" href="motion-dice.css">
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="keeper.css">
+<style>
+.agent-ball-layer{position:fixed;left:0;top:0;width:56px;height:56px;border:1px solid #d3b789;
+ border-radius:50%;display:grid;place-items:center;color:#ae7437;background:#fff8eb;z-index:1200}
+</style>
+<body class="theme-tome">
+<div class="container-fluid"><div class="row h-100">
+ <div id="react-sidebar-root"></div>
+ <div id="mainContent" class="col-10"><div id="home" class="tab-content active" data-page-header="chat">
+  <div id="react-home-root"></div>
+ </div></div>
+</div></div>
+<div class="agent-ball-layer"><i class="fa fa-magic"></i></div>
+<template id="stageFixture"><div class="immersive-stage" id="immersiveStage"><!-- stage --></div></template>
+<script src="sample.js"></script>
+<script>
+const faults=[],calls=[],gets=[],posts=[],events={},prompts=[],notices=[],fxStarts=[];
+window.onerror=(msg,url,line,col,e)=>faults.push(String(e?.stack||msg));
+window.onunhandledrejection=e=>faults.push(String(e.reason?.stack||e.reason));
+window.confirm=msg=>{prompts.push(msg);return true};
+window.showNotification=(...args)=>notices.push(args);
+const query=new URLSearchParams(location.search);
+window.currentUser={user_id:3,username:"流萤",access:"member"};
+window.AuthModule={memberRoleKind:(_,member)=>member.room_role};
+window.TrpgI18n={t:(_,fallback='',values)=>fallback.replace(/\{(\w+)\}/g,(m,k)=>values?.[k]??m)};
+const server={id:'r',name:'雾港来信',kp_control:'ai',kp_revision:1,can_manage_kp_seats:true,
+ scenario_id:32,ruleset_id:'coc7',dialogue_epoch:1,ai_kp_enabled:true,kp_requests:[],
+ members:['流萤','林希','伊芙琳','米洛'].map((username,i)=>({user_id:i+3,username,is_active:true,
+ room_role:i?'member':'owner',is_online:true,character_card:{id:'p'+(i+3),name:username}}))};
+const seated=seat=>{
+ const me=server.members[0];me.kp_seat=seat;me.kp_suspended=!!seat;
+ me.kp_since=seat?new Date().toISOString():null;
+ server.kp_control=seat?'human_assisted':'ai';server.kp_requests=[];server.kp_revision++;
+};
+window.io=()=>({on:(name,fn)=>events[name]=fn,emit(){},connected:false});
+window.toolManager={handleCommand:()=>null};
+window.TrpgApi={get:async url=>{
+ gets.push(url);
+ if(url==='/api/rulesets?view=play')return {success:true,data:[{id:'coc7',workspace}]};
+ if(url.startsWith('/api/rooms/r?message_limit'))return {success:true,data:structuredClone(server)};
+ return {success:true,data:{}};
+},post:async(url,body)=>{
+ posts.push([url,body]);
+ if(url.endsWith('/claim')&&!server.can_manage_kp_seats)server.kp_requests=[{user_id:3,username:'流萤'}];
+ else if(url.endsWith('/claim'))seated('primary');
+ else if(url.endsWith('/requests/4/approve')){
+  server.members[1].kp_seat='assistant';server.kp_revision++;server.kp_requests=[]
+ }
+ else if(url.endsWith('/step-down'))seated(null);
+ return {success:true,data:{}}
+}};
+window.fetch=async(url,options={})=>{
+ calls.push([url,options.method||'GET']);
+ return {ok:true,json:async()=>String(url).includes('/keeper/')?structuredClone(bookSnapshot):
+ {doc:{notes:[],clues:[],drafts:{}},shared:[],rev:0}}
+};
+</script>
+<script src="dom-utils.js"></script><script src="templates.js"></script>
+<script src="avatar-utils.js"></script><script src="home.js"></script>
+<script src="navigation.js"></script><script src="latex.js"></script>
+<script src="rooms.js"></script><script src="reading.js"></script><script src="chat.js"></script><script src="workspace.js"></script>
+<script src="book.js"></script>
+<script src="keeper.js"></script>
+<script nonce="ivPreview">window.TrpgAppPlugins['keeper-book'].mountKeeper();</script><script src="motion-dice.js"></script>
+<script>
+const q=s=>document.querySelector(s),delay=ms=>new Promise(r=>setTimeout(r,ms));
+const btn=(text,parent=document)=>[...parent.querySelectorAll('button')].find(b=>b.textContent===text);
+const seatButton=text=>btn(text,q('#kpSeats')).click();
+const socketSeat=()=>events.kp_changed({room_id:'r',kp_revision:server.kp_revision,active_kp_ids:server.members[0].kp_seat?[3]:[]});
+const box=s=>q(s).getBoundingClientRect();
+const layout=()=>Object.fromEntries(['#sidebar','#mainContent','#homeChatBody','#wsMapBox','.home-room-members',
+ '#immersiveStage','#wsLayoutFloat','#chatHistory','#chatComposer','#sendButton','#ivbook','.iv-tab','.agent-ball-layer'].map(s=>{
+ const b=box(s);return [s,[b.left,b.top,b.width,b.height].map(Math.round)]}));
+const wand=q('.agent-ball-layer');
+const placeWand=()=>wand.style.transform='translate3d('+(innerWidth-80)+'px,'+(innerHeight-80)+'px,0)';
+placeWand();addEventListener('resize',placeWand);
+let app;
+const mount=()=>app=TrpgAppPlugins['investigator-book'].mountBook();
+const start=async()=>{
+ currentRoom=window.currentRoom=structuredClone(server);
+ initSidebarToggle();initChat();
+ TrpgAppPlugins['motion-dice'].mountMotionDice({addSidebarAction(){},addMobileBarAction(){},
+   getUser:()=>currentUser,getRoom:()=>currentRoom,notify:showNotification});
+ q('#homeRoomTitle').textContent=server.name;
+ q('#immersiveSidebarStageHost').append(q('#stageFixture').content.cloneNode(true));
+ const avatar='<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><circle cx="24" cy="24" r="24" fill="#487871"/><text x="14" y="31" font-size="20" fill="white">林</text></svg>';
+ q('#chatHistory').innerHTML='<div class="message player-message" data-id="msg1">'+TrpgTemplates.render('chat-message',{
+   avatarSrc:'data:image/svg+xml,'+encodeURIComponent(avatar),sender:'林希',displayTime:'20:17',senderBadgeHtml:'',
+   contentHtml:'我在码头边停下来，把旧报纸翻到有灯塔照片的那页。能认出拍摄的位置吗？',processingHtml:'',knowledgeHtml:''})+'</div>';
+ bookSnapshot.extensions.advisor.push(...bookSnapshot.extensions.advisor);
+ renderRoomMemberList(currentRoom);
+ mount();
+ new MutationObserver(rows=>rows.forEach(r=>r.addedNodes.forEach(n=>{
+  if(n.id==='iv-keeper-morph')fxStarts.push(performance.now())
+ }))).observe(document.body,{childList:true});
+ await delay(500);
+};
+const verify=async()=>{
+ const wide=innerWidth>=1080,mark='veil.kp.morph.v1:3:r';
+ const check=(value,msg)=>{if(!value)throw Error(msg)};
+ const dispatch=(event,detail)=>window.dispatchEvent(new CustomEvent('trpg:'+event,{detail}));
+ const layer=()=>q('#iv-keeper-morph'),docked=()=>document.body.classList.contains('iv-keeper-docked');
+ const finish=async(ms=70)=>{
+  await delay(ms);document.getAnimations().filter(a=>a instanceof CSSTransition).forEach(a=>a.finish());
+  await delay(24)
+ };
+ const cleanup=()=>{
+  check(!docked()&&!document.body.style.cssText.includes('--iv-')&&!wand.style.cssText.includes('--iv-'),'dock leak');
+  check(!layer(),'animation leak');
+ };
+ const checkVisible=()=>{
+  check(layer()&&fxStarts.length&&q('#ivbook.iv-keeper.iv-morphing:not(.iv-open)'),'missing appointment');
+  const tab=q('.iv-tab'),r=box('.iv-tab'),stamp=q('.iv-morph-frame');
+  check(tab.contains(document.elementFromPoint(r.left+r.width/2,r.top+8))&&
+   Math.abs(r.bottom-box('#chatComposer').top)<4&&getComputedStyle(layer()).pointerEvents==='none','bookmark hidden');
+  check(getComputedStyle(stamp,'::after').content.includes('守密人就任')&&
+   r.left-parseFloat(stamp.style.getPropertyValue('--iv-thread'))>=74,'seal clipped');
+  check(layer().querySelectorAll('.iv-flame').length>0&&localStorage.getItem(mark)==='1','flames/marker');
+ };
+ // The shipped seat button and socket both use the actual room-member refresh.
+ // An early socket must never grant access before a newer room view arrives.
+ events.kp_changed({room_id:'r',kp_revision:2,active_kp_ids:[3]});await finish();
+ check(!q('#ivbook.iv-keeper')&&!calls.some(([url])=>url.includes('/keeper/')),'socket alone granted');
+ const boot=document.createElement('div');boot.id='veil-boot';document.body.append(boot);
+ if(!wide)q('#mobileMembersToggle').click();
+ seatButton('担任 KP');await finish(140);
+ check(posts[0][0].endsWith('/kp/claim')&&!layer()&&!localStorage.getItem(mark),'played under boot');
+ boot.remove();if(!wide){
+  await delay(110);check(!layer()&&!localStorage.getItem(mark),'played behind members');
+  q('#mobileMembersBackdrop').click()
+ }
+ await finish(450);checkVisible();
+ const first=layer();socketSeat();events.room_members_changed({room_id:'r'});await finish();
+ check(first===layer()&&fxStarts.length===1,'duplicate approval animation');
+ await delay(1050);cleanup();
+ const watch=()=>q('.iv-watch')?.getAnimations({subtree:true}).map(a=>a.animationName).sort().join(' ');
+ const breathing=()=>getComputedStyle(q('#chatComposer .input-group'),'::before').animationName==='iv-breathe';
+ check(watch()==='iv-runes iv-waver iv-waver'&&q('.iv-tab').textContent==='守密人手册'&&
+  q('.iv-watch').getAttribute('aria-hidden')==='true'&&getComputedStyle(q('.iv-watch')).pointerEvents==='none','idle bookmark');
+ q('#chatInput').blur();check(breathing(),'idle composer');
+ Object.defineProperty(document,'hidden',{configurable:true,value:true});document.dispatchEvent(new Event('visibilitychange'));
+ check(!watch()&&!breathing(),'hidden animations');
+ delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));
+ check(watch()&&breathing(),'resume effects');
+ server.kp_requests=[{user_id:4,username:'林希'}];await refreshCurrentRoomMembers();
+ seatButton('批准为副 KP');await finish();
+ check(posts.at(-1)[0].endsWith('/4/approve')&&!layer()&&fxStarts.length===1,'approver replayed');
+ app.unmount();mount();await delay(90);
+ check(!layer()&&q('#ivbook.iv-keeper-settle')&&fxStarts.length===1,'remount replayed');
+ await delay(310);
+ seatButton('退出 KP');await finish();
+ check(!q('#ivbook.iv-keeper')&&!q('.iv-whisper')&&!q('.iv-watch')&&!breathing(),'seat cleanup');
+ server.can_manage_kp_seats=false;server.members[0].room_role='member';
+ server.members[1].kp_seat='primary';server.kp_control='human_assisted';await refreshCurrentRoomMembers();
+ seatButton('申请成为 KP');await finish();
+ check(server.kp_requests.length===1&&!layer()&&!q('#ivbook.iv-keeper'),'pending application granted');
+ const modal=document.createElement('div');modal.className='modal show';document.body.append(modal);
+ seated('assistant');socketSeat();await finish();
+ check(!layer()&&q('#ivbook.iv-keeper'),'modal did not defer');
+ modal.remove();await finish(380);checkVisible();
+ check(fxStarts.length===2,'seen flag suppressed real grant');
+ q('.iv-tab').click();await finish(320);
+ check(q('#ivbook.iv-open')&&!layer()&&!watch(),'bookmark click failed');
+ check(document.documentElement.scrollWidth===innerWidth,'page overflow');
+ const separated=(a,b)=>{
+  const x=box(a),y=box(b);
+  check(x.width&&y.width&&(x.right<=y.left+1||x.left>=y.right-1||x.bottom<=y.top+1||x.top>=y.bottom-1),a+' intersects '+b)
+ };
+ const desk=()=>{
+  check(docked()&&q('#sidebar.sidebar-collapsed'),'dock absent');
+  const gap=box('#ivbook').left-box('#chatComposer').right;
+  const left=box('#mainContent').left-box('#sidebar').right,right=innerWidth-box('#ivbook').right;
+  check(gap>=12&&gap<=20&&Math.abs(left-right)<2,'desk alignment '+[gap,left,right]);
+  check(box('.home-room-members').right<=box('#chatHistory').left+1&&box('#chatHistory').width<=1081,'member order');
+  check(document.documentElement.scrollWidth===innerWidth&&q('#chatComposer').scrollWidth<=q('#chatComposer').clientWidth+1,'overflow');
+  const boxes=['#ivbook','#chatHistory','#chatComposer','.home-room-members','.agent-ball-layer',
+   q('[data-mini-map]')?'#wsMapBox':'#wsLayoutFloat'];
+  for(const [i,id] of boxes.entries())for(const other of boxes.slice(i+1))separated(id,other);
+  if(!q('.home-room-members.is-collapsed')) {
+   const stage=box('#immersiveStage'),members=box('.home-room-members');
+   check(stage.height>90&&stage.right<=members.right+1&&stage.bottom<=members.bottom+3,'scene clipped');
+   check(q('#roomMemberList').clientHeight>=100,'members unreadable')
+  }
+ };
+ if(wide){
+  q('.iv-width').click();await finish(360);desk();
+  const small=box('#wsMapBox');
+  q('#wsMiniExpand').click();await finish();
+  check(q('#wsMapBox.is-large')&&box('#wsMapBox').width>small.width*1.75,'map expand');
+  separated('#ivbook','#wsMapBox');q('#wsMiniExpand').click();await finish();desk();
+  q('#wsMiniClose').click();await finish();desk();
+  q('#homeRoomMembersCollapse').click();await finish(350);desk();
+  check(q('.home-room-members.is-collapsed'),'collapse lost');
+  q('#homeRoomMembersExpand').click();await finish(350);desk();
+  const rail=q('.iv-resizer'),before=box('#ivbook');
+  for(const [type,x] of [['pointerdown',before.left],['pointermove',before.left+22],['pointerup',before.left+22]])
+   rail.dispatchEvent(new PointerEvent(type,{clientX:x,pointerId:2}));
+  await finish(250);desk();check(Math.abs(box('#ivbook').left-before.left-22)<2,'separator drift');
+  const width=box('#ivbook').width;
+  q('.iv-width').click();await finish(340);cleanup();
+  check(!q('#sidebar.sidebar-collapsed'),'did not restore navigation');
+  q('#sidebarToggle').click();await finish(340);
+  q('.iv-width').click();await finish(250);desk();check(box('#ivbook').width===width,'drag lost');
+  rail.dispatchEvent(new MouseEvent('dblclick'));await finish(250);desk();
+  check(box('#ivbook').width===before.width,'reset width');
+  TrpgWorkspace.setLayout({layout:'canvas',scope:'session'});await finish(340);
+  check(TrpgWorkspace.isCanvas(),'canvas absent');
+  for(const other of ['#ivbook','.agent-ball-layer'])separated('#chatComposer',other);
+  TrpgWorkspace.setLayout({layout:'conversation',scope:'session'});await finish(340);desk();
+  q('#wsLayoutFloat').click();await finish(220);desk();
+  const count=fxStarts.length;socketSeat();await finish();desk();
+  check(count===fxStarts.length,'docked push replay');
+  // A long chat, independent form scroll and long member list must all
+  // stay reachable even when the stage and the mini map are both present.
+  const history=q('#chatHistory'),members=q('#roomMemberList');
+  for(let i=0;i<45;i++){
+   history.append(history.firstElementChild.cloneNode(true));
+   members.append(members.firstElementChild.cloneNode(true))
+  }
+  history.scrollTop=135;members.scrollTop=84;await finish();
+  check(history.scrollTop>0&&members.scrollTop>0,'unscrollable history or members');
+ }else{
+  check(!docked()&&box('#ivbook').width===innerWidth,'phone not floating')
+ }
+ btn('秘事与低语',q('#ivbook')).click();await finish();
+ const fill=btn('填入聊天框',[...document.querySelectorAll('.iv-advice')].at(-1)),list=q('.iv-list'),sent=posts.length;
+ fill.scrollIntoView({block:'center'});await delay(80);
+ const top=list.scrollTop,conversation=q('#chatHistory').scrollTop;fill.click();btn('确认',q('.iv-confirm')).click();await finish(370);
+ check(posts.length===sent&&q('#chatInput').value===bookSnapshot.extensions.advisor[0].answer&&
+  document.activeElement===q('#chatInput'),'paste sent or did not focus');
+ if(wide){
+  desk();check(top>0&&Math.abs(top-list.scrollTop)<2&&Math.abs(q('#chatHistory').scrollTop-conversation)<2,'reading position');
+  q('.iv-width').click();await finish(320);cleanup();
+  // The host's ResizeObserver may start a second transition when it
+  // restores the floating map column. Wait for the resulting anchor.
+  for(let i=0;i<12&&Math.abs(box('#ivbook').right-box('#chatComposer').right+16)>=2;i++)await finish(35);
+  check(q('#sidebar.sidebar-collapsed')&&Math.abs(box('#ivbook').right-box('#chatComposer').right+16)<2,
+   'bookmark/nav restoration '+[q('#sidebar').className,box('#ivbook').right,box('#chatComposer').right,
+   box('.home-room-members').width,q('#ivbook').style.cssText,innerWidth]);
+  q('.iv-width').click();await finish(280);desk();
+  q('#home').classList.remove('active');dispatch('tab-changed',{tabId:'settings'});await finish();cleanup();
+  q('#home').classList.add('active');dispatch('tab-changed',{tabId:'home'});await finish(350);
+  q('.iv-tab').click();q('.iv-width').click();await finish(260);desk()
+ }
+ // Disabling just the view must not revoke the host's narrator controls.
+ const plugin=TrpgAppPlugins['keeper-book'],reads=()=>calls.filter(([url,method])=>url.includes('/keeper/')&&method==='GET').length;
+ const beforeToggle=reads(),starts=fxStarts.length;
+ plugin.mountKeeper().unmount();await finish(120);cleanup();
+ check(!q('#ivbook.iv-keeper')&&!q('.iv-whisper')&&!q('#chatInput').value&&
+  q('#chatComposer').dataset.kpVoice==='narrator'&&!q('#kpVoices').hidden,'host controls not restored on disable');
+ check(reads()===beforeToggle,'extra read on disable');
+ plugin.mountKeeper();await finish(320);
+ check(reads()===beforeToggle+1&&document.querySelectorAll('.iv-tab').length===1&&
+  document.querySelectorAll('.iv-whisper').length===1&&fxStarts.length===starts,'duplicate UI or appointment on re-enable');
+ q('.iv-tab').click();if(wide)q('.iv-width').click();await finish(300);if(wide)desk();
+ seated(null);socketSeat();check(!q('.iv-whisper')&&!q('#ivbook.iv-keeper')&&!q('#chatInput').value,'revocation');
+ cleanup();await finish();app.unmount();check(!q('#ivbook')&&!faults.length,'unmount/errors')
+};
+start().then(()=>{window.fixtureReady=true;if(!query.has('view'))return verify()})
+ .then(()=>parent.postMessage('PASS','*')).catch(e=>{faults.push(String(e.stack||e));parent.postMessage(faults.join(' ').slice(0,950),'*')});
+</script></body></html>

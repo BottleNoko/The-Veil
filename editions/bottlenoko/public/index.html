@@ -10,21 +10,21 @@
     <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
     <link rel="icon" type="image/svg+xml" href="/assets/brand/icon-simple.svg">
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-    <meta name="theme-color" content="#071613">
+    <meta name="theme-color" content="#171512">
     <!-- 首屏独立于主题、字体与应用包。三个本地样式并行加载，就绪后再揭幕。 -->
     <style id="veil-boot-style">
-        html[data-veil-boot] { overflow: hidden; background: #061411 }
+        html[data-veil-boot] { overflow: hidden; background: #141210 }
         #veil-boot {
             position: fixed; inset: 0; z-index: 2147483647;
             display: grid; place-items: center; text-align: center; overflow: auto;
             color: #eddbb7; font: 14px/1.5 system-ui, sans-serif; -webkit-font-smoothing: antialiased;
-            background: radial-gradient(ellipse at 50% 42%, #18352d, #091f1b 45%, #040f0e 92%);
+            background: radial-gradient(ellipse at 50% 42%, #382e21, #211b17 45%, #100f0e 92%);
         }
         #veil-boot > div { padding: 16px; position: relative }
         #veil-boot svg { display: block; margin: auto; width: clamp(150px, 44vmin, 236px) }
         #veil-boot .vb-name { font: 38px/1.35 "Songti SC", STSong, SimSun, serif; letter-spacing: .32em; padding-left: .32em }
         #veil-boot .vb-en { font: 12px/2 Georgia, serif; letter-spacing: .38em; padding-left: .38em; color: #d1af75 }
-        #veil-boot [role=status] { margin-top: clamp(16px, 5vmin, 32px); color: #b7c9c0; letter-spacing: .12em }
+        #veil-boot [role=status] { margin-top: clamp(16px, 5vmin, 32px); color: #c5b7a4; letter-spacing: .12em }
         #veil-boot button { margin-top: 14px; background: transparent; border: 1px solid #ac915f; color: #eddbb7; border-radius: 6px; font: inherit; padding: 9px 24px; cursor: pointer }
         #veil-boot button:hover, #veil-boot button:focus-visible { background: #eddbb71a }
         @media (max-height: 360px) {
@@ -37,8 +37,8 @@
             @keyframes vb-breathe { from { opacity: .5 } to { opacity: 1 } }
         }
     </style>
-    <link href="/assets/vendor/bootstrap/bootstrap.min.css" rel="stylesheet" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
-    <link rel="stylesheet" href="/assets/vendor/font-awesome/css/font-awesome.min.css" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
+    <link href="/assets/vendor/bootstrap/bootstrap.min.css?v=b556d73bb2f0fa93" rel="stylesheet" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
+    <link rel="stylesheet" href="/assets/vendor/font-awesome/css/font-awesome.min.css?v=799aeb25cc0373fd" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
     <!-- 主题字体：Cinzel 提供石刻式展示标题，EB Garamond 负责拉丁正文，Noto Serif SC 负责中文，
          经字体镜像以 unicode-range 子集按需加载 -->
     <link rel="preconnect" href="https://fonts.font.im" crossorigin>
@@ -46,20 +46,22 @@
     <!-- 「赛博档案」主题追加 Rajdhani（展示标题）与 Share Tech Mono（编号/数据标签） -->
     <link rel="stylesheet" media="print" fetchpriority="low" onload="this.media='all'" href="https://fonts.font.im/css2?family=Cinzel:wght@400;600;700&family=EB+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Noto+Serif+SC:wght@400;600&family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap">
     <link rel="stylesheet" href="/js/boot/main.0f9d687817ed73bc.css" data-veil-css media="print" fetchpriority="high" onerror="this.dataset.failed=1">
-<link rel="preload" as="script" href="/assets/vendor/bootstrap/bootstrap.bundle.min.js">
-    <link rel="preload" as="script" href="/assets/vendor/socket.io/socket.io.min.js">
-    <link rel="preload" as="script" href="/assets/vendor/marked/marked.min.js">
-    <link rel="preload" as="script" href="/assets/vendor/dompurify/purify.min.js">
-    <link rel="preload" as="script" href="/js/boot/core.a5d67102b818f37e.js">
-    <link rel="preload" as="script" href="/js/boot/chat.a2bf048a3257f83b.js">
-    <link rel="preload" as="script" href="/js/boot/rooms.97a580851fc434ce.js">
-    <link rel="preload" as="script" href="/js/boot/shell.0dcc96a170b93cff.js">
+<link rel="preload" as="script" href="/assets/vendor/bootstrap/bootstrap.bundle.min.js?v=bff6e1822db84b74">
+    <link rel="preload" as="script" href="/assets/vendor/socket.io/socket.io.min.js?v=73eba16bc895fdfa">
+    <link rel="preload" as="script" href="/assets/vendor/marked/marked.min.js?v=3e7e7d7feb3e5d58">
+    <link rel="preload" as="script" href="/assets/vendor/dompurify/purify.min.js?v=2c90a9b46d6463f2">
+    <link rel="preload" as="script" href="/js/boot/core.e21c98b2313ada5e.js">
+    <link rel="preload" as="script" href="/js/boot/chat.6adbc5ac4f5e7574.js">
+    <link rel="preload" as="script" href="/js/boot/rooms.fed9792903a54c4a.js">
+    <link rel="preload" as="script" href="/js/boot/shell.66e8004aa506bb02.js">
     <meta name="veil-fx-pattern_tome" content="/js/boot/tome.4ed4d9f0b81b20a0.js">
     <meta name="veil-fx-pattern_cyber_2" content="/js/boot/cyber.f4ca4caf83f6f9ea.js">
     <meta name="veil-fx-pattern_coc" content="/js/boot/abyss.aa0dfdf4435ef202.js">
 <meta name="veil-dnd-wizards" content="/js/boot/dnd-wizards.9378e78f74ebff65.js">
-<meta name="veil-editor" content="/js/boot/editor.fd505f991a105b30.js">
-<meta name="veil-invite" content="/js/boot/invite.5272a6930175b45b.js"><link rel="stylesheet" href="/js/boot/lobby.8ce164fd69ff2117.css"></head>
+<meta name="veil-locale-zh_cn" content="/locales/zh_cn.json?v=9ed77f9b714f6c4e">
+    <meta name="veil-locale-en_us" content="/locales/en_us.json?v=9bdd07b200945f12">
+    <meta name="veil-editor" content="/js/boot/editor.fd505f991a105b30.js">
+<meta name="veil-invite" content="/js/boot/invite.5272a6930175b45b.js"><link rel="stylesheet" href="/js/boot/lobby.a81453ed373cf9dd.css"></head>
 <body>
     <div id="veil-boot">
         <div>
@@ -76,7 +78,7 @@
                     <circle r="66" opacity=".42"/>
                     <circle r="72" stroke-dasharray="1 6.07" opacity=".65"/>
                     <path d="M-110 0H-47M47 0H110M0-86V-50M0 50V86" opacity=".65"/>
-                    <path d="M-66-5l5 5-5 5-5-5zM66-5l5 5-5 5-5-5zM0-72l4 6-4 6-4-6zM0 60l4 6-4 6-4-6z" fill="#1a3027"/>
+                    <path d="M-66-5l5 5-5 5-5-5zM66-5l5 5-5 5-5-5zM0-72l4 6-4 6-4-6zM0 60l4 6-4 6-4-6z" fill="#3a2b1a"/>
                 </g>
                 <!-- 品牌提灯的三格玻璃、提梁与双脚，随首包绘制。 -->
                 <path fill="#dba555" d="M-11-30v-8h22v8H7v-4H-7v4zM-15 34h5v4h-5zM10 34h5v4h-5z"/>
@@ -155,7 +157,7 @@
     <div id="react-runtime-root"></div>
     <!-- 网站 Agent：悬浮球与可拖拽窗口由 React 挂载在此，渲染到 body 末尾 -->
     <div id="react-agent-portalroot"></div>
-    <div class="notification-container"></div>
+    <div class="notification-container" role="status" aria-live="polite" aria-relevant="additions"></div>
     <div class="container-fluid">
         <div class="row h-100">
             <!-- 左侧导航栏由 React 渲染，保持旧脚本依赖的 DOM id/class -->
@@ -716,7 +718,7 @@
                                 <details class="profile-nav-group">
                                     <summary><span><i class="fa fa-shield" aria-hidden="true"></i><span data-i18n="profile.section.privacy">隐私</span></span><i class="fa fa-chevron-down" aria-hidden="true"></i></summary>
                                     <div class="profile-subnav">
-                                        <button type="button" class="profile-section-tab" data-profile-target="profile-privacy" data-i18n="profile.section.privacy_tab">可见性</button>
+                                        <button type="button" class="profile-section-tab" data-profile-target="profile-privacy" data-veil-cache-label>回房缓存</button>
                                     </div>
                                 </details>
                                 <details class="profile-nav-group">
@@ -796,8 +798,14 @@
                                     <p class="profile-placeholder" data-i18n="profile.note.public_info">个人说明、公开身份和展示偏好将在后续版本开放。</p>
                                 </section>
                                 <section class="profile-panel-section" id="profile-privacy">
-                                    <h4 data-i18n="profile.section.privacy_tab">可见性</h4>
-                                    <p class="profile-placeholder" data-i18n="profile.note.privacy">隐私控制、好友可见范围和房间展示规则将在后续版本开放。</p>
+                                    <h4 data-veil-cache-label>回房缓存</h4>
+                                    <div class="veil-device-cache">
+                                        <div>
+                                            <p id="roomCacheInfo">在本机加密保存最近 3 个房间的可见消息正文和角色摘要，最多 7 天。每次回房先核验权限。退出账号后清除。</p>
+                                            <p id="roomCacheStatus" role="status" aria-live="polite">默认关闭</p>
+                                        </div>
+                                        <button type="button" id="roomCacheSwitch" aria-describedby="roomCacheInfo roomCacheStatus" aria-pressed="false" class="btn btn-secondary">在这台设备开启</button>
+                                    </div>
                                 </section>
                                 <section class="profile-panel-section" id="profile-notifications">
                                     <h4 data-i18n="profile.section.notifications_tab">提醒方式</h4>
@@ -2619,7 +2627,7 @@
                                         <div class="about-shell">
                                             <section class="settings-section about-hero">
                                                 <div class="about-hero-main">
-                                                    <img class="about-logo" id="aboutAppLogo" src="/assets/brand/icon-128.png" alt="帷幕" width="72" height="72">
+                                                    <img class="about-logo" id="aboutAppLogo" loading="lazy" decoding="async" src="/assets/brand/icon-128.png" alt="帷幕" width="72" height="72">
                                                     <div class="about-hero-text">
                                                         <h3 class="about-title"><span id="aboutAppName">帷幕 The Veil</span> <span class="about-version-chip" id="aboutVersionValue">v—</span> <span class="about-channel-chip" id="aboutChannelValue" hidden></span></h3>
                                                         <p class="about-tagline" data-i18n="settings.about.tagline">自托管 AI 跑团平台，房间、剧本与日志都留在你自己的电脑上。</p>
@@ -5554,22 +5562,22 @@
         </div>
     </div>
 
-    <script src="/assets/vendor/bootstrap/bootstrap.bundle.min.js"></script>
+    <script src="/assets/vendor/bootstrap/bootstrap.bundle.min.js?v=bff6e1822db84b74"></script>
     <!-- 公式引擎仍由站点本地提供，仅首条包含公式的消息触发。 -->
     <template id="veil-katex">
         <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
         <script src="/assets/vendor/katex/katex.min.js"></script>
     </template>
-    <script src="/assets/vendor/socket.io/socket.io.min.js"></script>
-    <script src="/assets/vendor/marked/marked.min.js"></script>
-    <script src="/assets/vendor/dompurify/purify.min.js"></script>
+    <script src="/assets/vendor/socket.io/socket.io.min.js?v=73eba16bc895fdfa"></script>
+    <script src="/assets/vendor/marked/marked.min.js?v=3e7e7d7feb3e5d58"></script>
+    <script src="/assets/vendor/dompurify/purify.min.js?v=2c90a9b46d6463f2"></script>
     <!-- 骰具三件：DiceTool → 检定分派注册表 → /check 通用壳 → 命令总入口。
          规则集检定模块（rulesets/coc7/checkTool.js 等）稍后随规则集脚本加载并登记，
          分派发生在每次用户输入时，晚于全部脚本加载。 -->
-    <script src="/js/boot/core.a5d67102b818f37e.js"></script>
-    <script src="/js/boot/chat.a2bf048a3257f83b.js"></script>
-    <script src="/js/boot/rooms.97a580851fc434ce.js"></script>
-    <script src="/js/boot/shell.0dcc96a170b93cff.js"></script>
+    <script src="/js/boot/core.e21c98b2313ada5e.js"></script>
+    <script src="/js/boot/chat.6adbc5ac4f5e7574.js"></script>
+    <script src="/js/boot/rooms.fed9792903a54c4a.js"></script>
+    <script src="/js/boot/shell.66e8004aa506bb02.js"></script>
     
     
     
@@ -5715,5 +5723,5 @@
     
     
     
-<script src="/js/boot/lobby.d188ba2ee19f4b36.js"></script></body>
+<script src="/js/boot/lobby.ff3596d86f10eb10.js"></script></body>
 </html>

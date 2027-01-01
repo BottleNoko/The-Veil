@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "veil-atlas",
+  "name": "帷幕调查地图",
+  "version": "1.0.2",
+  "description": "独立的 CoC 调查地图。按当前调查员显示已知地点、路线和目击记录，可使用经核准的玩家底图。",
+  "author": "BottleNoko",
+  "api_version": 1,
+  "code": {
+    "entry": "entry.py"
+  },
+  "capabilities": {
+    "http_blueprints": {
+      "module": "entry.py",
+      "blueprints": [
+        "bp"
+      ]
+    },
+    "ui": {
+      "api_version": 1,
+      "slots": [
+        {
+          "id": "investigation-atlas",
+          "slot": "room.stage.primary",
+          "title_i18n": "map.title",
+          "rulesets": [
+            "coc7"
+          ],
+          "requires": [],
+          "priority": 130,
+          "layout": {
+            "desktop": "fill",
+            "surface": "investigation"
+          },
+          "permissions": [
+            "room.read"
+          ],
+          "mount": "mountAtlas"
+        }
+      ]
+    },
+    "frontend_assets": [
+      {
+        "path": "ui/atlas.css",
+        "type": "style"
+      },
+      {
+        "path": "ui/atlas.js",
+        "type": "script"
+      }
+    ]
+  }
+}

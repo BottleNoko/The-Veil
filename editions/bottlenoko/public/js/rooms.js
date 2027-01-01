@@ -272,6 +272,15 @@ function initRoomManagement() {
     });
     populateCharacterSelectors();
     window.loadRoomsList = loadRoomsList;
+    document.getElementById("saveList")?.addEventListener("error", ({target: img}) => {
+        if (!img.matches?.("img.room-card-cover")) return;
+        const title = img.closest(".save-card")?.querySelector(".card-text small:nth-of-type(2) [data-user-content]");
+        const fallback = document.createElement("div");
+        fallback.className = "room-illustration";
+        fallback.setAttribute("aria-hidden", "true");
+        fallback.style.backgroundImage = "url(" + TrpgAvatar.sceneArt(title?.textContent) + ")";
+        img.replaceWith(fallback);
+    }, true);
     document.getElementById("saveList")?.addEventListener("click", (event) => {
         const button = event.target.closest(".view-room-btn");
         const roomId = button?.closest(".save-card")?.dataset.roomId;
@@ -1597,9 +1606,9 @@ function roomRulesetTagHtml(room) {
     return `<span class="character-card-tag" data-ruleset="${escape(rulesetId)}">${escape(tag)}</span>`;
 }
 function roomCoverHtml(room) {
-    // 没有封面时整块不渲染：空 src 会让浏览器显示破图图标。
     if (!room.cover || !String(room.cover).trim()) {
-        return "";
+        const art = typeof TrpgAvatar !== "undefined" && TrpgAvatar.sceneArt?.(room.scenario_title || room.name);
+        return art ? '<div class="room-illustration" aria-hidden="true" style="background-image:url(' + art + ')"></div>' : "";
     }
     const src = String(room.cover).replace(/[&<>"']/g, (ch) => {
         switch (ch) {
@@ -1641,7 +1650,8 @@ function renderRoomCard(room) {
     });
 }
 function readRoomDetail(roomId) {
-    return TrpgApi.get('/api/rooms/' + encodeURIComponent(roomId) + '?message_limit=50');
+    const url = '/api/rooms/' + encodeURIComponent(roomId) + '?message_limit=50';
+    return window.VeilRoomCache?.get(roomId, url) ?? TrpgApi.get(url);
 }
 async function openRoomDetail(roomId, initialRead) {
     const curtain = window.roomArrival;
@@ -1651,14 +1661,19 @@ async function openRoomDetail(roomId, initialRead) {
         // Prefer the live room so that archived rooms (kept in place) retain all
         // non-AI features (dice, history, tools). Fall back to the archive
         // snapshot only for legacy rooms that were moved/removed.
+        const account = roomListAccountKey();
         const data = await (initialRead ?? readRoomDetail(roomId));
+        if (data?.cancelled || account !== roomListAccountKey()) {
+            if (version === roomDetailVersion) curtain?.cancel();
+            return;
+        }
         if (version !== roomDetailVersion)
             return;
         if (attempt !== undefined && !curtain?.valid(attempt))
             return;
         if (!data.success || !data.data) {
             const archiveResponse = await TrpgApi.get(`/api/room-archives/${encodeURIComponent(roomId)}`);
-            if (version !== roomDetailVersion)
+            if (version !== roomDetailVersion || account !== roomListAccountKey())
                 return;
             if (attempt !== undefined && !curtain?.valid(attempt))
                 return;
@@ -1682,7 +1697,7 @@ async function openRoomDetail(roomId, initialRead) {
             : undefined;
         // 已有成员记录（即使没有角色卡）直接恢复房间：旁观进入的玩家可以在房内再绑定。
         if (existingMember || isElevatedUser()) {
-            await enterRoom(data.data);
+            await enterRoom(data.data, Boolean(initialRead));
             return;
         }
         curtain?.cancel();
@@ -1755,7 +1770,7 @@ async function openRoomDetail(roomId, initialRead) {
             curtain.cancel();
     }
 }
-async function enterRoom(room) {
+async function enterRoom(room, restored = false) {
     window.roomArrival?.describe(room);
     const previousRoomId = currentRoom?.id ? String(currentRoom.id) : "";
     if (currentRoom?.id)
@@ -1768,7 +1783,7 @@ async function enterRoom(room) {
         window.TrpgThemeFx?.emit("scene_transition");
     }
     // 角色卡面按房间规则集切换模块；进入房间后立即同步一次。
-    window.dispatchEvent(new CustomEvent("trpg:room-changed", { detail: { room } }));
+    window.dispatchEvent(new CustomEvent("trpg:room-changed", { detail: { room, restored } }));
     // 只有进入房间后才会启用该房间的背景音乐（离开房间时清空）。
     window.TrpgBgm?.setRoom(room);
     // 实时配乐/配图同样按房间作用域恢复：读取上次段落与最近场景图。
@@ -2340,13 +2355,12 @@ async function reloadRoomMessages(reconnect = false) {
     if (!room?.id || room.invisible_view)
         return;
     try {
-        const url = `/api/rooms/${encodeURIComponent(room.id)}?message_limit=50`;
-        let response = await TrpgApi.get(url);
+        let response = await readRoomDetail(room.id);
         if (!response.success || !response.data || currentRoom?.id !== room.id)
             return;
         if (olderRoomSnapshot(response.data, currentRoom)) {
             // 补拉一次聊天记录，既不能把成员退回旧状态，也不能漏掉断线期间的消息。
-            response = await TrpgApi.get(url);
+            response = await readRoomDetail(room.id);
             if (!response.success || !response.data || currentRoom?.id !== room.id
                 || olderRoomSnapshot(response.data, currentRoom))
                 return;
@@ -4866,6 +4880,7 @@ function prepareRoomRestore() {
         return;
     const account = roomListAccountKey();
     const initialRead = readRoomDetail(lastRoomId);
+    TrpgApi.prioritizeRoom?.(initialRead);
     // Consume this response through the same membership, version and archive checks as a click.
     // A discarded response must not produce an unhandled rejection if boot fails or the user changes.
     initialRead.catch(() => {});

@@ -6,17 +6,23 @@ import unicodedata
 from trpg_server.agents.narrative.model import TREE_KINDS, EDGE_TYPES, normalize_visibility
 from trpg_server.scenario_bundle import _EDGE_ALIASES
 
-_CODE = re.compile(r"^\s*(?:#+\s*)?([A-Z]{1,3})(\d{1,3})\s*[：:．.、\-]\s*(\S+)",re.I)
+_CODE = re.compile(r"^\s*#*\s*[(【\[]?([A-Z]{1,3})([0-9]{1,3})\s*[):.、\-】\]]\s*(\S+)", re.I)
+_ENDING = re.compile(r"^(?:结局|结尾|ending)(?:[甲乙丙丁一二三四五六七八九十\dA-Za-z]{1,3})?(?:$|[:、.·—-].+)", re.I)
 _DICE = re.compile(r"(?<![\da-z])(\d{1,3}d\d{1,4}(?:[+-]\d+)?)(?![\da-z])",re.I)
 _AVG = re.compile(r"(?<!\d)(\d{1,3})\((\d{1,3}d(\d{1,4})(?:[+-]\d+)?)\)",re.I)
 _DC = re.compile(r"(?<![a-z])dc(\d+)(?!\d)",re.I)
 _SECRET = re.compile(r"幕后|真相|主持人|守秘人|守密人|玩家不知道|冒险背景|关键情节|结局|奖励|伏击|隐藏|如果|检定|豁免|伤害|[0-9]\s*XP|DC\s*\d",re.I)
 _PLAYERS = re.compile(r"向玩家朗读|读给玩家|公开朗读|玩家可见|盒装文本|read aloud",re.I)
-_PATH = re.compile(
-    r"(?:通往|直通|通向|连接至)\s*(?:[^。；，,\n（）()]{1,28}[（(]\s*)?"
-    r"(?:区域\s*)?([A-Za-z]{1,3}\d{1,3})(?![A-Za-z0-9])"
-)
+_PATH = re.compile(r"通往|直通|通向|连接至|通到|(?:进入|转至|达成|触发)(?=结局)|\b(?:leads?|connects?)\s+to\s+", re.I)
+_REFERENCE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,3}\d{1,3})(?![A-Za-z0-9])")
+_DEST = re.compile(r"(?:[^,;()。]{1,28}\()?[(【\[]?(?:区域|地点|房间)?([A-Z]{1,3}\d{1,3})(?![A-Za-z0-9])", re.I)
+# Check the complete source sentence. A short model quotation can omit a negation or a lock.
+_LIMIT = re.compile(
+    r"不|未|无|否|非|难以|别|请勿|禁止|并没|封|锁|堵|阻|坍|塌|断|毁|死路|关闭|上闩|暗门|秘密|隐藏|以为|似乎|声称|据说|"
+    r"若|如果|只有|仅在|除非|当.{1,80}时|之后|才能|才会|需要|必须|钥匙|条件|成功|失败|检定|判定|豁免|[?？]|"
+    r"\b(?:not|never|if|unless|locked|closed|secret|blocked|sealed|requires?|only)\b", re.I)
 _MOVE = {"adjacent","portal","leads_to","next"}
+_BARRIER = re.compile(r"封死|封锁|锁住|上锁|堵住|坍塌|断路|不可达|禁止|(?:不能|无法|不得|才能|方可)(?:进|前往|离开|到达)|\b(?:locked|blocked|sealed)\b", re.I)
 
 
 def folded(text):
@@ -24,7 +30,11 @@ def folded(text):
 
 
 def numbered(lines):
-    return [m for line in lines if (m:=_CODE.match(line))]
+    return [m for line in lines if (m:=_heading(line))]
+
+
+def _heading(text):
+    return _CODE.match(unicodedata.normalize("NFKC", text[:180]))
 
 
 def correct_rooms(modules):
@@ -32,12 +42,17 @@ def correct_rooms(modules):
     # distinguish room numbers from equipment serials and isolated table rows.
     anchors = []
     for m in modules:
-        a,b = _CODE.match(m["title"]),_CODE.match(m["content"])
+        a,b = _heading(m["title"]),_heading(m["content"])
+        title = folded(m["title"]).lstrip("#*").rstrip("*")
+        first = folded(m["content"].partition("\n")[0]).lstrip("#*").rstrip("*")
+        if m["module_type"] in {"scene","background","custom","clue"} and title == first and _ENDING.fullmatch(title):
+            m.update(module_type="ending", visibility="kp_only")
+            m.setdefault("_fixed",[]).append("按原文独立标题恢复为结局")
         if a and b and a.groups()[:2]==b.groups()[:2]:
             anchors.append((a,m))
-    groups = Counter(a[1] for a,m in anchors if m["module_type"]=="scene")
+    groups = Counter(a[1].upper() for a,m in anchors if m["module_type"]=="scene")
     for a,m in anchors:
-        if groups[a[1]] >= 2 and m["module_type"] in {"item","clue","background","custom"} and re.search(
+        if groups[a[1].upper()] >= 2 and m["module_type"] in {"item","clue","background","custom"} and re.search(
             r"室|厅|洞|巢|库|屋|门|房|处|隧道|入口|通道|走廊|大厅|坑|地窖|tower|hall|room|chamber|vault",a[3],re.I
         ):
             m["module_type"]="scene"
@@ -78,6 +93,49 @@ def verify_summary(item, module):
     item["summary"]=summary
 
 
+def _source_routes(modules):
+    """Only unique, explicit and unconditional exits become private suggestions."""
+    destinations = defaultdict(set)
+    origins = []
+    for m in modules:
+        if m["module_type"] not in {"scene","ending"}:
+            continue
+        name = folded(m["title"]).lstrip("#*").rstrip("*")
+        destinations[name].add(m["id"])
+        if h := _heading(m["title"]):
+            name = folded(h[1] + h[2])
+            destinations[name].add(m["id"])
+        if m["module_type"] == "scene":
+            origins.append((m, name))
+    candidates, withheld = {}, set()
+    for module, name in origins:
+        src = module["id"]
+        mentioned = {src}
+        for number, line in enumerate(module["content"].splitlines()):
+            for segment in re.findall(r"[^。；;！？!?]+[。；;！？!?]?", line):
+                sentence = unicodedata.normalize("NFKC", segment)
+                for ref in _REFERENCE.findall(sentence):
+                    targets = destinations.get(folded(ref), set())
+                    if len(targets)==1 and not targets & mentioned:
+                        module.setdefault("_references",[]).append((number,next(iter(targets))))
+                        mentioned.update(targets)
+                for match in _PATH.finditer(sentence):
+                    tail = folded(sentence[match.end():match.end()+140]).lstrip("《「『【\"“")
+                    code = _DEST.match(tail)
+                    dest = code[1] if code else re.split(r"[，,。；;!?、）》」』】\"”]",tail,1)[0].rstrip(".")
+                    options = destinations.get(dest, set())
+                    if not dest or options == {src}:
+                        continue
+                    invalid = len(options)!=1 or len(destinations[name])!=1
+                    if invalid or len(sentence)>320 or _LIMIT.search(sentence):
+                        withheld.update((src, target) for target in options)
+                        why = "目标缺失或同名" if invalid else "含限制或疑义"
+                        module.setdefault("_questions",[]).append((number, "通道"+why+"，请核对 · "+segment.strip()[:72]))
+                        continue
+                    candidates[src,next(iter(options))] = segment.strip()
+    return {pair:q for pair,q in candidates.items() if pair not in withheld}
+
+
 def check_graph(modules,graph):
     """Bind evidence before the bundle normalizer replaces module IDs."""
     titles=defaultdict(list)
@@ -109,74 +167,73 @@ def check_graph(modules,graph):
             m=lookup(node.get("location")) or lookup(node.get("parent"))
             verify_summary(node,m)
             node["visibility"]="kp_only"
-    by_code=defaultdict(list)
-    for m in modules:
-        code=_CODE.match(m["title"])
-        if code and m["module_type"]=="scene":
-            by_code[code[1].upper()+code[2]].append(m)
-    candidates = {}
-    # Require an explicit source phrase, not merely two codes in a paragraph.
-    for seq in by_code.values():
-        if len(seq)!=1:
-            continue
-        m=seq[0]
-        for match in _PATH.finditer(m["content"]):
-            dest=by_code.get(match[1].upper(),[])
-            if len(dest)==1 and dest[0]["id"]!=m["id"]:
-                candidates[m["id"],dest[0]["id"]] = match[0]
+    candidates = _source_routes(modules)
+    names = {n["id"]:n.get("title") or "" for n in graph["nodes"]}
+    locations = {n["id"]:lookup(n.get("location")) or lookup(n.get("parent")) for n in graph["nodes"]}
     seen={}
     kept=[]
     for edge in graph.get("edges") or []:
         src=edge.get("from") or edge.get("from_id")
         dst=edge.get("to") or edge.get("to_id")
-        typ=str(edge.get("type") or "").lower().strip()
+        typ=str(edge.get("type") or "").lower().strip().replace(" ","_").replace("-","_")
         typ = _EDGE_ALIASES.get(typ, typ)
         edge["type"] = typ
         if typ in _MOVE:
-            origin=lookup(src)
-            if origin and _CODE.match(origin["title"]):
-                evidence=edge.get("evidence")
-                quote=str(evidence.get("quote","")) if isinstance(evidence,dict) else ""
-                target = lookup(dst)
-                anchor = _CODE.match(target["title"]) if target else None
-                target_code = (anchor[1].upper() + anchor[2]) if anchor else ""
-                if (not quote or quote not in origin["content"] or not target_code
-                        or target_code not in [m[1].upper() for m in _PATH.finditer(quote)]):
-                    origin.setdefault("_check",[]).append("通道缺少原文依据，未自动连接")
-                    continue
-                # A numbered exit can still be locked or secret. Leave it for the host.
-                edge["visibility"]="kp_only"
-                candidates.pop((src,dst),None)
-            if "按章节顺序推定" in str(edge.get("label","")):
+            origin, target = lookup(src), lookup(dst)
+            pair = (origin and origin["id"], target and target["id"])
+            reject = edge.get("condition") or "按章节顺序推定" in str(edge.get("label",""))
+            if reject:
+                candidates.pop(pair,None)
+            # Keep the existing linear story controls for unnumbered scenes without travel prose.
+            # Require review before publishing and strip marker content in protect_narrative.
+            if (not reject and origin and target and origin is not target and graph.get("topology")=="linear"
+                    and origin["module_type"]=="scene" and target["module_type"] in {"scene","ending"}
+                    and not _heading(origin["title"]) and not _heading(target["title"])
+                    and not _PATH.search(origin["content"]) and not _BARRIER.search(origin["content"])
+                    and not _LIMIT.search(str(edge.get("label","")))
+                    and len(titles[origin["title"]]) == len(titles[target["title"]]) == 1):
+                origin.setdefault("_check",[]).append(f"请核对剧情顺序 · {origin['title']} → {target['title']}，原文未写明通道")
+                edge.pop("evidence",None)
+                kept.append(edge)
                 continue
-        else:
-            edge["visibility"]="kp_only"
-            if typ and typ not in EDGE_TYPES and typ not in _EDGE_ALIASES:
-                edge["type"]="relationship" if kinds.get(src)==kinds.get(dst)=="npc" else "mentions"
-                edge["label"]=str(edge.get("label") or typ)
-                edge["hard"]=False
-                edge.pop("condition",None)
-            if edge.get("type") in ("relationship","mentions"):
-                key=(src,dst,edge["type"])
-                if key in seen:
-                    prior=seen[key]
-                    prior["label"]=" / ".join(dict.fromkeys(filter(None,[str(prior.get("label") or ""),str(edge.get("label") or "")])))
-                    continue
-                seen[key]=edge
+            if origin and pair not in candidates:
+                name = (target or {}).get("title") or dst
+                origin.setdefault("_check",[]).append(f"通往{name}的通道缺少无条件的原文依据，未自动连接")
+            # Generate one private, directed link from the full source fragment below.
+            continue
+        edge["visibility"]="kp_only"
+        if typ and typ not in EDGE_TYPES and typ not in _EDGE_ALIASES:
+            edge["type"]="relationship" if kinds.get(src)==kinds.get(dst)=="npc" else "mentions"
+            edge["label"]=str(edge.get("label") or typ)
+            edge["hard"]=False
+            edge.pop("condition",None)
+        if edge.get("type")=="relationship":
+            edge["hard"]=False
+            origin = locations.get(src) or locations.get(dst)
+            evidence = edge.get("evidence")
+            quote = str(evidence.get("quote") or "") if isinstance(evidence,dict) else ""
+            if not origin or not quote or quote not in origin["content"] or not all(
+                    names.get(k) and names[k] in quote for k in (src,dst)):
+                edge.pop("evidence",None)
+        if edge.get("type") in ("relationship","mentions"):
+            key=(src,dst,edge["type"])
+            if key in seen:
+                prior=seen[key]
+                prior["label"]=" / ".join(dict.fromkeys(filter(None,[str(prior.get("label") or ""),str(edge.get("label") or "")])))
+                continue
+            seen[key]=edge
         kept.append(edge)
     for (src,dst),quote in candidates.items():
         kept.append({"from":src,"to":dst,"type":"leads_to","hard":False,
                      "visibility":"kp_only","source":"source_text","evidence":{"quote":quote}})
     graph["edges"]=kept
-    # Preserve authored traversal between neutral markers. Never expose room text or NPCs.
-    routes={graph.get("start")}
+    markers = {graph.get("start")}
     for edge in kept:
         if edge.get("type") in _MOVE and normalize_visibility(edge.get("visibility"))=="public":
-            routes.update((edge.get("from"),edge.get("to")))
+            markers.update((edge.get("from"),edge.get("to")))
     for node in graph["nodes"]:
-        if node.get("kind") in TREE_KINDS and node["id"] in routes:
+        if node.get("kind") in TREE_KINDS and node["id"] in markers:
             node["visibility"]="public"
-
 
 
 def protect_narrative(data):

@@ -1,6 +1,7 @@
 """Persistent import job state and a small in-process executor."""
 from __future__ import annotations
 import json, logging, secrets, shutil, threading, time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping
@@ -16,9 +17,49 @@ AWAITING_MAIN_STATUS = "needs_main"
 # 该用户后续的导入挡在门外（否则打开一次素材包弹层就再也导不进东西）。
 AWAITING_INPUT = {AWAITING_MAIN_STATUS}
 
+def progress_payload(job: Mapping[str, Any]) -> dict[str, Any]:
+    # 只读徽标、提示和操作分支使用的字段。打开审核时再由原接口读取完整任务。
+    result = {key: job[key] for key in (
+        "id", "source_filename", "status", "current_stage", "error", "progress",
+    ) if key in job}
+    for key, fields in (("metadata", ("title", "mode")), ("stage_meta", ("message", "processedChunks", "totalChunks"))):
+        value = job.get(key)
+        if isinstance(value, dict):
+            result[key] = {field: value[field] for field in fields if field in value}
+    return result
+
+
 class ImportJobStore:
     def __init__(self, root: Path):
         self.root = Path(root); self.root.mkdir(parents=True, exist_ok=True); self._lock = threading.RLock()
+        self._progress_index = OrderedDict()
+
+    def list_progress(self, owner_id: str) -> list[dict[str, Any]]:
+        """按原子替换的文件版本复用进度。每份最多 4 KiB，不保存预览和向量。"""
+        items = []
+        for path in self.root.glob("*/job.json"):
+            with self._lock:
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    continue
+                version = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+                entry = self._progress_index.get(path)
+                if not entry or entry[0] != version:
+                    job = read_json(path, default=None)
+                    if not job:
+                        continue
+                    encoded = json.dumps(progress_payload(job), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    entry = (version, str(job.get("owner_id")), float(job.get("created_at") or 0), encoded)
+                    if st.st_ino and len(entry[3]) <= 4096:
+                        self._progress_index[path] = entry
+                        if len(self._progress_index) > 512:
+                            self._progress_index.popitem(last=False)
+            if entry[1] == str(owner_id):
+                items.append(entry)
+        items.sort(key=lambda item: item[2], reverse=True)
+        return [json.loads(item[3]) for item in items]
+
     def _path(self, job_id: str) -> Path: return self.root / str(job_id) / "job.json"
     def create(self, *, owner_id: str, filename: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
         now = time.time(); job_id = secrets.token_urlsafe(18)

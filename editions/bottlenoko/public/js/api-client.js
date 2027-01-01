@@ -49,6 +49,31 @@
     }
     // 只复用明确列出的无参数读取。角色与用户只合并并发读取，不缓存结果。
     const catalogs = new Set(["/api/character-catalogs/skills", "/api/character-catalogs/occupations", "/api/character-catalogs/weapons"]);
+    // 自动回房时，先把带宽留给最近一页对话。只推迟四类启动读取，操作和写入不排队。
+    const background = new Set([...catalogs, "/api/rooms", "/api/room-archives", "/api/scenarios?view=summary"]);
+    const readerKey = user => JSON.stringify([user?.user_id, user?.role, user?.access, user?.impersonated_by]);
+    let opening;
+    function prioritizeRoom(read) {
+        const events = new AbortController();
+        const account = readerKey(global.currentUser);
+        const ready = new Promise(resolve => {
+            function release() {
+                clearTimeout(timer);
+                events.abort();
+                resolve();
+            }
+            const timer = setTimeout(release, 900);
+            // 语言设置生效时也会刷新同一账号的显示名称，不能误判为切换账号。
+            global.addEventListener("trpg:user-changed", () => {
+                if (account !== readerKey(global.currentUser)) release();
+            }, { signal: events.signal });
+            for (const type of ["trpg:tab-changed", "pointerdown", "keydown"])
+                global.addEventListener(type, release, { once: true, signal: events.signal });
+            read.then(release, release);
+        });
+        opening = ready;
+        ready.then(() => { if (opening === ready) opening = null; });
+    }
     const reads = new Map();
     let scope = "";
     global.addEventListener?.("trpg:user-changed", () => reads.clear());
@@ -87,6 +112,12 @@
         if (write)
             reads.clear();
         try {
+            if (!write && opening && background.has(url)) {
+                const account = readerKey(global.currentUser);
+                await opening;
+                if (init.signal?.aborted || account !== readerKey(global.currentUser))
+                    throw new DOMException("读取已失效", "AbortError");
+            }
             const response = await fetch(url, init);
             const data = await parseJson(response);
             return { response, data: data };
@@ -107,7 +138,7 @@
         if (!user || typeof structuredClone !== "function" || Object.keys(options).length || (!catalog && url !== "/api/characters" && url !== "/api/users" && url !== "/api/rulesets?view=play")) {
             return request(url, { ...options, method: options.method || "GET" });
         }
-        const key = JSON.stringify([user.user_id, user.role, user.access, user.impersonated_by]);
+        const key = readerKey(user);
         if (scope !== key) {
             reads.clear();
             scope = key;
@@ -145,6 +176,6 @@
         return request(url, { ...options, method: options.method || "DELETE" });
     }
     global.TRPG = global.TRPG || {};
-    global.TRPG.api = { request, requestWithResponse, get, post, put, del };
+    global.TRPG.api = { request, requestWithResponse, get, post, put, del, prioritizeRoom };
     global.TrpgApi = global.TRPG.api;
 })(window);

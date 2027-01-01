@@ -71,6 +71,7 @@ window.fetch = (input, options = {}) => {
   const data = {
     '/api/setup/status': {setup_required: false, owner_exists: true},
     '/api/auth/status': user,
+    '/api/agent/status': {enabled:false,tools:[],room_tools:[],role:"OWNER",limits:{max_message_chars:4000}},
     '/api/config/general': {config: {}}
   };
   return Promise.resolve(json(data[pathname] || []));
@@ -530,3 +531,138 @@ def test_authenticated_restore_uses_one_read_or_discards_it(page, mode):
     }""", mode)
     assert result == {"login": [1, "live"], "changed": [1, None],
                       "pending": [0, "late"], "anonymous": [0, None]}[mode]
+
+
+@pytest.mark.parametrize("variant", ["same", "failed", "switch", "slow", "changed", "unavailable"])
+def test_restore_uses_startup_cards_once(browser, variant):
+    """Start from a signed-in reload. Return the room after the card request, or vice versa."""
+    tab = browser.new_page(service_workers="block")
+    errors = []
+    tab.on("pageerror", lambda e: errors.append(e.stack))
+    tab.set_default_timeout(5000)
+    tab.route("**/*", serve)
+    tab.context.add_cookies([{"name": "trpg_last_room_1", "value": "late", "url": ORIGIN}])
+    tab.add_init_script(MOCK + f"\nconst variant = '{variant}';" + """
+      const baseFetch = window.fetch;
+      requests.cards = requests.users = 0;
+      window.fetch = (url, options) => {
+        if (url === '/api/characters') {
+          const n = ++requests.cards;
+          if (n === 1 && variant === 'failed') return Promise.reject(new Error('offline'));
+          const reply = () => requests.json([{id: 'c' + n, name: 'Card' + n, skills: [], attributes: {}, rulesetId: 'coc7'}]);
+          if (n === 1 && variant === 'slow')
+            return new Promise(resolve => { requests.finishCards = () => resolve(reply()); });
+          return Promise.resolve(reply());
+        }
+        if (url === '/api/users' && ++requests.users === 1 && variant === 'unavailable')
+          return Promise.reject(new Error('directory unavailable'));
+        if (variant === 'switch' && url.startsWith('/api/rooms/late?'))
+          return new Promise(resolve => {
+            requests.finishDetail = () => resolve(requests.json({...requests.room('late'), ruleset_id:'other'}));
+          });
+        return baseFetch(url, options);
+      };
+    """)
+    try:
+        tab.goto(ORIGIN)
+        tab.wait_for_function("requests.finishDetail && requests.cards > 0")
+        if variant == "switch":
+            tab.evaluate("""() => {
+                const old = TrpgCharacterSheetRegistry.forRuleset('coc7');
+                TrpgCharacterSheetRegistry.register('other', {...old, id: 'other', initCharacterSheet() { requests.switched = true; }});
+            }""")
+        if variant == "changed":
+            tab.evaluate("""() => {
+                window.currentUser = {...window.currentUser, user_id:2};
+                window.dispatchEvent(new CustomEvent('trpg:user-changed', {detail: window.currentUser}));
+            }""")
+        tab.evaluate("requests.finishDetail()")
+        if variant == "changed":
+            tab.wait_for_function("document.querySelector('#characterList').innerText.includes('Card2')")
+            assert tab.evaluate("!window.currentRoom && !document.querySelector('#characterList').innerText.includes('Card1')")
+            return
+        tab.wait_for_function("window.currentRoom?.id === 'late'")
+        if variant == "slow":
+            tab.evaluate("requests.finishCards()")
+        if variant == "switch":
+            assert tab.evaluate("requests.switched")
+        count = 2 if variant in ("failed", "switch", "unavailable") else 1
+        tab.wait_for_function("document.querySelector('#characterList .character-card')")
+        assert tab.evaluate("n => document.querySelector('#characterList').innerText.includes('Card' + n)", count)
+        assert tab.evaluate("requests.cards") == count
+        if variant != "switch":
+            assert tab.evaluate("requests.users") == count
+        # Manual room entry and explicit refresh still fetch the current revision.
+        tab.evaluate("openRoomDetail('live')")
+        tab.wait_for_function("n => requests.cards === n", arg=count + 1)
+        tab.evaluate("TrpgCharacterListBridge.refresh()")
+        assert tab.evaluate("requests.cards") == count + 2
+    finally:
+        tab.close()
+        assert not errors, '\n'.join(errors)
+
+
+@pytest.mark.parametrize("width,height,answer", [(1440, 900, "decline"), (390, 844, "accept"), (375, 582, "decline"), (844, 390, "accept")])
+def test_cookie_consent_while_login_is_open(browser, width, height, answer):
+    tab = browser.new_page(viewport={"width": width, "height": height}, service_workers="block")
+    tab.set_default_timeout(2700)
+    tab.route("**/*", serve)
+    tab.add_init_script(MOCK + """
+      const signedOutFetch = window.fetch;
+      window.fetch = (url, options) => url === '/api/auth/status'
+        ? Promise.resolve(new Response('{"success":false}', {status:401}))
+        : signedOutFetch(url, options);
+    """)
+    try:
+        tab.goto(ORIGIN)
+        tab.locator("#auth-modal").wait_for(state="visible")
+        tab.locator("#close-auth-modal").click(trial=True)
+        tab.locator("#loginButton").click(trial=True)
+        tab.locator("#show-register-view").click()
+        tab.locator("#registerButton").click(trial=True)
+        tab.locator("#show-login-view").click()
+        tab.locator("#close-auth-modal").click(trial=True)
+        tab.locator(f"#{answer}CookieConsent").click()
+        assert tab.locator("#auth-modal").is_visible()
+        assert not tab.locator("#cookieConsentBanner").count()
+        assert tab.evaluate("TrpgCookies.get('trpg_cookie_consent')") == ("accepted" if answer == "accept" else "declined")
+        assert tab.evaluate("TrpgCookies.hasConsent()") == (answer == "accept")
+        assert tab.evaluate("!requests.live.length && !requests.scenarios.length")
+    finally:
+        tab.close()
+
+
+def test_tome_tone_respects_personal_values_and_site_locks(page):
+    assert page.evaluate("""() => {
+      const registry = ThemeRegistry;
+      const id = 'pattern_tome';
+      const night = () => document.body.classList.contains('theme-tome-night');
+      const select = values => {
+        registry.savePersonal(id, {[id]: values});
+        registry.activate(id);
+        return night();
+      };
+      registry.setSiteConfig([id], {});
+      const defaults = select({});
+      const day = select({tomeTone: 'day', accentPrimary: '#127654'});
+      const color = getComputedStyle(document.body).getPropertyValue('--theme-accent-primary').trim();
+      registry.setSiteConfig([id], {[id]: {tomeTone:'day', __locked:['tomeTone']}});
+      const locked = select({tomeTone:'night'});
+      registry.setSiteConfig([id], {});
+      registry.activate(id);
+      const restored = night();
+      registry.activate('light');
+      return [defaults, day, color, locked, restored, night()];
+    }""") == [True, False, "#127654", False, True, False]
+
+
+def test_scenario_cover_keeps_upload_or_fits_escaped_title(page):
+    result = page.evaluate("""() => {
+      const upload = '/assets/scenario_covers/a.webp';
+      const uri = safeScenarioCover('雾港 <A> & "夜"');
+      const doc = new DOMParser().parseFromString(decodeURIComponent(uri.split(',')[1]), 'image/svg+xml');
+      return [safeScenarioCover('标题', upload), doc.querySelector('text').textContent,
+              Number(doc.querySelector('text').getAttribute('font-size'))];
+    }""")
+    assert result[:2] == ["/assets/scenario_covers/a.webp", '雾港 <A> & "夜"']
+    assert 0 < result[2] <= 26

@@ -15,7 +15,7 @@
         "openCharacterGallery",
         "characterBatchToggle",
     ];
-    let roomEventsBound = false;
+    let canReuseStartupCards = true;
     let initialized = false;
     let activeModule = null;
     let activeModuleId = "";
@@ -216,11 +216,14 @@
                 const response = await TrpgApi.get("/api/characters");
                 if (version !== accountVersion)
                     return;
-                listCards = response?.success && Array.isArray(response.data) ? response.data : [];
+                const valid = response?.success && Array.isArray(response.data);
+                if (!valid) canReuseStartupCards = false;
+                listCards = valid ? response.data : [];
             }
             catch {
                 if (version !== accountVersion)
                     return;
+                canReuseStartupCards = false;
                 listCards = [];
             }
             listRequest = null;
@@ -235,13 +238,17 @@
         const version = accountVersion;
         try {
             const result = await TrpgApi.get("/api/users");
-            if (version !== accountVersion || !result.success || !Array.isArray(result.data))
+            if (version !== accountVersion)
                 return;
+            if (!result?.success || !Array.isArray(result.data)) {
+                canReuseStartupCards = false;
+                return;
+            }
             bindingUsers = result.data;
             if (listCards)
                 renderUnifiedList();
         }
-        catch { /* Keep groups usable by binding ID if the directory is unavailable. */ }
+        catch { canReuseStartupCards = false; }
     }
     function scheduleRefresh() {
         if (refreshTimer !== null)
@@ -611,6 +618,7 @@
         });
         global.addEventListener("trpg:user-changed", () => {
             accountVersion++;
+            canReuseStartupCards = false;
             listRequest = null;
             bindingUsers = [];
             document.getElementById("characterList")?.replaceChildren();
@@ -628,13 +636,14 @@
         initialized = true;
         void refreshBindings();
         bindGlobalEvents();
-        if (!roomEventsBound) {
-            roomEventsBound = true;
-            global.addEventListener("trpg:room-changed", () => {
-                syncModule();
-                void refreshCards();
-            });
-        }
+        global.addEventListener("trpg:room-changed", ({ detail }) => {
+            // 只在首次自动回房时沿用本次启动的读取。手动进房、换规则或失败后照常刷新。
+            const reuse = canReuseStartupCards && detail?.restored && activeModule && activeModule === resolveModule();
+            canReuseStartupCards = false;
+            if (reuse) return;
+            syncModule();
+            void refreshCards();
+        });
         global.TrpgCharacterListBridge = {
             enabled: true,
             // Catalog and binding reads already share the list request. Only edits need another read.

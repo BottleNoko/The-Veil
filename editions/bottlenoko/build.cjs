@@ -23,7 +23,23 @@ for (const [file, expected] of Object.entries(files)) {
     assert(!file.includes("..") && !file.includes("\\") && /^(backend\/trpg_server|dist\/public|data\/plugins)\//.test(file));
     if (expected.before) assert.equal(sha(read(base, file)), expected.before, "Baseline mismatch in " + file);
     else assert(!fs.existsSync(path.join(base, file)), "Unexpected file " + file);
-    if (!file.startsWith(boot)) artifacts.set(file, read(__dirname, file.replace(/^dist\//, "")));
+    if (!file.startsWith(boot)) {
+        const bytes = read(__dirname, file.replace(/^dist\//, ""));
+        if (file.startsWith("dist/public/art/")) {
+            assert.match(file, /^dist\/public\/art\/[a-z]+\.[a-f0-9]{16}\.webp$/);
+            assert.equal(file.split(".")[1], sha(bytes).slice(0, 16));
+        }
+        artifacts.set(file, bytes);
+    }
+}
+
+// 公共依赖不打入增量包。构建时确认 HTML 的版本与目标程序副本一致。
+const versions = [...artifacts.get(index).toString().matchAll(/"(\/(?:assets\/vendor|locales)\/[\w.\/-]+)\?v=([a-f0-9]{16})"/g)];
+assert.equal(new Set(versions.map(([, url]) => url)).size, 8);
+for (const [, url, hash] of versions) {
+    assert(!url.includes(".."));
+    const filename = (url.startsWith("/assets/") ? "data" : "dist/public") + url;
+    assert.equal(sha(artifacts.get(filename) || read(base, filename)).slice(0, 16), hash, "Static version mismatch " + filename);
 }
 
 function asset(key, bytes, ext) {

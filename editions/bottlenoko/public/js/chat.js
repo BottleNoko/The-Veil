@@ -1892,6 +1892,10 @@ async function persistDirectRoomMessage(message) {
         return message;
     if (room.invisible_view)
         return null;
+    if (message.type === "trigger" && message.id && message.persisted_room_id != null) {
+        const { persisted_room_id, ...stored } = message;
+        return String(persisted_room_id) === String(room.id) ? stored : null;
+    }
     const response = await TrpgApi.post(`/api/rooms/${room.id}/messages`, {
         type: message.type || "trigger",
         content: message.content,
