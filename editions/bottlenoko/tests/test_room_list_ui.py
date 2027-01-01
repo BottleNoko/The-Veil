@@ -28,6 +28,9 @@ Object.assign(requests, {room, json});
 window.fetch = (input, options = {}) => {
   const {pathname, search} = new URL(input.url || input, location.href);
   if (!pathname.startsWith('/api/')) return realFetch(input, options);
+  if (pathname === '/api/auth/status' && window.deferLogin) {
+    return new Promise(resolve => requests.identify = account => resolve(json(account)));
+  }
   if (pathname === '/api/rooms' || pathname === '/api/room-archives') {
     const queue = pathname === '/api/rooms' ? requests.live : requests.old;
     return new Promise((resolve, reject) => queue.push({

@@ -117,3 +117,25 @@ def test_privacy_setting_present_in_real_assembly(page):
     p.wait_for_function("document.getElementById('roomCacheSwitch').getAttribute('aria-pressed')==='true'")
     p.evaluate("() => document.getElementById('roomCacheSwitch').click()")
     p.wait_for_function("document.getElementById('roomCacheSwitch').getAttribute('aria-pressed')==='false'")
+
+
+@pytest.mark.parametrize("account", [1, 2, None])
+def test_language_before_auth_keeps_only_the_same_account_opt_in(page, account):
+    page.evaluate("document.getElementById('roomCacheSwitch').click()")
+    page.wait_for_function("document.querySelector('#roomCacheSwitch').getAttribute('aria-pressed')==='true'")
+    page.add_init_script("window.deferLogin=true")
+    page.reload()
+    page.wait_for_function("typeof requests.identify === 'function' && !!window.VeilRoomCache")
+    page.evaluate("""() => {
+        window.sawUser = [];
+        window.addEventListener('trpg:user-changed', () => sawUser.push(window.currentUser?.user_id ?? null));
+        window.dispatchEvent(new CustomEvent('trpg:locale-changed', { detail: 'zh_cn' }));
+    }""")
+    assert not page.evaluate("sawUser")
+    assert page.evaluate("!!localStorage.getItem('veil-room-return-v1')")
+    page.evaluate("id => requests.identify(id && {user_id:id, username:'test', role:'OWNER'})", account)
+    page.wait_for_function("() => sawUser.length > 0")
+    page.wait_for_function("""on => document.querySelector('#roomCacheSwitch').getAttribute('aria-pressed')
+                            === String(on) && !!localStorage.getItem('veil-room-return-v1') === on""",
+                           arg=account == 1)
+    assert page.evaluate("sawUser[0]") == account
